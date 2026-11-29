@@ -20,16 +20,18 @@ A confirmed scheduling restriction contributes zero new slots on
 that node. With missing inventory or an unavailable preflight, unmatched
 groups enter the shared CS queue through the same reservation flow.
 
-The selector checks a targeted reservation after three minutes if it is still
-waiting. For a shared reservation it checks after five minutes and again at
-15 minutes if capacity remains unknown. Each check uses the same bounded
-capacity collector. A verified alternative CS pool takes precedence, with a
-preference for another site. Before moving the group, the selector reconciles
-any assignment that became visible during the capacity read and verifies
-that an ungranted reservation has ended. A group can reserve up to four
-distinct labels within its 30-minute selection budget. GitHub read cooldowns
-can cross a queue checkpoint within that budget. The reservation identity and
-grant bind one group to one worker.
+While a job is queued without a runner, the selector checks capacity after
+three minutes for a targeted pool or five minutes for shared CS. It checks
+again every five minutes within the 30-minute selection budget. The group
+keeps its place until there is a verified alternative, preferably on another
+CS site. A finished, ungranted worker can fall back to an untried shared CS
+queue. A group can reserve up to four distinct labels.
+
+The selector checks the original job again immediately before withdrawal.
+Any sign of assignment keeps the reservation. An in-progress job on a matching
+runner can receive the grant. A replacement can start only after the original
+run ends. GitHub cooldowns apply across capacity checks, cancellation retries
+and the selector's cleanup step.
 
 A failed-job rerun rechecks the live PR and starts on the shared CS queue.
 For a reserved group, the selector confirms that older grants have ended

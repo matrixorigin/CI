@@ -294,7 +294,11 @@ def start_read(read, *args):
     return result
 
 
-def collect_site(site, get_items, report_idle=None, *, deadline=None):
+def two_idle_runners(idle, exclude=()):
+    return sum(slots for pool, slots in idle.items() if pool not in exclude) >= 2
+
+
+def collect_site(site, get_items, report_idle=None, *, deadline=None, exclude=()):
     """Return aggregate slots only; do not carry Kubernetes objects into Actions outputs."""
     scales = [ars for ars in get_items(ARS_PATH, {})
               if ars["metadata"]["name"] in POOLS and ars["metadata"]["name"].startswith(f"cs-{site}-")]
@@ -321,7 +325,7 @@ def collect_site(site, get_items, report_idle=None, *, deadline=None):
                 idle = {pool: slots for pool, slots in idle_read.result().items() if slots}
                 if idle:
                     report_idle(idle)
-                    if sum(idle.values()) >= 2:
+                    if two_idle_runners(idle, exclude):
                         return []
 
     rows = cold_read.result() if cold_read is not None else cold_capacity(pools, get_items, deadline)
@@ -429,20 +433,18 @@ def kube_reader(config):
     return get_items
 
 
-def site_offer(site, config, reader, report_idle, deadline):
-    try:
-        return collect_site(site, reader(config), report_idle, deadline=deadline)
-    except READ_ERRORS:
-        # Connection errors can include endpoints and headers. Return no details.
-        return None
-
-
-def send_site_offer(site, config, reader, directory, placement, deadline, result):
+def send_site_offer(site, config, reader, directory, placement, exclude, deadline, result):
     os.setsid()
     if "kubeconfig" in config:
         config = {**config, "directory": directory}
     with result:
-        result.send(site_offer(site, config, reader, result.send if placement else None, deadline))
+        try:
+            rows = collect_site(site, reader(config), result.send if placement else None,
+                                deadline=deadline, exclude=exclude)
+        except READ_ERRORS:
+            # Connection errors can include endpoints and headers. Return no details.
+            rows = None
+        result.send(rows)
 
 
 def stop_site(process):
@@ -478,7 +480,7 @@ def snapshot(configs, reader=kube_reader, *, placement=False, exclude=()):
             cleanup.enter_context(receiver)
             with sender:
                 process = ctx.Process(target=send_site_offer,
-                                      args=(site, configs[site], reader, directory, placement,
+                                      args=(site, configs[site], reader, directory, placement, exclude,
                                             deadline - OFFER_RETURN_SECONDS, sender))
                 process.start()
             cleanup.callback(stop_site, process)
@@ -496,7 +498,7 @@ def snapshot(configs, reader=kube_reader, *, placement=False, exclude=()):
                 if isinstance(message, dict):
                     idle = receipt.setdefault("idle_pools", {})
                     idle.update(message)
-                    if sum(slots for pool, slots in idle.items() if pool not in exclude) >= 2:
+                    if two_idle_runners(idle, exclude):
                         return receipt
                 else:
                     site = pending.pop(receiver)
@@ -533,17 +535,13 @@ def complete_cs_capacity(receipt):
     return {row["pool"] for row in rows} == POOLS and not any(row.get("unverified") for row in rows)
 
 
-def two_idle_runners(receipt):
-    return sum(receipt.get("idle_pools", {}).values()) >= 2
-
-
 def other_site_pool(ranked, pool):
     site = pool.split("-")[1]
     return next((candidate for candidate in ranked if candidate.split("-")[1] != site), None)
 
 
 def placement_labels(receipt, run_id):
-    if two_idle_runners(receipt):
+    if two_idle_runners(receipt.get("idle_pools", {})):
         return [LABEL, LABEL]
     ranked, available = ranked_pools(receipt, run_id)
     plan = ranked[:1]
@@ -574,7 +572,7 @@ def recovery_label(receipt, run_id, attempted, group):
         return ranked[0]
     if group == 1 and SHANGHAI not in attempted and not any(available.values()) and complete_cs_capacity(receipt):
         return SHANGHAI
-    return None if LABEL in attempted else LABEL
+    return None
 
 
 def capacity_configs(environment):
@@ -596,7 +594,7 @@ def main():
     data = snapshot(capacity_configs(os.environ), placement=choose)
     if choose:
         labels = placement_labels(data, os.environ["GITHUB_RUN_ID"])
-        use_native = two_idle_runners(data)
+        use_native = two_idle_runners(data.get("idle_pools", {}))
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             for key, value in (("use_native", use_native), ("runner_labels", labels)):
                 print(key + "=" + json.dumps(value, separators=(",", ":")), file=output)

@@ -77,6 +77,16 @@ def fixture_reader(config):
         time.sleep(60)
     if error := config.get("error"):
         raise OSError(error)
+    if "nodes" in config:
+        nodes = {f"spec.nodeName=mo-standard-{node['node_id']}": site_reader(**node) for node in config["nodes"]}
+
+        def get(path, filters):
+            if path == cap.PODS_PATH:
+                return nodes[filters["fieldSelector"].split(",")[0]](path, filters)
+            if path == cap.CLASSES_PATH:
+                return next(iter(nodes.values()))(path, filters)
+            return [row for read in nodes.values() for row in read(path, filters)]
+        return get
     reader = site_reader(**{k: v for k, v in config.items() if k != "cold_error"})
     cold_failed = Event()
 
@@ -132,6 +142,18 @@ class Capacity(unittest.TestCase):
         mixed = {"jed": warm["jed"], "mty": {"site": "mty", "free": [160]}}
         self.assertEqual(cap.placement_labels(cap.snapshot(mixed, reader=fixture_reader, placement=True), 42),
                          ["cs-jed-nc-n1-pr-v1", "cs-mty-nc-n1-pr-v1"])
+
+    def test_idle_runners_in_an_excluded_pool_do_not_hide_its_cold_peer(self):
+        warm, cold = "cs-jed-nc-n1-pr-v1", "cs-jed-nc-n2-pr-v1"
+        inventory = {"jed": {"nodes": [
+            dict(site="jed", node_id=1, free=[0], minimum=2, replicas=2, runner_bound=2,
+                 runner_states=[{"ready": True, "phase": "Pending"}] * 2),
+            dict(site="jed", node_id=2, free=[160]),
+        ]}}
+        attempted = [cap.LABEL, warm]
+        receipt = cap.snapshot(inventory, reader=fixture_reader, placement=True, exclude=attempted)
+        self.assertEqual(receipt["idle_pools"], {warm: 2})
+        self.assertEqual(cap.recovery_label(receipt, 42, attempted, 0), cold)
 
     def test_disk_must_fit_whole_claim_and_not_block_other_sites(self):
         inventory = {site: dict(site=site, free=space)
@@ -338,7 +360,7 @@ class Capacity(unittest.TestCase):
         other_site = "cs-ruh-nc-n1-pr-v1"
         rows = [{"pool": pool, "slots": 0, "pending": 0} for pool in cap.POOLS]
         receipt = {"pools": rows}
-        self.assertEqual(cap.recovery_label(receipt, 42, [unavailable], 0), cap.LABEL)
+        self.assertIsNone(cap.recovery_label(receipt, 42, [unavailable], 0))
         self.assertEqual(cap.recovery_label(receipt, 42, [unavailable], 1), cap.SHANGHAI)
         self.assertIsNone(cap.recovery_label(receipt, 42, [cap.SHANGHAI, cap.LABEL], 1))
         self.assertIsNone(cap.recovery_label({"pools": rows[:-1]}, 42, [cap.LABEL], 1))

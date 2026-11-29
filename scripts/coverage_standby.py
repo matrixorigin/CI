@@ -34,10 +34,8 @@ FIRST_CS_POOLS = capacity.POOLS
 FIRST_POOL_MAX_AGE = 180
 # Include cold runner provisioning. A protected-branch canary took 154 seconds.
 POOL_WAIT_SECONDS = 180
-SHARED_RECHECK_SECONDS = 5 * 60
-SHARED_WAIT_SECONDS = 15 * 60
+CAPACITY_RECHECK_SECONDS = 5 * 60
 MAX_RESERVATIONS = 4
-HANDOFF_SECONDS = 60
 # Leave the rest of the hosted job for the admitted worker's execution.
 SELECTOR_RESERVATION_SECONDS = 30 * 60
 WORKER_READ_RECOVERY_SECONDS = 90
@@ -46,9 +44,9 @@ RESULT_RATE_LIMIT_RECOVERY_SECONDS = 60 * 60
 PROGRESS_INTERVAL = 300
 HANDOFF_POLLS = 60
 HANDOFF_POLL_SECONDS = 5
+CANCEL_CONFIRM_POLLS = 12
 DISPATCH_METADATA_POLLS = 24
 WORKER_METADATA_POLL_SECONDS = 5
-FIRST_POOL_ASSIGNMENT_GRACE = 2 * WORKER_METADATA_POLL_SECONDS
 # One deadline for both identity and grant, inside the workflow's 20-minute step.
 WORKER_ADMISSION_SECONDS = 19 * 60
 ADMISSION_ARTIFACT_POLLS = 4
@@ -330,10 +328,13 @@ def confirmed_rate_limit_hint(error):
 
 
 def rate_limit_pause(hint, previous):
-    if hint:
-        return hint, 0
-    backoff = max(RATE_LIMIT_FALLBACK_SECONDS, previous * 2)
-    return backoff, backoff
+    backoff = 0 if hint else max(RATE_LIMIT_FALLBACK_SECONDS, previous * 2)
+    delay = hint or backoff
+    # Cleanup runs in a separate Actions step, even if this one is interrupted.
+    if env := os.environ.get("GITHUB_ENV"):
+        with open(env, "a") as output:
+            print(f"COVERAGE_API_RETRY_AT={time.time() + delay}", file=output)
+    return delay, backoff
 
 
 def required_admission_read(read, *args, **kwargs):
@@ -502,15 +503,9 @@ def worker_labels(pool, site=None, scale_set=None):
 
 
 def unassigned(job):
-    return job is not None and job["status"] == "queued" and not (job.get("runner_id") or job.get("runner_name"))
-
-
-def assignment_pending(job):
-    if job is None:
-        return False
-    if job["status"] == "queued":
-        return not unassigned(job)
-    return job["status"] == "in_progress" and not (job.get("runner_id") and job.get("runner_name"))
+    return (job is not None and job["status"] == "queued"
+            and "runner_id" in job and job["runner_id"] in (None, 0)
+            and "runner_name" in job and job["runner_name"] in (None, ""))
 
 
 def observe(r, t, pool, *, cache=None):
@@ -519,7 +514,7 @@ def observe(r, t, pool, *, cache=None):
     try:
         data, now = get(f"/actions/runs/{r}/attempts/1/jobs?per_page=100")
     except urllib.error.HTTPError as error:
-        # A verified exact child can still be withdrawn without a job record.
+        # A missing observation cannot establish that the runner is unassigned.
         if (scale_set is not None and (error.code in (404, 408) or 500 <= error.code <= 599)
                 and not (error.headers or {}).get("Retry-After")):
             error.close()
@@ -537,7 +532,7 @@ def observe(r, t, pool, *, cache=None):
     for j in data["jobs"]:
         check(j["run_id"] == r and j["run_attempt"] == 1, "wrong job identity")
         if j["name"].split(" / ")[-1] == f"Coverage reservation {pool.upper()} group {t['group']}":
-            if scale_set is not None and not j.get("labels"):
+            if not j.get("labels"):
                 target.append(None)  # Job labels are not indexed yet.
             else:
                 check(sorted(j["labels"]) == sorted(worker_labels(pool, site, scale_set)), "wrong worker label")
@@ -557,10 +552,8 @@ def observe(r, t, pool, *, cache=None):
                   "runner is outside requested CS pool")
             runner_id = job.get("runner_id")
             check(runner_id is None or (type(runner_id) is int and runner_id >= 0), "invalid CS runner ID")
-        elif not name or not job.get("runner_id"):
-            check(not name or runner_matches_pool(name, pool), "unverified CS assignment")
-            # GitHub can expose in_progress before indexing both runner fields.
-            raise WorkerIdentityPending("runner assignment is not yet visible")
+        elif name:
+            check(runner_matches_pool(name, pool), "unverified runner assignment")
     return job, now
 
 
@@ -615,12 +608,11 @@ def dispatch(t, pool, revision, deadline, *, remember):
         if r:
             try:
                 reconcile_child_meta(r, t, pool, revision, wait_for_display_title=(r == returned_id))
-                # Shared placement still retries incomplete assignment metadata.
-                # An exact child leaves identity reconciliation with any job observation.
                 first_observation = observe(r, t, pool)
             except (OSError, WorkerIdentityPending) as error:
-                delay, _ = metadata_read_retry(error)
-                delay = delay or RATE_LIMIT_FALLBACK_SECONDS
+                delay, throttled = metadata_read_retry(error)
+                if throttled:
+                    delay, _ = rate_limit_pause(delay, 0)
                 if isinstance(error, WorkerIdentityPending):
                     pending = str(error)
                 elif isinstance(error, urllib.error.HTTPError):
@@ -737,32 +729,26 @@ def read_worker(phase, read, *args, deadline=float("inf"), retry_pending=True,
         return result
 
 
-def observe_handoff(r, t, pool, rev, *, assignment_deadline):
-    parent_meta(t)
-    meta = child_meta(r, t, pool, rev)
-    if meta["status"] == "completed":
-        return None, True
-    job, _ = observe(r, t, pool)
-    if assignment_pending(job) and time.monotonic() < assignment_deadline:
-        raise WorkerIdentityPending("runner assignment is not yet settled")
-    return job, False
-
-
-def request_cancellation(r, verify, deadline, *, confirming=False):
-    """Retry only after rechecking the exact child; return it if already terminal."""
+def request_cancellation(r, verify, deadline, *, confirming=False, may_cancel=None):
+    """Return False if a new job observation rules out a queue handoff."""
     rate_backoff = 0
+    if may_cancel is not None and read_worker(f"checking worker {r}", verify, deadline=deadline)["status"] == "completed":
+        return True
     for attempt in range(3):
+        if may_cancel is not None and not read_worker(f"checking worker {r} assignment", may_cancel, deadline=deadline):
+            return False
         try:
             with admission_window(deadline):
                 api(f"/actions/runs/{r}/cancel", {})
-            return None
+            return True
         except OSError as error:
             delay = 2
+            hint = None
             if isinstance(error, urllib.error.HTTPError):
                 try:
                     # The caller will verify completion after a conflict.
                     if error.code == 409 and confirming:
-                        return None
+                        return True
                     hint = confirmed_rate_limit_hint(error)
                     if hint is not None:
                         delay, rate_backoff = rate_limit_pause(hint, rate_backoff)
@@ -770,41 +756,40 @@ def request_cancellation(r, verify, deadline, *, confirming=False):
                         raise
                 finally:
                     error.close()
+            if hint is None:
+                # A lost POST response may mask an accepted cancellation.
+                # Finish withdrawing this child before considering any grant.
+                may_cancel = None
             if time.monotonic() + delay >= deadline:
                 raise
             time.sleep(delay)
             meta = read_worker(f"rechecking worker {r} after cancellation request", verify, deadline=deadline)
             if meta["status"] == "completed":
-                return meta
+                return True
             check(meta["status"] in ("queued", "pending", "requested", "waiting", "in_progress"),
                   "worker has an unexpected status")
             if attempt == 2:
                 raise
 
 
-def withdraw(r, t, pool, rev, deadline):
+def withdraw(r, t, pool, rev, deadline, *, may_cancel=None):
     # Only used before publishing any grant. If GitHub assigns the runner
     # between the final read and cancellation, that runner cannot run PR code.
-    deadline = min(deadline, time.monotonic() + HANDOFF_SECONDS)
-    check(time.monotonic() < deadline, "worker withdrawal deadline exceeded")
     verify = partial(child_meta, r, t, pool, rev)
-    meta = request_cancellation(r, verify, deadline, confirming=True)
-    for poll in range(HANDOFF_POLLS):
-        if meta is None:
-            if time.monotonic() >= deadline:
-                break
-            meta = read_worker(f"confirming worker {r} cancellation", verify, deadline=deadline)
+    if not request_cancellation(r, verify, deadline, confirming=True, may_cancel=may_cancel):
+        return False
+    # Bound ordinary polling separately from server-requested cooldowns.
+    for poll in range(CANCEL_CONFIRM_POLLS):
+        meta = read_worker(f"confirming worker {r} cancellation", verify, deadline=deadline)
         if meta["status"] == "completed":
-            return
-        if poll + 1 == HANDOFF_POLLS or time.monotonic() + HANDOFF_POLL_SECONDS >= deadline:
+            return True
+        if poll + 1 == CANCEL_CONFIRM_POLLS or time.monotonic() + HANDOFF_POLL_SECONDS >= deadline:
             break
         time.sleep(HANDOFF_POLL_SECONDS)
-        meta = None
     raise ValueError("worker termination not confirmed; replacement not dispatched")
 
 
-def wait_for_assignment(r, t, pool, job, cache, checkpoint, deadline):
-    interval = 15 if pool == "idc" or "scale_set" in t else 30
+def wait_for_assignment(r, t, pool, job, cache, interval, checkpoint, deadline):
     while not ready_to_grant(job, pool) and (job is None or job["status"] != "completed"):
         remaining = checkpoint - time.monotonic()
         if remaining <= 0:
@@ -820,7 +805,7 @@ def wait_for_assignment(r, t, pool, job, cache, checkpoint, deadline):
         except WorkerReadThrottled:
             raise
         except TimeoutError:
-            break  # Reconcile the reservation before deciding on withdrawal.
+            return None  # A stale observation cannot justify withdrawal.
     return job
 
 
@@ -828,41 +813,53 @@ def select_worker(t, label, deadline):
     """Give each label at most one ungranted reservation."""
     attempted = []
     configs = capacity.capacity_configs(os.environ)
-    while label is not None:
+    while time.monotonic() < deadline:
         attempted.append(label)
         pool = "idc" if label == capacity.SHANGHAI else "cs"
         t.pop("scale_set", None)
         if label in FIRST_CS_POOLS:
             t["scale_set"] = label
         r, rev, nonce, (job, _) = reserve(t, pool, deadline)
-        started = time.monotonic()
-        checkpoints = (SHARED_RECHECK_SECONDS, SHARED_WAIT_SECONDS) if label == capacity.LABEL else (POOL_WAIT_SECONDS,)
+        shared = label == capacity.LABEL
+        checkpoint = time.monotonic() + (CAPACITY_RECHECK_SECONDS if shared else POOL_WAIT_SECONDS)
+        interval = 30 if shared else 15
         cache = {}
-        replacement = None
-        for delay in checkpoints:
-            job = wait_for_assignment(r, t, pool, job, cache, min(deadline, started + delay), deadline)
+
+        def still_queued():
+            nonlocal job
+            job, _ = observe(r, t, pool)
+            return unassigned(job)
+
+        while time.monotonic() < deadline:
+            job = wait_for_assignment(r, t, pool, job, cache, interval, min(checkpoint, deadline), deadline)
+            if time.monotonic() >= deadline:
+                break
             if ready_to_grant(job, pool):
                 return r, nonce, pool
-            if len(attempted) < MAX_RESERVATIONS and deadline - time.monotonic() > capacity.SNAPSHOT_SECONDS:
+            ended = False
+            if job is None or job["status"] == "completed":
+                meta = read_worker(f"checking worker {r}", child_meta, r, t, pool, rev, deadline=deadline)
+                ended = meta["status"] == "completed"
+                job = None  # A finished job can precede the terminal run record.
+            replacement = None
+            if ((ended or unassigned(job)) and len(attempted) < MAX_RESERVATIONS
+                    and deadline - time.monotonic() > capacity.SNAPSHOT_SECONDS):
                 receipt = capacity.snapshot(configs, placement=True, exclude=tuple(attempted))
                 replacement = capacity.recovery_label(receipt, t["parent"], attempted, t["group"])
-            if (replacement is not None or time.monotonic() >= min(deadline, started + checkpoints[-1])
-                    or (job is not None and job["status"] == "completed")):
-                break
-            print(f"Group {t['group']}: no verified replacement; keeping {label} queued", flush=True)
-
-        # A runner may have started during the capacity refresh. Check its
-        # identity again before cancelling any ungranted worker.
-        assignment_deadline = min(deadline, time.monotonic() + FIRST_POOL_ASSIGNMENT_GRACE)
-        handoff = partial(observe_handoff, assignment_deadline=assignment_deadline)
-        job, ended = read_worker(f"{pool} worker {r} handoff", handoff, r, t, pool, rev, deadline=deadline)
-        if ready_to_grant(job, pool):
-            return r, nonce, pool
-        if not ended:
-            withdraw(r, t, pool, rev, deadline)
-        if replacement is not None:
-            print(f"Group {t['group']}: {label} ended without admission; requesting {replacement}", flush=True)
-        label = replacement
+                if ended and replacement is None and capacity.LABEL not in attempted:
+                    replacement = capacity.LABEL
+            if replacement is not None:
+                parent_meta(t, deadline=deadline)
+                if ended or withdraw(r, t, pool, rev, deadline, may_cancel=still_queued):
+                    print(f"Group {t['group']}: {label} ended without admission; requesting {replacement}", flush=True)
+                    label = replacement
+                    break
+            if ended:
+                raise ValueError(f"Coverage worker {r} ended before admission with no eligible replacement")
+            if not ready_to_grant(job, pool):
+                print(f"Group {t['group']}: keeping its reservation on {label}", flush=True)
+            checkpoint = time.monotonic() + CAPACITY_RECHECK_SECONDS
+            interval = 30
     raise TimeoutError(f"Coverage group {t['group']} could not acquire a runner within its queue budget")
 
 
@@ -1154,16 +1151,20 @@ def revoke():
     # The exact dispatch ticket owns an ungranted reservation even if main moved.
     revision = t["revision"] if granted else None
     deadline = time.monotonic() + WORKER_READ_RECOVERY_SECONDS
+    cooldown = float(os.environ.get("COVERAGE_API_RETRY_AT", 0)) - time.time()
+    if cooldown > 0:
+        if time.monotonic() + cooldown >= deadline:
+            raise WorkerReadThrottled(f"revoking worker {child}: GitHub cooldown exceeds the cleanup budget")
+        time.sleep(cooldown)
     verify = partial(verify, child, t, pool, revision)
     meta = read_worker(f"revoking worker {child}", verify, deadline=deadline)
-    if meta["status"] != "completed":
-        check(meta["status"] in ("queued", "pending", "requested", "waiting", "in_progress"),
-              "worker has an unexpected status")
-        meta = request_cancellation(child, verify, deadline)
-    if meta is None:
-        print(f"cancellation requested for coverage worker {child}", flush=True)
-    else:
+    if meta["status"] == "completed":
         print(f"coverage worker {child} is already complete", flush=True)
+        return
+    check(meta["status"] in ("queued", "pending", "requested", "waiting", "in_progress"),
+          "worker has an unexpected status")
+    request_cancellation(child, verify, deadline)
+    print(f"cancellation requested for coverage worker {child}", flush=True)
 
 
 def run_url(r):
