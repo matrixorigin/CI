@@ -5,6 +5,7 @@ import http.client
 import json
 import multiprocessing
 import os
+import queue
 import re
 import ssl
 import subprocess
@@ -24,7 +25,7 @@ MAX_BUCKET = 128  # The selector rejects out-of-range receipts.
 MAX_PAGE_BYTES = 8 * 1024 * 1024
 MAX_KUBECONFIG_BYTES = 64 * 1024
 KUBECONFIG_PARSE_SECONDS = 10
-SNAPSHOT_SECONDS = 120
+SNAPSHOT_SECONDS = 15  # Includes worker startup, kubeconfig parsing and API reads.
 ARC_API = "actions.github.com/v1alpha1"
 ARC_NAMESPACE = "cicd"
 ARC_PATH = f"/apis/{ARC_API}/namespaces/{ARC_NAMESPACE}"
@@ -271,6 +272,7 @@ def kubeconfig_connection(raw):
 
 
 def kube_reader(config):
+    deadline = time.monotonic() + SNAPSHOT_SECONDS
     if "kubeconfig" in config:
         base, ctx, token = kubeconfig_connection(config["kubeconfig"])
     else:
@@ -282,8 +284,6 @@ def kube_reader(config):
         headers["Authorization"] = "Bearer " + token
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
                                           urllib.request.HTTPSHandler(context=ctx), NoRedirect())
-    deadline = time.monotonic() + SNAPSHOT_SECONDS
-
     def get_items(path, filters):
         items, cursor = [], None
         for _ in range(8):
@@ -321,24 +321,40 @@ def snapshot(configs, reader=kube_reader):
     sites = [site for site in SITES if site in configs]
     if not sites:
         return receipt
-    # Each site's API budget starts after parsing. Give the parallel workers
-    # one shared parser allowance, not one extra wait per configured site.
-    using_kubeconfig = any(isinstance(configs[site], dict) and "kubeconfig" in configs[site]
-                           for site in sites)
-    deadline = time.monotonic() + SNAPSHOT_SECONDS + (KUBECONFIG_PARSE_SECONDS if using_kubeconfig else 0)
+    deadline = time.monotonic() + SNAPSHOT_SECONDS
+    completed = queue.Queue()
+    pending = set(sites)
+    offers = {}
+    usable = set()
+
+    def record(site, rows):
+        completed.put((time.monotonic(), site, rows))
+
     # The hosted step is on the critical path for both groups. Terminate any
     # unfinished site reads at exit, even if DNS or a streaming body is stuck.
     with multiprocessing.get_context("spawn").Pool(len(sites)) as pool:
-        reads = [(site, pool.apply_async(site_offer, (site, configs[site], reader))) for site in sites]
-        for site, result in reads:
+        for site in sites:
+            pool.apply_async(site_offer, (site, configs[site], reader),
+                             callback=lambda rows, site=site: record(site, rows),
+                             error_callback=lambda _, site=site: record(site, None))
+        # Consume in completion order, not in configured site order. A slow
+        # site must neither delay two usable offers nor hide completed ones.
+        while pending and len(usable) < 2:
             try:
-                rows = result.get(timeout=max(0, deadline - time.monotonic()))
-            except multiprocessing.TimeoutError:
-                rows = None
+                finished, site, rows = completed.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            if finished > deadline:
+                break
             if rows is None:
                 print(f"Capacity unavailable for {site.upper()}; will not target its pools.", flush=True)
             else:
-                receipt["pools"].extend(rows)
+                offers[site] = rows
+                usable.update(row["pool"] for row in rows if row["slots"] > row["pending"])
+            pending.remove(site)
+    if pending and len(usable) < 2:
+        print("CS capacity read reached its shared budget; unfinished sites were omitted.", flush=True)
+    receipt["pools"] = [row for site in sites for row in offers.get(site, ())]
     return receipt
 
 

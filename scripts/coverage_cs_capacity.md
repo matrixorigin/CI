@@ -37,16 +37,23 @@ connecting a site.
 No credential or Kubernetes resource body is passed to selectors or workers.
 Only a timestamp and numerical capacity counts for allowlisted pools are
 passed. Missing credentials, inaccessible data, stale data and insufficient
-resources fall back to the shared queue. Each site has up to 10 seconds for
-offline kubeconfig parsing, then up to 120 seconds to read capacity. Sites run
-in parallel; both groups share one preflight that waits up to 130 seconds when
-using kubeconfigs, or 120 seconds with only the JSON credential input. A slow
-or unavailable site is omitted while other completed reads remain usable. Equally
-suitable pools are spread by parent run ID. ARC 0.14 and 0.15 expose desired
+resources fall back to the shared queue. Sites run in parallel with one
+15-second collection budget for both groups, including worker startup, offline
+kubeconfig parsing and API reads. The parser's 10-second limit is inside that
+budget, not additional. Two distinct pools with positive net capacity are
+enough to return early. If the budget expires, only completed sites contribute,
+and any group without a usable offer goes to the shared queue. The optional
+read runs after authorization in its own hosted job, so its failure or timeout
+does not invalidate authorization. Equally suitable pools are spread by parent
+run ID. ARC 0.14 and 0.15 expose desired
 replicas on the owned `EphemeralRunnerSet`. Pods already bound to the candidate node count
 toward that target and already consume the node's resources. The remaining
 desired replicas reduce the offer. Validate read access, S3 fixture health and
 real allocations at the configured sites before enabling the repository setting.
+Use the exact production preflight identity for this check: verify the required
+list calls succeed, and use `kubectl auth can-i` to check that Secret access and
+mutating verbs are denied. A successful inventory read with a deployment
+kubeconfig is not evidence that this least-privilege check passed.
 
 Cordoned and terminating DirectPV drives contribute no work slots, even when
 their status is `Ready`.

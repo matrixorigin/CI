@@ -79,15 +79,15 @@ class Capacity(unittest.TestCase):
         inventory = {site: dict(site=site, free=space)
                      for site, space in (("jed", [34]), ("mnl2", [159]), ("ruh", [80, 79]))}
         receipt = cap.snapshot(inventory, reader=fixture_reader)
-        self.assertEqual(receipt["pools"], [
-            {"pool": "cs-jed-nc-n1-pr-v1", "slots": 0, "pending": 0},
+        self.assertEqual([row for row in receipt["pools"] if row["slots"] > row["pending"]], [
             {"pool": "cs-mnl2-nc-n1-pr-v1", "slots": 1, "pending": 0},
             {"pool": "cs-ruh-nc-n1-pr-v1", "slots": 1, "pending": 0},
         ])
         self.assertCountEqual(standby.first_cs_pool_plan(json.dumps(receipt), receipt["captured_at"]),
                               ("cs-mnl2-nc-n1-pr-v1", "cs-ruh-nc-n1-pr-v1"))
-        row, = cap.collect_site("jed", site_reader("jed", [63, 73]))
-        self.assertEqual(row["slots"], 0)
+        for free in ([34], [63, 73]):
+            row, = cap.collect_site("jed", site_reader("jed", free))
+            self.assertEqual(row["slots"], 0)
 
     def test_allocatable_pending_and_node_readiness(self):
         for kwargs, expected in [
@@ -184,17 +184,34 @@ class Capacity(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 12)
         self.assertEqual(receipt["pools"], [{"pool": "cs-jed-nc-n1-pr-v1", "slots": 1, "pending": 0}])
 
-    def test_snapshot_adds_one_parser_allowance_for_parallel_sites(self):
-        legacy = {"mty": {"token": "legacy"}, "jed": None}
-        kubeconfig = {"mty": {"kubeconfig": "test-mty"}, "jed": {"kubeconfig": "test-jed"}}
-        for configs, budget in ((legacy, 120), (kubeconfig, 130)):
-            with self.subTest(budget=budget), patch.object(cap.time, "monotonic", return_value=100), \
-                 patch.object(cap.multiprocessing, "get_context") as context:
-                workers = context.return_value.Pool.return_value.__enter__.return_value
-                result = workers.apply_async.return_value
-                result.get.return_value = []
-                cap.snapshot(configs)
-                self.assertEqual([call.kwargs["timeout"] for call in result.get.call_args_list], [budget, budget])
+    def test_two_healthy_sites_can_dispatch_without_waiting_for_first_site(self):
+        inventory = {"mty": {"stall": True, "kubeconfig": "test-only"},
+                     "jed": {"site": "jed", "free": [80]}, "ruh": {"site": "ruh", "free": [80]}}
+        start = time.monotonic()
+        with patch.object(cap, "SNAPSHOT_SECONDS", 5):
+            receipt = cap.snapshot(inventory, reader=fixture_reader)
+        self.assertLess(time.monotonic() - start, 4)
+        raw = json.dumps(receipt)
+        self.assertCountEqual(standby.first_cs_pool_plan(raw, receipt["captured_at"], parent=42),
+                              ("cs-jed-nc-n1-pr-v1", "cs-ruh-nc-n1-pr-v1"))
+
+    def test_budget_exhausted_for_both_input_formats_keeps_shared_queue(self):
+        collect = cap.snapshot
+        for extra in ({}, {"kubeconfig": "test-only"}):
+            inventory = {site: {"stall": True, **extra} for site in ("mty", "jed")}
+            with self.subTest(kubeconfig=bool(extra)), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp, "outputs")
+                start = time.monotonic()
+                with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}, clear=True), \
+                     patch.object(cap, "SNAPSHOT_SECONDS", 1), \
+                     patch.object(cap, "capacity_configs", return_value=inventory), \
+                     patch.object(cap, "snapshot", side_effect=lambda configs: collect(configs, reader=fixture_reader)), \
+                     patch("builtins.print") as log:
+                    cap.main()
+                self.assertLess(time.monotonic() - start, 4)
+                self.assertFalse(output.exists())
+                self.assertIn("keeping the shared queue", str(log.call_args_list))
+                self.assertEqual(standby.first_cs_pool_plan("", time.time()), ())
 
     def test_output_is_aggregate_only_and_empty_credentials_keep_shared_queue(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -346,14 +363,17 @@ class Capacity(unittest.TestCase):
     def test_only_authorized_first_attempts_on_supported_bases_can_read_capacity(self):
         workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
         entry = (workflows / "coverage-ut-standby.yaml").read_text()
-        before, capacity = entry.split("      - id: capacity\n", 1)
+        before, capacity = entry.split("\n  read_cs_capacity:", 1)
         capacity = capacity.split("\n  legacy:", 1)[0]
         self.assertIn("id: entry", before)
         self.assertIn("Retain the authorized PR head receipt", before)
-        step_timeout = int(re.search(r"^        timeout-minutes: (\d+)$", capacity, re.MULTILINE).group(1))
-        self.assertGreater(step_timeout * 60, cap.SNAPSHOT_SECONDS + cap.KUBECONFIG_PARSE_SECONDS)
-        for gate in ("inputs.enable_cs_first_pool", "steps.entry.outputs.route == 'cache'",
-                     "steps.entry.outputs.allowed == 'true'", "github.run_attempt == 1",
+        self.assertNotIn("coverage_cs_capacity.py", before)
+        self.assertLessEqual(cap.SNAPSHOT_SECONDS, 15)
+        self.assertLess(cap.KUBECONFIG_PARSE_SECONDS, cap.SNAPSHOT_SECONDS)
+        for gate in ("needs: check_coverage_eligibility", "continue-on-error: true",
+                     "timeout-minutes: 2", "timeout-minutes: 1", "inputs.enable_cs_first_pool",
+                     "needs.check_coverage_eligibility.outputs.route == 'cache'",
+                     "needs.check_coverage_eligibility.outputs.allowed == 'true'", "github.run_attempt == 1",
                      "github.repository == 'matrixorigin/matrixone'",
                      "github.event_name == 'pull_request_target'",
                      "entrypoint.yaml@refs/heads/main", "github.event.pull_request.base.ref == 'main'",
@@ -366,6 +386,18 @@ class Capacity(unittest.TestCase):
         for site in cap.SITES:
             name = f"CS_COVERAGE_CAPACITY_KUBECONFIG_{site.upper()}"
             self.assertIn(name + ": ${{ secrets." + name + " }}", capacity)
+            self.assertNotIn("secrets." + name, before)
+
+    def test_optional_capacity_failure_or_skip_does_not_gate_the_dispatch(self):
+        entry = (Path(__file__).resolve().parents[1] / ".github/workflows/coverage-ut-standby.yaml").read_text()
+        route = entry.split("\n  ut-coverage-linux-x86:", 1)[1].split("\n  merge-coverage-groups:", 1)[0]
+        self.assertIn("needs: [check_coverage_eligibility, read_cs_capacity]", route)
+        condition = route.split("if: >-", 1)[1].split("strategy:", 1)[0]
+        self.assertIn("!cancelled() && needs.check_coverage_eligibility.result == 'success'", condition)
+        self.assertIn("needs.check_coverage_eligibility.outputs.allowed == 'true'", condition)
+        self.assertNotIn("read_cs_capacity", condition)
+        self.assertIn("needs.read_cs_capacity.result == 'success' && needs.read_cs_capacity.outputs.snapshot || ''",
+                      route)
 
 
 if __name__ == "__main__":
