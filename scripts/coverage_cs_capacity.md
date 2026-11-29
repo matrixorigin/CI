@@ -1,10 +1,13 @@
 # Coverage runner placement
 
 The protected PR workflow authorizes the exact head before choosing a
-runner. Its existing hosted eligibility job reads CS capacity once for
-both groups, with one 15-second budget. Each group joins GitHub Actions
-once as a native job. The assigned worker verifies the runner and uses
-the site's local storage.
+runner. Its existing hosted eligibility job reads ARC state for both
+groups under one 15-second budget. Two verified spare online runners
+send both groups straight to the shared CS queue. A single spare online
+runner can fill one group while the collector checks cold capacity for
+the other. The cold scan reuses the ARC data. Each group joins GitHub
+Actions once as a native job. The assigned worker verifies the runner
+and uses the site's local storage.
 
 Prefer CS pools with verified capacity and spread the groups across
 sites when possible. A slot is a registered idle runner or room to
@@ -17,9 +20,12 @@ Missing inventory and uncertain runner status leave the unmatched
 groups on the shared CS queue. A failed-job rerun uses the shared CS
 queue and checks the live PR again.
 
-The snapshot is advisory. Another job can claim capacity after the
-read, and GitHub keeps the selected label for a queued job. Inspect
-the assigned pool and ARC events if the runner cannot start.
+The snapshot is advisory. ARC's desired replica count can include other
+jobs waiting for runners. The shared-queue decision deducts that demand
+from registered runners and skips pools whose desired count is capped.
+Another job can claim capacity after the read, and GitHub keeps the
+selected label for a queued job. Inspect the assigned pool and ARC
+events if the runner cannot start.
 
 ## Capacity credentials and diagnostics
 

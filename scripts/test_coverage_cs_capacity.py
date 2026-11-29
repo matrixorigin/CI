@@ -12,7 +12,8 @@ HOST = "mo-standard-1"
 PROFILE = "matrixone.cloud/profile"
 
 
-def site_reader(site, free, *, replicas=0, limit=None, runner_bound=False, pod_cpu="0", pod_mem="0", ready=True, taints=()):
+def site_reader(site, free, *, replicas=0, limit=None, minimum=0, runner_states=(),
+                runner_bound=False, pod_cpu="0", pod_mem="0", ready=True, taints=()):
     name = f"cs-{site}-nc-n1-pr-v1"
     node = {"metadata": {"name": HOST, "labels": {"kubernetes.io/hostname": HOST, PROFILE: "cn.cloudsigma"}},
             "spec": {"taints": list(taints)},
@@ -25,15 +26,21 @@ def site_reader(site, free, *, replicas=0, limit=None, runner_bound=False, pod_c
                 "volumes": [{"name": "work", "ephemeral": {"volumeClaimTemplate": {
                     "spec": {"storageClassName": cap.WORK_CLASS, "resources": {"requests": {"storage": "80Gi"}}}}}}]}
     scale = {"metadata": {"name": name, "uid": "scale-uid", "generation": 1, "annotations": {"runner-scale-set-id": "1"}},
-             "spec": {"runnerScaleSetName": name, "runnerScaleSetLabels": [cap.LABEL],
+             "spec": {"runnerScaleSetName": name, "runnerScaleSetLabels": [cap.LABEL], "minRunners": minimum,
                       "template": {"spec": template}},
              "status": {"phase": "Running", "observedGeneration": 1}}
     if limit is not None:
         scale["spec"]["maxRunners"] = limit
-    runner_set = {"metadata": {"name": name, "ownerReferences": [
+    runner_set = {"metadata": {"name": name, "uid": f"{name}-set", "ownerReferences": [
                       {"apiVersion": cap.ARC_API, "kind": "AutoscalingRunnerSet", "name": name,
                        "uid": "scale-uid", "controller": True}]},
                   "spec": {"replicas": replicas} if replicas else {}}
+    runners = [
+        {"metadata": {"uid": f"{name}-{i}", "ownerReferences": [
+            {"apiVersion": cap.ARC_API, "kind": "EphemeralRunnerSet", "name": name,
+             "uid": runner_set["metadata"]["uid"], "controller": True}]},
+         "status": state} for i, state in enumerate(runner_states)
+    ]
     drives = [{"metadata": {"labels": {"directpv.min.io/node": HOST, "directpv.min.io/tier": "ephemeral"}},
                "status": {"status": "Ready", "freeCapacity": value * cap.GIB,
                           "topology": {"directpv.min.io/identity": "allowed"}}} for value in free]
@@ -55,7 +62,7 @@ def site_reader(site, free, *, replicas=0, limit=None, runner_bound=False, pod_c
                 raise AssertionError("capacity read must be limited to a candidate node")
             return [pod]
         return {cap.NODES_PATH: [node], cap.ARS_PATH: [scale], cap.CLASSES_PATH: [storage_class],
-                cap.DRIVES_PATH: drives, cap.ERS_PATH: [runner_set]}[path]
+                cap.DRIVES_PATH: drives, cap.ERS_PATH: [runner_set], cap.RUNNERS_PATH: runners}[path]
 
     return get
 
@@ -65,10 +72,50 @@ def fixture_reader(config):
         time.sleep(60)
     if error := config.get("error"):
         raise OSError(error)
-    return site_reader(**config)
+    reader = site_reader(**{k: v for k, v in config.items() if k != "cold_error"})
+
+    def get(path, filters):
+        if config.get("cold_error") and path == cap.NODES_PATH:
+            raise OSError("cold capacity unavailable")
+        return reader(path, filters)
+
+    return get
 
 
 class Capacity(unittest.TestCase):
+    def test_online_capacity_can_skip_cold_inventory(self):
+        ready = {"ready": True, "phase": "Running"}
+        for name, minimum, states, available in (
+                ("two idle", 2, [ready, ready], 2),
+                ("reserved for existing jobs", 0, [ready, ready], 0),
+                ("job request without workflow job ID", 2, [ready, {**ready, "jobRequestId": 3}], 1)):
+            with self.subTest(name=name):
+                reader = site_reader("jed", [80], minimum=minimum, replicas=2, runner_states=states)
+                paths = []
+                idle = []
+
+                def get(path, filters):
+                    paths.append(path)
+                    return reader(path, filters)
+
+                cap.collect_site("jed", get, idle.append)
+                self.assertEqual(idle, [{"cs-jed-nc-n1-pr-v1": available}] if available else [])
+                if available == 2:
+                    self.assertEqual(paths, [cap.ARS_PATH, cap.ERS_PATH, cap.RUNNERS_PATH])
+                else:
+                    self.assertIn(cap.DRIVES_PATH, paths)
+                    self.assertEqual(paths.count(cap.RUNNERS_PATH), 1)
+
+    def test_idle_observations_survive_cold_inventory_failure(self):
+        ready = {"ready": True, "phase": "Running"}
+        warm = {site: dict(site=site, free=[0], minimum=1, replicas=1,
+                           runner_states=[ready], cold_error=True) for site in ("jed", "mty")}
+        self.assertEqual(cap.placement_labels(cap.snapshot(warm, reader=fixture_reader, placement=True), 42),
+                         [cap.LABEL, cap.LABEL])
+        mixed = {"jed": warm["jed"], "mty": {"site": "mty", "free": [160]}}
+        self.assertEqual(cap.placement_labels(cap.snapshot(mixed, reader=fixture_reader, placement=True), 42),
+                         ["cs-jed-nc-n1-pr-v1", "cs-mty-nc-n1-pr-v1"])
+
     def test_disk_must_fit_whole_claim_and_not_block_other_sites(self):
         inventory = {site: dict(site=site, free=space)
                      for site, space in (("jed", [34]), ("mnl2", [159]), ("ruh", [80, 79]))}

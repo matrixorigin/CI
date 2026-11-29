@@ -116,18 +116,58 @@ def runner_set(ars, ephemeral_sets):
     return None
 
 
-def pool_offer(ars, node, drives, active_pods, ephemeral_sets, runners):
+def active_coverage_set(ars, ephemeral_sets):
     metadata, spec, status = ars["metadata"], ars["spec"], ars["status"]
     pool = metadata["name"]
-    host = node["metadata"]["name"]
-    template = spec["template"]["spec"]
     if (spec.get("runnerScaleSetName") != pool or LABEL not in spec.get("runnerScaleSetLabels", [])
             or metadata.get("deletionTimestamp") or not metadata.get("annotations", {}).get("runner-scale-set-id")
             or status.get("observedGeneration", metadata.get("generation")) != metadata.get("generation")
-            or status.get("phase") != "Running" or not ready_node(node, template, host)):
+            or status.get("phase") != "Running"):
         return None
-    active_set = runner_set(ars, ephemeral_sets)
-    if active_set is None:
+    return runner_set(ars, ephemeral_sets)
+
+
+def has_job(state):
+    return bool(state.get("jobId") or state.get("jobRequestId"))
+
+
+def online(state):
+    return state.get("ready") is True and state.get("phase") == "Running"
+
+
+def spare_online_runners(pools, runners):
+    # The desired count includes warm replicas and jobs already assigned
+    # by ARC. Newly registered runners for those jobs do not fill our gap.
+    owners = {}
+    for ars, active_set in pools:
+        spec = ars["spec"]
+        desired = active_set["spec"].get("replicas", 0)
+        minimum, maximum = spec.get("minRunners", 0), spec.get("maxRunners")
+        if (type(desired) is int and desired > 0 and type(minimum) is int and minimum >= 0
+                and (maximum is None or (type(maximum) is int and desired < maximum))
+                and active_set["metadata"].get("uid")):
+            owners[active_set["metadata"]["uid"]] = (ars["metadata"]["name"], max(0, desired - minimum), 0, 0)
+    if not owners:
+        return {}
+    for runner in runners().values():
+        state = runner.get("status", {})
+        if not online(state):
+            continue
+        for ref in runner["metadata"].get("ownerReferences", []):
+            if (ref.get("controller") is True and ref.get("kind") == "EphemeralRunnerSet"
+                    and ref.get("apiVersion") == ARC_API and ref.get("uid") in owners):
+                pool, assigned, registered, busy = owners[ref["uid"]]
+                owners[ref["uid"]] = pool, assigned, registered + 1, busy + has_job(state)
+                break
+    return {pool: spare for pool, assigned, registered, busy in owners.values()
+            if (spare := registered - max(assigned, busy)) > 0}
+
+
+def pool_offer(ars, node, drives, active_pods, active_set, runners):
+    pool, spec = ars["metadata"]["name"], ars["spec"]
+    host = node["metadata"]["name"]
+    template = spec["template"]["spec"]
+    if not ready_node(node, template, host):
         return None
     replicas = active_set["spec"].get("replicas", 0)  # Zero is omitted by ARC.
     limit = spec.get("maxRunners")
@@ -176,19 +216,39 @@ def pool_offer(ars, node, drives, active_pods, ephemeral_sets, runners):
                       if r.get("controller") and r.get("kind") == "EphemeralRunner"), {})
         runner = known_runners.get(owner.get("uid"), {})
         state = runner.get("status", {})
-        if state.get("jobId"):
+        if has_job(state):
             continue
-        if state.get("ready") is True and state.get("phase") == "Running":
+        if online(state):
             row["idle"] = row.get("idle", 0) + 1
         else:
             row["unverified"] = True
     return row
 
 
-def collect_site(site, get_items):
+def collect_site(site, get_items, report_idle=None):
     """Return aggregate slots only; do not carry Kubernetes objects into Actions outputs."""
+    scales = [ars for ars in get_items(ARS_PATH, {})
+              if ars["metadata"]["name"] in POOLS and ars["metadata"]["name"].startswith(f"cs-{site}-")]
+    ephemeral_sets = get_items(ERS_PATH, {})
+    pools = [(ars, active_set) for ars in scales if (active_set := active_coverage_set(ars, ephemeral_sets))]
+    if not pools:
+        return []
+
+    @cache
+    def runners():
+        try:
+            return {r["metadata"]["uid"]: r for r in get_items(RUNNERS_PATH, {})
+                    if not r["metadata"].get("deletionTimestamp")}
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+            # A denied runner-status read does not discard cold capacity.
+            return {}
+
+    if report_idle is not None and (idle := spare_online_runners(pools, runners)):
+        report_idle(idle)
+        if sum(idle.values()) >= 2:
+            return []
+
     nodes = {n["metadata"]["name"]: n for n in get_items(NODES_PATH, {})}
-    scales = get_items(ARS_PATH, {})
     storage_class, = [c for c in get_items(CLASSES_PATH, {"fieldSelector": f"metadata.name={WORK_CLASS}"})
                       if c["metadata"]["name"] == WORK_CLASS]
     if (storage_class["provisioner"] != "directpv-min-io"
@@ -201,27 +261,16 @@ def collect_site(site, get_items):
             all(d["status"].get("topology", {}).get(req["key"]) in req["values"]
                 for req in term["matchLabelExpressions"])
             for term in terms)]
-    ephemeral_sets = get_items(ERS_PATH, {})
-    @cache
-    def runners():
-        try:
-            return {r["metadata"]["uid"]: r for r in get_items(RUNNERS_PATH, {})
-                    if not r["metadata"].get("deletionTimestamp")}
-        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
-            # A denied runner-status read does not discard cold capacity.
-            return {}
     rows = []
-    for ars in scales:
+    for ars, active_set in pools:
         pool = ars["metadata"]["name"]
-        if pool not in POOLS or not pool.startswith(f"cs-{site}-"):
-            continue
         host = f"mo-standard-{pool.split('-')[3][1:]}"
         if host not in nodes:
             continue
         pods = get_items(PODS_PATH, {"fieldSelector": f"spec.nodeName={host},status.phase!=Succeeded,status.phase!=Failed"})
         active = [p for p in pods if p["spec"].get("nodeName") == host
                   and p["status"]["phase"] not in ("Succeeded", "Failed")]
-        if row := pool_offer(ars, nodes[host], drives, active, ephemeral_sets, runners):
+        if row := pool_offer(ars, nodes[host], drives, active, active_set, runners):
             rows.append(row)
     return rows
 
@@ -321,20 +370,20 @@ def kube_reader(config):
     return get_items
 
 
-def site_offer(site, config, reader):
+def site_offer(site, config, reader, report_idle):
     try:
-        return collect_site(site, reader(config))
+        return collect_site(site, reader(config), report_idle)
     except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError, OSError, http.client.HTTPException):
         # Connection errors can include endpoints and headers. Return no details.
         return None
 
 
-def send_site_offer(site, config, reader, directory, result):
+def send_site_offer(site, config, reader, directory, placement, result):
     os.setsid()
     if "kubeconfig" in config:
         config = {**config, "directory": directory}
     with result:
-        result.send(site_offer(site, config, reader))
+        result.send(site_offer(site, config, reader, result.send if placement else None))
 
 
 def stop_site(process):
@@ -369,7 +418,8 @@ def snapshot(configs, reader=kube_reader, *, placement=False):
             receiver, sender = ctx.Pipe(duplex=False)
             cleanup.enter_context(receiver)
             with sender:
-                process = ctx.Process(target=send_site_offer, args=(site, configs[site], reader, directory, sender))
+                process = ctx.Process(target=send_site_offer,
+                                      args=(site, configs[site], reader, directory, placement, sender))
                 process.start()
             cleanup.callback(stop_site, process)
             pending[receiver] = site
@@ -378,13 +428,20 @@ def snapshot(configs, reader=kube_reader, *, placement=False):
             if not ready:
                 break
             for receiver in ready:
-                site = pending.pop(receiver)
                 try:
-                    rows = receiver.recv()
+                    message = receiver.recv()
                 except EOFError:
+                    pending.pop(receiver)
                     continue
-                if rows is not None:
-                    completed[site] = rows
+                if isinstance(message, dict):
+                    idle = receipt.setdefault("idle_pools", {})
+                    idle.update(message)
+                    if sum(idle.values()) >= 2:
+                        return receipt
+                else:
+                    site = pending.pop(receiver)
+                    if message is not None:
+                        completed[site] = message
             # When another site is still responding, prefer spreading the two
             # groups across sites within the existing collection deadline.
             if placement and sum(any(net_slots(row) for row in rows) for rows in completed.values()) >= 2:
@@ -400,10 +457,16 @@ def snapshot(configs, reader=kube_reader, *, placement=False):
 
 
 def placement_labels(receipt, run_id):
+    idle = receipt.get("idle_pools", {})
+    if sum(idle.values()) >= 2:
+        return [LABEL, LABEL]
     rows = {row["pool"]: row for row in receipt["pools"]}
     available = {pool: net_slots(row) for pool, row in rows.items() if pool in POOLS}
+    for pool, slots in idle.items():
+        available[pool] = max(slots, available.get(pool, 0))
     ranked = sorted((p for p, count in available.items() if count),
-                    key=lambda p: (-available[p], hashlib.sha256(f"{run_id}:{p}".encode()).digest()))
+                    key=lambda p: (-bool(idle.get(p) or rows.get(p, {}).get("idle")), -available[p],
+                                   hashlib.sha256(f"{run_id}:{p}".encode()).digest()))
     plan = ranked[:1]
     if ranked:
         first = ranked[0]
@@ -440,7 +503,10 @@ def main():
         labels = placement_labels(data, os.environ["GITHUB_RUN_ID"])
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             print("runner_labels=" + json.dumps(labels, separators=(",", ":")), file=output)
-        print(f"Observed {len(data['pools'])} of {len(POOLS)} approved CS pools.")
+        if sum(data.get("idle_pools", {}).values()) >= 2:
+            print("Two online CS runners are idle. Using the shared queue.")
+        else:
+            print(f"Observed {len(data['pools'])} of {len(POOLS)} approved CS pools.")
         print("Coverage runner labels: " + ", ".join(labels))
     else:
         print(json.dumps(data, separators=(",", ":")))
