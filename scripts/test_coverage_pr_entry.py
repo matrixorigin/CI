@@ -202,12 +202,11 @@ class EntryTest(unittest.TestCase):
             self.assertEqual(route(CALLER, self.event, self.pr, 204, self.verify_fixture), {
                 "route":"cache", "allowed":"true", "head_sha":"a"*40, "head_repository":"example/matrixone"})
         wf = (ROOT/".github/workflows/coverage-ut.yaml").read_text()
-        self.assertIn("steps.placement.outcome == 'success' && steps.placement.outputs.use_native == 'true'", wf)
         self.assertIn("(steps.placement.outcome == 'success' && steps.placement.outputs.runner_labels) || '[\"\",\"\"]'", wf)
         self.assertIn("runner_label: ${{ fromJSON(needs.check_coverage_eligibility.outputs.runner_labels)[matrix.group] }}", wf)
-        self.assertIn("uses: ./.github/workflows/coverage-worker.yaml", wf)
+        self.assertIn("uses: ./.github/workflows/coverage-queue-handoff.yaml", wf)
+        self.assertNotIn("uses: ./.github/workflows/coverage-worker.yaml", wf)
         worker = (ROOT/".github/workflows/coverage-worker.yaml").read_text()
-        self.assertIn("inputs.ticket == '' && inputs.runner_label == 'cs-node-cache-7c14g'", worker)
         self.assertLess(worker.index("scripts.coverage_standby admit"), worker.index("Checkout MatrixOne source"))
 
     def test_actual_placement_guard(self):
@@ -320,20 +319,15 @@ class EntryTest(unittest.TestCase):
     def test_group_retry_uses_verified_head_and_rechecks_live_authorization(self):
         workflows = ROOT / ".github/workflows"
         caller = (workflows / "coverage-ut.yaml").read_text()
-        worker = (workflows / "coverage-worker.yaml").read_text()
+        selector = (workflows / "coverage-queue-handoff.yaml").read_text()
         self.assertIn("source: ${{ needs.check_coverage_eligibility.outputs.head_repository }}", caller)
         self.assertIn("head: ${{ needs.check_coverage_eligibility.outputs.head_sha }}", caller)
-        self.assertIn("COVERAGE_ADMITTED_SOURCE: ${{ inputs.source }}", worker)
-        self.assertIn("COVERAGE_ADMITTED_HEAD: ${{ inputs.head }}", worker)
+        self.assertIn("COVERAGE_ADMITTED_SOURCE: ${{ inputs.source }}", selector)
+        self.assertIn("COVERAGE_ADMITTED_HEAD: ${{ inputs.head }}", selector)
         marker = "name: Verify retry eligibility and pinned source"
-        check = worker.split(marker, 1)[1]
+        check = selector.split(marker, 1)[1]
         gate = check.split("      run: ", 1)[1].splitlines()[0]
-        retry = worker.split("    - name: Load the reviewed client for a direct retry", 1)[1]
-        retry = retry.split("    - name: Install CS runner build dependencies", 1)[0]
-        self.assertEqual(retry.count("if: github.run_attempt > 1"), 3)
-        self.assertLess(worker.index(marker), worker.index("    - name: Checkout MatrixOne source"))
-        self.assertLess(worker.index("name: Verify assigned runner before checkout"),
-                        worker.index("name: Reauthorize the exact live PR before retrying a direct worker"))
+        self.assertLess(selector.index(marker), selector.index("scripts.coverage_standby choose"))
         source = self.pr["head"]["repo"]["full_name"]
         head = self.pr["head"]["sha"]
         for label, attempt, admitted_source, admitted_head, member, stale, allowed in (
@@ -382,15 +376,15 @@ class EntryTest(unittest.TestCase):
                 self.assertEqual(subprocess.run(["bash", "-c", gate], env=gate_env).returncode,
                                  0 if allowed else 1)
 
-    def test_release_opt_in_reaches_the_native_worker_and_retry(self):
+    def test_release_opt_in_reaches_the_selector_and_retry(self):
         workflows = ROOT / ".github/workflows"
         caller = (workflows / "coverage-ut.yaml").read_text()
-        worker = (workflows / "coverage-worker.yaml").read_text()
+        selector = (workflows / "coverage-queue-handoff.yaml").read_text()
         self.assertIn("COVERAGE_ENABLE_4_2_DEV: ${{ inputs.enable_4_2_dev }}", caller)
         self.assertIn("enable_4_2_dev: ${{ inputs.enable_4_2_dev }}", caller)
-        self.assertIn("COVERAGE_ENABLE_4_2_DEV: ${{ inputs.enable_4_2_dev }}", worker)
-        self.assertIn(RELEASE_ENTRY, worker)
-        self.assertIn("inputs.enable_4_2_dev && github.event.pull_request.base.ref == '4.2-dev'", worker)
+        self.assertIn("COVERAGE_ENABLE_4_2_DEV: ${{ inputs.enable_4_2_dev }}", selector)
+        self.assertIn(RELEASE_ENTRY, selector)
+        self.assertIn("inputs.enable_4_2_dev && github.event.pull_request.base.ref == '4.2-dev'", selector)
 
     def test_release_retry_checks_fixture_again_and_emits_exact_base(self):
         self.event["pull_request"]["base"]["ref"] = self.pr["base"]["ref"] = RELEASE_BASE

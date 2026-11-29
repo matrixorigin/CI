@@ -404,12 +404,12 @@ class Capacity(unittest.TestCase):
         out.assert_called_once()
         self.assertEqual(json.loads(out.call_args.args[0]), receipt)
 
-    def test_cli_uses_native_only_for_two_verified_idle_runners(self):
+    def test_cli_emits_labels_and_observation_time(self):
         label = "cs-ruh-nc-n1-pr-v1"
-        for offers, native, labels in (
-            ({"pools": []}, False, [cap.LABEL, cap.LABEL]),
-            ({"pools": [{"pool": label, "slots": 1, "pending": 0}]}, False, [label, cap.LABEL]),
-            ({"pools": [], "idle_pools": {label: 2}}, True, [cap.LABEL, cap.LABEL]),
+        for offers, labels in (
+            ({"pools": []}, [cap.LABEL, cap.LABEL]),
+            ({"pools": [{"pool": label, "slots": 1, "pending": 0}]}, [label, cap.LABEL]),
+            ({"pools": [], "idle_pools": {label: 2}}, [cap.LABEL, cap.LABEL]),
         ):
             with self.subTest(offers=offers), tempfile.TemporaryDirectory() as root:
                 path = Path(root, "output")
@@ -418,7 +418,6 @@ class Capacity(unittest.TestCase):
                      patch.object(cap, "snapshot", return_value={"captured_at": 123, **offers}):
                     cap.main()
                 output = dict(line.split("=", 1) for line in path.read_text().splitlines())
-                self.assertIs(json.loads(output["use_native"]), native)
                 self.assertEqual(json.loads(output["runner_labels"]), labels)
                 self.assertEqual(output["captured_at"], "123")
 

@@ -5,9 +5,8 @@ on:
       group: {type: number, required: true}
       source: {type: string, required: true}
       head: {type: string, required: true}
-      enable_4_2_dev: {type: boolean, default: false}
       runner_label: {type: string, default: 'cs-node-cache-7c14g'}
-      ticket: {type: string, default: ''}
+      ticket: {type: string, required: true}
     secrets:
       TOKEN_ACTION: {required: false}
       CS_COVERAGE_CACHE_READ_TOKEN: {required: false}
@@ -22,22 +21,14 @@ on:
       S3APISECRET: {required: false}
 jobs:
   worker:
-    name: >-
-      ${{ inputs.ticket != '' && format('Coverage reservation {0} group {1}',
-      inputs.runner_label == 'amd64-mo-shanghai-ut-safe' && 'IDC' || 'CS', inputs.group)
-      || format('UT Coverage group {0}', inputs.group) }}
+    name: Coverage reservation ${{ inputs.runner_label == 'amd64-mo-shanghai-ut-safe' && 'IDC' || 'CS' }} group ${{ inputs.group }}
     if: >-
-      github.repository == 'matrixorigin/matrixone' &&
-      (inputs.group == 0 || inputs.group == 1) &&
-      ((github.event_name == 'pull_request_target' && inputs.ticket == '' && inputs.runner_label == 'cs-node-cache-7c14g' &&
-      inputs.source == github.event.pull_request.head.repo.full_name && inputs.head == github.event.pull_request.head.sha &&
-      ((github.event.pull_request.base.ref == 'main' && github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/main') ||
-      (inputs.enable_4_2_dev && github.event.pull_request.base.ref == '4.2-dev' &&
-      contains(fromJSON('["matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/main","matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/4.2-dev"]'), github.workflow_ref)))) ||
-      (github.event_name == 'workflow_dispatch' && github.actor == 'github-actions[bot]' && github.run_attempt == 1 && inputs.ticket != '' &&
-      github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/coverage-standby-worker.yaml@refs/heads/main'))
+      github.repository == 'matrixorigin/matrixone' && (inputs.group == 0 || inputs.group == 1) &&
+      github.event_name == 'workflow_dispatch' && github.actor == 'github-actions[bot]' &&
+      github.run_attempt == 1 && inputs.ticket != '' &&
+      github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/coverage-standby-worker.yaml@refs/heads/main'
     runs-on: >-
-      ${{ inputs.ticket != '' && fromJSON(inputs.ticket).site &&
+      ${{ fromJSON(inputs.ticket).site &&
       fromJSON(format('["cs-node-cache-7c14g","cs-{0}-node-cache-all"]', fromJSON(inputs.ticket).site)) || inputs.runner_label }}
     environment: ci
     timeout-minutes: 320
@@ -49,7 +40,6 @@ jobs:
         ref: ${{ job.workflow_sha }}
         path: .coverage-worker
         sparse-checkout: |
-          scripts/coverage_pr_entry.py
           scripts/coverage_cs_capacity.py
           scripts/coverage_standby.py
           scripts/idc_coverage_s3.sh
@@ -89,7 +79,6 @@ jobs:
         fi
         echo "site=$site" >> "$GITHUB_OUTPUT"
     - name: Wait for the exact group's admission before checking out PR code
-      if: inputs.ticket != ''
       timeout-minutes: 20
       working-directory: .coverage-worker
       env:
@@ -109,36 +98,6 @@ jobs:
         fi
       env:
         COVERAGE_SITE: ${{ steps.reader.outputs.site }}
-    - name: Load the reviewed client for a direct retry
-      if: github.run_attempt > 1
-      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-      timeout-minutes: 2
-      with:
-        repository: matrixorigin/CI
-        ref: 7a8cf1854da5ca4cc5ffb5a1f2cbc454162ad589
-        path: .coverage-retry
-        sparse-checkout: scripts
-        persist-credentials: false
-    - id: retry_auth
-      if: github.run_attempt > 1
-      name: Reauthorize the exact live PR before retrying a direct worker
-      timeout-minutes: 2
-      env:
-        CS_PR_METADATA_TOKEN: ${{ secrets.TOKEN_ACTION }}
-        CS_CACHE_READ_TOKEN: ${{ secrets.CS_COVERAGE_CACHE_READ_TOKEN || github.token }}
-        COVERAGE_ADMITTED_SOURCE: ${{ inputs.source }}
-        COVERAGE_ADMITTED_HEAD: ${{ inputs.head }}
-        COVERAGE_ENABLE_4_2_DEV: ${{ inputs.enable_4_2_dev }}
-      run: PYTHONPATH="$GITHUB_WORKSPACE/.coverage-retry/scripts" python3 .coverage-worker/scripts/coverage_pr_entry.py
-    - name: Verify retry eligibility and pinned source
-      if: github.run_attempt > 1
-      env:
-        ALLOWED: ${{ steps.retry_auth.outputs.allowed }}
-        LIVE_HEAD: ${{ steps.retry_auth.outputs.head_sha }}
-        LIVE_SOURCE: ${{ steps.retry_auth.outputs.head_repository }}
-        HEAD: ${{ inputs.head }}
-        SOURCE: ${{ inputs.source }}
-      run: test "$ALLOWED" = true && test "$LIVE_HEAD" = "$HEAD" && test "$LIVE_SOURCE" = "$SOURCE"
     - name: Install CS runner build dependencies
       id: build_tools
       if: steps.reader.outputs.site != 'shanghai'

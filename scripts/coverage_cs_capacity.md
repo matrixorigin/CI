@@ -2,50 +2,41 @@
 
 The protected PR workflow authorizes the exact head before choosing a
 runner. Its existing hosted eligibility job reads ARC state for both
-groups under one 15-second budget. Two verified spare online runners
-send both groups straight to the native shared CS queue. A single spare
-online runner can fill one group while the collector checks cold capacity
-for the other. The online read gets a 250-millisecond head start. The cold
-scan keeps completed node offers when a peer times out or returns an error.
-If the cold scan finds no usable alternative, the collector uses the remaining
-snapshot time to check for registered idle runners.
-Both paths use ARC readiness and assigned-job accounting across ARC versions.
+groups under one 15-second budget. When it sees two spare online runners,
+both groups request the shared CS label immediately. Each group has its own
+reservation, so it can move independently if another run takes the observed
+capacity. This costs one hosted selector and one initial child dispatch per
+group. A failed-job rerun rechecks the live PR and shares the same admission
+and collection path.
 
-Prefer CS pools with verified capacity and spread the groups across
-sites when possible. A slot is a registered idle runner or room to
-provision another runner with the required CPU, memory and DirectPV
-work volume. Pending ARC replicas consume provisionable capacity.
-When all approved CS pools are accounted for and there are too few CS slots,
-group 1 can use Shanghai immediately. The same group owns overflow during
-reassignment, so a run can place at most one group there.
-A confirmed scheduling restriction contributes zero new slots on
-that node. With missing inventory or an unavailable preflight, unmatched
-groups enter the shared CS queue through the same reservation flow.
+For fewer than two spare runners, preflight checks CPU, memory and space
+for a complete DirectPV work volume. Pending ARC replicas consume slots.
+The online read gets a 250-millisecond head start. The collector keeps
+completed node offers when another node times out. An incomplete inventory
+can route work to verified CS pools. Unmatched groups use the shared CS label.
+When complete inventory confirms a CS shortage, group 1 can use Shanghai.
+Only group 1 owns this overflow.
 
-While a job is queued without a runner, the selector checks capacity after
-three minutes for a targeted pool or five minutes for shared CS. It checks
-again every five minutes within the 30-minute selection budget. The group
-keeps its place until there is a verified alternative. Ready runners take
-priority. Among comparable offers, recovery prefers an untried pool and a
-different site. A fresh offer can bring a previously tried CS pool back into
-consideration. A finished, ungranted worker can fall back to an untried shared
-CS queue. If the current pool still has capacity, the selector keeps its place
-when the only alternatives are previously tried pools that still need to provision.
-Each group can try at most four placements, including repeat visits.
+While a job waits for a runner, its selector checks capacity after three
+minutes for an exact pool or five minutes for the shared label. A verified
+idle alternative takes priority over any cold offer. Among equally ready
+alternatives the groups can spread across sites. If ARC has demand that fits
+the current node, or a bound runner is still registering, an exact reservation
+gets up to five minutes from dispatch to start. A disk shortage earns no extra
+wait. When that grace expires, an untried cold pool can take over. Further
+checks are five minutes apart, within the 30-minute selection budget.
+A live reservation can return to a previously tried pool when a runner is
+ready there. After a reservation ends, a cold pool can be selected again.
+Each group can try at most four placements.
 
-The selector checks the original job again immediately before withdrawal.
-Any sign of assignment keeps the reservation. An in-progress job on a matching
-runner can receive the grant. A replacement can start only after the original
-run ends. After GitHub accepts cancellation, confirmation polls back off for
-up to five minutes within the selection budget. For a rate-limited dispatch,
-the selector waits for GitHub's cooldown and rechecks the parent before it
-resubmits the same ticket. An ambiguous dispatch response stops selection.
-The cleanup step observes any outstanding cooldown.
-
-A failed-job rerun rechecks the live PR and starts on the shared CS queue.
-For a reserved group, the selector confirms that older grants have ended
-before retrying. The worker validates the assigned runner and uses site-local
-storage. The parent collects the selected group's profile and merges both groups.
+The selector checks assignment immediately before withdrawal and waits for
+the previous child to end before replacing it. GitHub can take up to five
+minutes to confirm cancellation. A confirmed rate limit on dispatch permits
+the selector to retry the same ticket after the cooldown and a parent check.
+Once dispatch is acknowledged, it resumes looking up that child after a
+cooldown. An ambiguous dispatch response stops selection. Cleanup observes
+any outstanding cooldown. Exactly one grant authorizes a worker to check out
+PR code. The parent collects that worker's profile and merges both groups.
 
 ## Capacity credentials and diagnostics
 

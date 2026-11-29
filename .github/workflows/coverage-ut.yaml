@@ -77,7 +77,6 @@ jobs:
       allowed: ${{ steps.entry.outputs.allowed }}
       head_sha: ${{ steps.entry.outputs.head_sha }}
       head_repository: ${{ steps.entry.outputs.head_repository }}
-      use_native: ${{ steps.placement.outcome == 'success' && steps.placement.outputs.use_native == 'true' }}
       runner_labels: ${{ (steps.placement.outcome == 'success' && steps.placement.outputs.runner_labels) || '["",""]' }}
       captured_at: ${{ steps.placement.outputs.captured_at || '0' }}
     steps:
@@ -148,29 +147,10 @@ jobs:
       S3APIKEY: ${{ secrets.S3APIKEY }}
       S3APISECRET: ${{ secrets.S3APISECRET }}
       S3BUCKET: ${{ secrets.S3BUCKET }}
-  ut-coverage-linux-x86:
-    name: UT Coverage group ${{ matrix.group }} on Ubuntu/x86
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        group: [0, 1]
-    needs: check_coverage_eligibility
-    if: needs.check_coverage_eligibility.outputs.allowed == 'true' && needs.check_coverage_eligibility.outputs.use_native == 'true'
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/coverage-worker.yaml
-    with:
-      group: ${{ matrix.group }}
-      source: ${{ needs.check_coverage_eligibility.outputs.head_repository }}
-      head: ${{ needs.check_coverage_eligibility.outputs.head_sha }}
-      enable_4_2_dev: ${{ inputs.enable_4_2_dev }}
-    secrets: inherit
   recoverable-coverage:
     name: Route Coverage group ${{ matrix.group }}
     needs: check_coverage_eligibility
-    if: needs.check_coverage_eligibility.outputs.allowed == 'true' && needs.check_coverage_eligibility.outputs.use_native != 'true'
+    if: needs.check_coverage_eligibility.outputs.allowed == 'true'
     permissions:
       contents: read
       actions: write
@@ -188,15 +168,8 @@ jobs:
       captured_at: ${{ needs.check_coverage_eligibility.outputs.captured_at }}
     secrets: inherit
   merge-coverage-groups:
-    needs:
-    - check_coverage_eligibility
-    - ut-coverage-linux-x86
-    - recoverable-coverage
-    if: >-
-      !cancelled() && needs.check_coverage_eligibility.outputs.allowed == 'true' &&
-      (needs.ut-coverage-linux-x86.result == 'success' || needs.recoverable-coverage.result == 'success') &&
-      contains(fromJSON('["success","skipped"]'), needs.ut-coverage-linux-x86.result) &&
-      contains(fromJSON('["success","skipped"]'), needs.recoverable-coverage.result)
+    needs: [check_coverage_eligibility, recoverable-coverage]
+    if: needs.recoverable-coverage.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

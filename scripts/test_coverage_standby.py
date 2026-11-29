@@ -216,7 +216,7 @@ class ParentAdmission(unittest.TestCase):
             ('active', 120, s.SELECTOR_RESERVATION_SECONDS, None),
             ('rerun', 120, s.SELECTOR_RESERVATION_SECONDS, (ValueError, 'identity mismatch: run_attempt')),
             ('selection deadline', 120, 100, (s.AdmissionDeadlineExceeded, 'cooldown exceeds')),
-            ('handoff deadline', 301, s.SELECTOR_RESERVATION_SECONDS, (s.AdmissionDeadlineExceeded, 'cooldown exceeds')),
+            ('long cooldown', 301, s.SELECTOR_RESERVATION_SECONDS, None),
         ):
             now = 0
             reads = []
@@ -253,7 +253,7 @@ class ParentAdmission(unittest.TestCase):
                     self.assertFalse(grant.exists())
                     self.assertFalse(Path(tmp, 'outputs').exists())
                 reserve.assert_called_once()
-                expected_times = [0, 0, 120] if scenario in ('active', 'rerun') else [0, 0]
+                expected_times = [0, 0] if scenario == 'selection deadline' else [0, 0, cooldown]
                 self.assertEqual(reads, [(42, t) for t in expected_times])
                 self.assertEqual(now, expected_times[-1])
 
@@ -1422,7 +1422,8 @@ class QueueRecovery(unittest.TestCase):
             events.append(("refresh",))
             self.assertEqual(options, {"placement": True, "exclude": (children[max(children)][2],)})
             sleep(snapshot_delay)
-            return {"pools": [{"pool": label, "slots": slots, "pending": 0} for label, slots in next(offers, [])]}
+            return {"pools": [{"pool": label, "slots": 0, "pending": 0, **(offer if isinstance(offer, dict) else {"slots": offer})}
+                              for label, offer in next(offers, [])]}
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1488,7 +1489,7 @@ class QueueRecovery(unittest.TestCase):
 
     def test_recovered_pools_remain_eligible_within_the_reservation_limit(self):
         pools = [self.primary, self.alternate, self.primary, self.alternate]
-        offers = [[(pool, 1)] for pool in pools[1:]]
+        offers = [[(pool, {"idle": 1})] for pool in pools[1:]]
         expected = []
         for child, pool in enumerate(pools, 51):
             expected.append(("dispatch", child, pool))
@@ -1505,6 +1506,33 @@ class QueueRecovery(unittest.TestCase):
         self.assertEqual(self.run_case(self.primary, offers=[both, both], assignments=[(51, 240), (52, 240)]), [
             ("dispatch", 51, self.primary), ("refresh",), ("cancel", 51), ("terminal", 51),
             ("dispatch", 52, self.alternate), ("refresh",),
+        ])
+
+    def test_cold_start_has_time_to_register_and_a_stalled_start_can_move(self):
+        from scripts.test_coverage_cs_capacity import site_reader
+
+        for bound, free, starts_in, next_start, winner in (
+                (1, 0, 240, None, 51), (0, 80, 240, None, 51),
+                (0, 0, None, 0, 52), (1, 0, None, 0, 52), (0, 80, None, 1320, 52)):
+            with self.subTest(bound=bound, free=free, starts_in=starts_in, next_start=next_start):
+                rows = s.capacity.collect_site("mty", site_reader("mty", [free], limit=1, replicas=1,
+                    runner_bound=bound, runner_states=[{"phase": "Pending", "ready": False}]))
+                first = [(self.primary, rows[0]), (self.alternate, 1)]
+                later = [(self.alternate, {"pending": 1, "slots": 1, "provisioning": True}), (self.primary, 1)]
+                assignments = {51: starts_in} if starts_in else {52: next_start}
+                events = self.run_case(self.primary, offers=[first, first] + [later] * 5,
+                                       assignments=assignments, winner=winner)
+                moves = [e for e in events if e[0] in ("cancel", "dispatch")]
+                self.assertEqual(moves, [("dispatch", 51, self.primary)] + (
+                    [("cancel", 51), ("dispatch", 52, self.alternate)] if winner == 52 else []))
+                first_cancel = events.index(("cancel", 51)) if winner == 52 else len(events)
+                self.assertEqual(events[:first_cancel].count(("refresh",)), 2 if winner == 52 and (bound or free) else 1)
+
+    def test_single_shared_group_takes_the_idle_runner_before_a_cold_site(self):
+        mixed = [(self.primary, {"idle": 1}), (self.alternate, 1)]
+        self.assertEqual(self.run_case(s.capacity.LABEL, offers=[mixed], assignments=[(52, 0)]), [
+            ("dispatch", 51, s.capacity.LABEL), ("refresh",), ("cancel", 51), ("terminal", 51),
+            ("dispatch", 52, self.primary),
         ])
 
     def test_queued_group_can_use_capacity_that_returns_after_multiple_checks(self):
@@ -1543,12 +1571,12 @@ class QueueRecovery(unittest.TestCase):
                                  [("dispatch", 51, self.primary)])
 
     def test_assignment_during_github_cooldown_uses_the_existing_reservation(self):
-        checkpoint = s.POOL_WAIT_SECONDS
-        for cooldown in (60, 300):
-            with self.subTest(cooldown=cooldown):
-                self.assertEqual(self.run_case(self.primary, retry_after=(checkpoint - 15, cooldown),
-                                              assignments=[(51, checkpoint - 10)], winner=51),
-                                 [("dispatch", 51, self.primary), ("429", 51)])
+        for start in (0, s.POOL_WAIT_SECONDS - 15):
+            for cooldown in (119, 120, 300):
+                with self.subTest(start=start, cooldown=cooldown):
+                    self.assertEqual(self.run_case(self.primary, retry_after=(start, cooldown),
+                                                  assignments=[(51, start + 5)], winner=51),
+                                     [("dispatch", 51, self.primary), ("429", 51)])
 
     def test_replacement_dispatch_retries_only_confirmed_throttles(self):
         first = [("dispatch", 51, self.primary), ("refresh",), ("cancel", 51),
@@ -1661,10 +1689,11 @@ class Progress(unittest.TestCase):
         sleep.assert_not_called()
 
     def test_live_worker_link_and_known_phases(self):
-        for pool, runner, step, site in (
-                ("cs", "cs-jed-nc-n1-pr-v1-abc-runner-def", "Run coverage unit tests", "JED"),
-                ("idc", "amd64-mo-shanghai-ut-safe-abc-runner-def",
-                 "Run the reviewed Coverage UT group, cold build allowed", "Shanghai IDC")):
+        worker = (Path(__file__).resolve().parents[1] / ".github/workflows/coverage-worker.yaml").read_text()
+        step = worker.split("- id: coverage_ut\n", 1)[1].split("name: ", 1)[1].splitlines()[0]
+        for pool, runner, site in (
+                ("cs", "cs-jed-nc-n1-pr-v1-abc-runner-def", "JED"),
+                ("idc", "amd64-mo-shanghai-ut-safe-abc-runner-def", "Shanghai IDC")):
             for status, phase in (("pending", "runner assigned; preparing Coverage UT"),
                                   ("in_progress", "Coverage UT running (setup and tests)"),
                                   ("completed", "UT step finished; collecting results")):
@@ -1884,6 +1913,18 @@ class ShortWorkerTitle(unittest.TestCase):
                 run.assert_called_once_with(51)
                 post.assert_called_once()
                 sleep.assert_not_called()
+
+    def test_dispatch_204_honors_discovery_cooldown_before_identifying_the_run(self):
+        ready = dict(self.meta, display_title=s.title(self.ticket, "cs"))
+        throttle = urllib.error.HTTPError("/runs", 429, "limited", {"Retry-After": "300"}, None)
+        with patch.object(s, "parent_meta") as parent, patch.object(s, "api", return_value=({}, 0)) as post, \
+             patch.object(s, "one", side_effect=[throttle, {"workflow_runs": [ready]}]), \
+             patch.object(s, "run", return_value=ready), patch.object(s.time, "sleep") as sleep:
+            self.assertEqual(self.dispatch(), (51, self.first_observation))
+        post.assert_called_once()
+        self.remember.assert_called_once_with(51)
+        self.assertEqual(parent.call_count, 2)
+        sleep.assert_called_once_with(300)
 
     def test_dispatch_204_sticks_with_previously_verified_id_after_404(self):
         ready = dict(self.meta, display_title=s.title(self.ticket, "cs"))

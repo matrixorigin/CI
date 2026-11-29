@@ -162,7 +162,7 @@ def spare_online_runners(ars, active_set, registered, busy):
     return spare
 
 
-def read_idle_slots(pools, get_items):
+def read_online_runners(pools, get_items):
     try:
         runners = get_items(RUNNERS_PATH, {})
         registered, busy = Counter(), Counter()
@@ -180,7 +180,7 @@ def read_idle_slots(pools, get_items):
     except READ_ERRORS:
         return {}
     return {
-        ars["metadata"]["name"]: spare_online_runners(ars, active_set, registered[uid], busy[uid])
+        ars["metadata"]["name"]: (spare_online_runners(ars, active_set, registered[uid], busy[uid]), registered[uid])
         for ars, active_set in pools if (uid := active_set["metadata"].get("uid"))
     }
 
@@ -206,13 +206,14 @@ def pool_offer(ars, node, drives, active_pods, active_set):
     # claim new slots, and their demand cannot be reused as online slots.
     prefix = active_set["metadata"]["name"] + "-runner-"
     bound = sum(p["namespace"] == ARC_NAMESPACE and p["name"].startswith(prefix)
-                and p.get("labels", {}).get("actions-ephemeral-runner") == "True"
+                and not p.get("deletionTimestamp") and p.get("labels", {}).get("actions-ephemeral-runner") == "True"
                 for p in (pod["metadata"] for pod in active_pods))
     row = {"pool": pool, "slots": 0, "pending": min(MAX_BUCKET, max(0, replicas - bound))}
+    possible_idle = spare_online_runners(ars, active_set, bound, 0)
     if schedulable is None:
         row["unverified"] = True
     if not schedulable:
-        return row, bound
+        return row, possible_idle, 0
     alloc = node["status"]["allocatable"]
     free_cpu = int(amount(alloc["cpu"]) * 1000) - sum(pod_request(p["spec"], "cpu") for p in active_pods)
     free_mem = int(amount(alloc["memory"])) - sum(pod_request(p["spec"], "memory") for p in active_pods)
@@ -233,7 +234,7 @@ def pool_offer(ars, node, drives, active_pods, active_set):
     if limit is not None:
         slots = min(slots, max(0, limit - bound))
     row["slots"] = slots
-    return row, bound
+    return row, possible_idle, min(replicas, bound)
 
 
 def cold_offer(ars, active_set, node, drives, get_items):
@@ -241,10 +242,7 @@ def cold_offer(ars, active_set, node, drives, get_items):
     pods = get_items(PODS_PATH, {"fieldSelector": f"spec.nodeName={host},status.phase!=Succeeded,status.phase!=Failed"})
     active = [p for p in pods if p["spec"].get("nodeName") == host
               and p["status"]["phase"] not in ("Succeeded", "Failed")]
-    if offer := pool_offer(ars, node, drives, active, active_set):
-        row, bound = offer
-        return row, spare_online_runners(ars, active_set, bound, 0)
-    return None
+    return pool_offer(ars, node, drives, active, active_set)
 
 
 def cold_capacity(pools, get_items, deadline):
@@ -311,7 +309,7 @@ def collect_site(site, get_items, report_idle=None, *, deadline=None, exclude=()
         deadline = time.monotonic() + SNAPSHOT_SECONDS - OFFER_RETURN_SECONDS
     idle_read = cold_read = None
     if any(pool["spec"].get("replicas") for _, pool in pools):
-        idle_read = start_read(read_idle_slots, pools, get_items)
+        idle_read = start_read(read_online_runners, pools, get_items)
         if report_idle is not None:
             wait_for_reads([idle_read], timeout=IDLE_HEAD_START_SECONDS)
         if not idle_read.done():
@@ -319,25 +317,30 @@ def collect_site(site, get_items, report_idle=None, *, deadline=None, exclude=()
             wait_for_reads([idle_read, cold_read], return_when=FIRST_COMPLETED)
             if not idle_read.done():
                 rows = [] if cold_read.exception() else cold_read.result()
-                if not any(net_slots(row) for row, _ in rows if row["pool"] not in exclude):
+                if (not any(net_slots(row) for row, _, _ in rows if row["pool"] not in exclude)
+                        or any(bound for row, _, bound in rows if row["pool"] in exclude)):
                     # Zero provisionable slots says nothing about registered runners.
                     wait_for_reads([idle_read], timeout=max(0, deadline - time.monotonic()))
         if report_idle is not None and idle_read.done():
-            idle = {pool: slots for pool, slots in idle_read.result().items() if slots}
+            idle = {pool: slots for pool, (slots, _) in idle_read.result().items() if slots}
             if idle:
                 report_idle(idle)
                 if two_idle_runners(idle, exclude):
                     return []
 
     rows = cold_read.result() if cold_read is not None else cold_capacity(pools, get_items, deadline)
-    idle = idle_read.result() if idle_read is not None and idle_read.done() else {}
-    for row, possible_idle in rows:
-        slots = idle.get(row["pool"], 0 if possible_idle == 0 else None)
-        if slots:
-            row["idle"] = slots
-        elif slots is None:
+    online_runners = idle_read.result() if idle_read is not None and idle_read.done() else {}
+    for row, possible_idle, bound in rows:
+        spare, registered = online_runners.get(row["pool"], (0 if possible_idle == 0 else None, None))
+        if spare:
+            row["idle"] = spare
+        elif spare is None:
             row["unverified"] = True
-    return [row for row, _ in rows]
+        # Existing demand may consume the last physical slot before its runner registers.
+        if (0 < row["pending"] <= row["slots"] or
+                (registered is not None and registered < bound)):
+            row["provisioning"] = True
+    return [row for row, _, _ in rows]
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -474,6 +477,7 @@ def snapshot(configs, reader=kube_reader, *, placement=False, exclude=()):
     deadline = time.monotonic() + SNAPSHOT_SECONDS
     ctx = multiprocessing.get_context("spawn")
     completed = {}
+    held_sites = {label.split("-")[1] for label in exclude if label in POOLS}
     with tempfile.TemporaryDirectory(prefix="cs-capacity-") as directory, ExitStack() as cleanup:
         pending = {}
         for site in sites:
@@ -507,8 +511,9 @@ def snapshot(configs, reader=kube_reader, *, placement=False, exclude=()):
                         completed[site] = message
             # When another site is still responding, prefer spreading the two
             # groups across sites within the existing collection deadline.
-            if placement and sum(any(net_slots(row) for row in rows if row["pool"] not in exclude)
-                                 for rows in completed.values()) >= 2:
+            if (placement and held_sites.isdisjoint(pending.values())
+                    and sum(any(net_slots(row) for row in rows if row["pool"] not in exclude)
+                            for rows in completed.values()) >= 2):
                 break
     for site in sites:
         if site in completed:
@@ -535,10 +540,12 @@ def ranked_pools(receipt, run_id, attempted=(), *, ended=False):
                 hashlib.sha256(f"{run_id}:{pool}".encode()).digest())
 
     candidates = {p for p, count in available.items() if count and p != current}
-    if not ended and available.get(current):
-        # Both pools can still provision. Restarting an old cold queue loses its place.
-        candidates.difference_update(set(attempted) - ready)
-    return sorted(candidates, key=priority), available
+    if attempted:
+        if online_alternatives := candidates & ready:
+            candidates = online_alternatives
+        elif not ended:
+            candidates.difference_update(attempted)
+    return sorted(candidates, key=priority), available, ready
 
 
 def complete_cs_capacity(receipt):
@@ -554,7 +561,7 @@ def other_site_pool(ranked, pool):
 def placement_labels(receipt, run_id):
     if two_idle_runners(receipt.get("idle_pools", {})):
         return [LABEL, LABEL]
-    ranked, available = ranked_pools(receipt, run_id)
+    ranked, available, _ = ranked_pools(receipt, run_id)
     plan = ranked[:1]
     if ranked:
         first = ranked[0]
@@ -570,8 +577,10 @@ def placement_labels(receipt, run_id):
     return plan + [LABEL] * (2 - len(plan))
 
 
-def recovery_label(receipt, run_id, attempted, group, *, ended=False):
-    ranked, available = ranked_pools(receipt, run_id, attempted, ended=ended)
+def recovery_label(receipt, run_id, attempted, group, *, ended=False, starting=False):
+    ranked, available, ready = ranked_pools(receipt, run_id, attempted, ended=ended)
+    if starting and not ready.intersection(ranked):
+        return None
     if ranked:
         if len(attempted) == 1 and attempted[0] == LABEL and group == 1 and len(ranked) > 1:
             # Two groups refreshing the same shared queue should not both
@@ -602,12 +611,10 @@ def main():
     data = snapshot(capacity_configs(os.environ), placement=choose)
     if choose:
         labels = placement_labels(data, os.environ["GITHUB_RUN_ID"])
-        use_native = two_idle_runners(data.get("idle_pools", {}))
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-            for key, value in (("use_native", use_native), ("runner_labels", labels)):
-                print(key + "=" + json.dumps(value, separators=(",", ":")), file=output)
+            print("runner_labels=" + json.dumps(labels, separators=(",", ":")), file=output)
             print(f"captured_at={data.get('captured_at', 0)}", file=output)
-        if use_native:
+        if two_idle_runners(data.get("idle_pools", {})):
             print("Two online CS runners are idle. Using the shared queue.")
         else:
             print(f"Observed {len(data['pools'])} of {len(POOLS)} approved CS pools.")
