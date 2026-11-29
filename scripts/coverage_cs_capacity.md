@@ -5,9 +5,11 @@ runner. Its existing hosted eligibility job reads ARC state for both
 groups under one 15-second budget. Two verified spare online runners
 send both groups straight to the shared CS queue. A single spare online
 runner can fill one group while the collector checks cold capacity for
-the other. The cold scan reuses the ARC data. Each group joins GitHub
-Actions once as a native job. The assigned worker verifies the runner
-and uses the site's local storage.
+the other. The online read gets a 250-millisecond head start before
+the cold scan proceeds in parallel. A completed cold result is usable
+while the online read is still pending. Each group joins GitHub Actions
+once as a native job. The assigned worker verifies the runner and uses
+the site's local storage.
 
 Prefer CS pools with verified capacity and spread the groups across
 sites when possible. A slot is a registered idle runner or room to
@@ -16,16 +18,17 @@ work volume. Pending ARC replicas consume provisionable capacity.
 When all approved CS pools are accounted for, Shanghai can take one
 group without a confirmed CS slot. When both groups lack a slot, the
 other group stays eligible for the first CS capacity that returns.
-Missing inventory and uncertain runner status leave the unmatched
-groups on the shared CS queue. A failed-job rerun uses the shared CS
-queue and checks the live PR again.
+A confirmed scheduling restriction contributes zero new slots on
+that node. Missing inventory and uncertain capacity leave the
+unmatched groups on the shared CS queue. A failed-job rerun uses
+the shared CS queue and checks the live PR again.
 
-The snapshot is advisory. ARC's desired replica count can include other
-jobs waiting for runners. The shared-queue decision deducts that demand
-from registered runners and skips pools whose desired count is capped.
-Another job can claim capacity after the read, and GitHub keeps the
-selected label for a queued job. Inspect the assigned pool and ARC
-events if the runner cannot start.
+The snapshot is advisory. Both paths deduct work that ARC already
+assigned from the same count of spare online runners. A capped replica
+count can conceal outstanding demand, so an ambiguous online offer
+leaves the pool's capacity uncertain. Another job can claim capacity
+after the read, and GitHub keeps the selected label for a queued job.
+Inspect the assigned pool and ARC events if the runner cannot start.
 
 ## Capacity credentials and diagnostics
 

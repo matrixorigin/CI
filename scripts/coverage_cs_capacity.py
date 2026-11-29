@@ -1,6 +1,8 @@
 """Read bounded, non-secret CS placement offers using a dedicated read-only identity."""
 
 import base64
+from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, Future, wait as wait_for_reads
 from contextlib import ExitStack, suppress
 import hashlib
 import http.client
@@ -14,10 +16,10 @@ import ssl
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 import urllib.request
 from decimal import Decimal, ROUND_CEILING
-from functools import cache
 from urllib.parse import urlencode, urlsplit
 
 SITES = ("mty", "jed", "mnl2", "ruh")
@@ -30,6 +32,7 @@ GIB = 1024 ** 3
 MAX_BUCKET = 128
 MAX_PAGE_BYTES = 8 * 1024 * 1024
 SNAPSHOT_SECONDS = 15
+IDLE_HEAD_START_SECONDS = 0.25
 MAX_KUBECONFIG_BYTES = 64 * 1024
 KUBECONFIG_PARSE_SECONDS = 5
 ARC_API = "actions.github.com/v1alpha1"
@@ -85,23 +88,27 @@ def tolerates(taint, toleration):
 
 
 def ready_node(node, template, host):
+    """Return whether the node can run a new pod, or None for unknown capacity."""
     conditions = {c["type"]: c["status"] for c in node["status"]["conditions"]}
     selector = template["nodeSelector"]
     labels = node["metadata"]["labels"]
-    return (not node["spec"].get("unschedulable", False)
-            and conditions.get("Ready") == "True"
-            and all(conditions.get(k) == "False" for k in ("MemoryPressure", "DiskPressure", "PIDPressure"))
-            and conditions.get("NetworkUnavailable", "False") == "False"
-            and selector.get("kubernetes.io/hostname") == host
-            and all(labels.get(k) == v for k, v in selector.items())
-            and template.get("nodeName", host) == host
-            # Do not guess that a new hard scheduling constraint can be satisfied.
-            and not template.get("affinity", {}).get("nodeAffinity", {}).get("requiredDuringSchedulingIgnoredDuringExecution")
-            and not template.get("affinity", {}).get("podAffinity", {}).get("requiredDuringSchedulingIgnoredDuringExecution")
-            and not template.get("affinity", {}).get("podAntiAffinity", {}).get("requiredDuringSchedulingIgnoredDuringExecution")
-            and not any(r.get("whenUnsatisfiable") == "DoNotSchedule" for r in template.get("topologySpreadConstraints", []))
-            and all(any(tolerates(taint, t) for t in template.get("tolerations", []))
-                    for taint in node["spec"].get("taints", []) if taint["effect"] in ("NoSchedule", "NoExecute")))
+    if selector.get("kubernetes.io/hostname") != host or template.get("nodeName", host) != host:
+        return None
+    pressures = ("MemoryPressure", "DiskPressure", "PIDPressure")
+    if (node["spec"].get("unschedulable", False) or conditions.get("Ready") == "False"
+            or any(conditions.get(k) == "True" for k in (*pressures, "NetworkUnavailable"))
+            or any(labels.get(k) != v for k, v in selector.items())
+            or any(not any(tolerates(taint, t) for t in template.get("tolerations", []))
+                   for taint in node["spec"].get("taints", []) if taint["effect"] in ("NoSchedule", "NoExecute"))):
+        return False
+    if (conditions.get("Ready") != "True" or any(conditions.get(k) != "False" for k in pressures)
+            or conditions.get("NetworkUnavailable", "False") != "False"
+            # These constraints need the Kubernetes scheduler to evaluate them.
+            or any(affinity.get("requiredDuringSchedulingIgnoredDuringExecution")
+                   for affinity in template.get("affinity", {}).values())
+            or any(r.get("whenUnsatisfiable") == "DoNotSchedule" for r in template.get("topologySpreadConstraints", []))):
+        return None
+    return True
 
 
 def runner_set(ars, ephemeral_sets):
@@ -135,40 +142,50 @@ def online(state):
     return state.get("ready") is True and state.get("phase") == "Running"
 
 
-def spare_online_runners(pools, runners):
+def spare_online_runners(ars, active_set, registered, busy):
     # The desired count includes warm replicas and jobs already assigned
     # by ARC. Newly registered runners for those jobs do not fill our gap.
-    owners = {}
-    for ars, active_set in pools:
-        spec = ars["spec"]
-        desired = active_set["spec"].get("replicas", 0)
-        minimum, maximum = spec.get("minRunners", 0), spec.get("maxRunners")
-        if (type(desired) is int and desired > 0 and type(minimum) is int and minimum >= 0
-                and (maximum is None or (type(maximum) is int and desired < maximum))
-                and active_set["metadata"].get("uid")):
-            owners[active_set["metadata"]["uid"]] = (ars["metadata"]["name"], max(0, desired - minimum), 0, 0)
-    if not owners:
+    desired = active_set["spec"].get("replicas", 0)
+    minimum, maximum = ars["spec"].get("minRunners", 0), ars["spec"].get("maxRunners")
+    if (type(desired) is not int or desired < 0 or type(minimum) is not int or minimum < 0
+            or (maximum is not None and (type(maximum) is not int or maximum < 0))):
+        return None
+    spare = max(0, registered - max(desired - minimum, busy))
+    # A capped desired count can conceal more assignments. A zero even at
+    # the lower bound of demand is still a verified zero.
+    if spare and maximum is not None and desired >= maximum:
+        return None
+    return spare
+
+
+def read_idle_slots(pools, get_items):
+    try:
+        runners = get_items(RUNNERS_PATH, {})
+        registered, busy = Counter(), Counter()
+        for runner in runners:
+            state = runner.get("status", {})
+            if runner["metadata"].get("deletionTimestamp") or not online(state):
+                continue
+            for ref in runner["metadata"].get("ownerReferences", []):
+                if (ref.get("controller") is True and ref.get("kind") == "EphemeralRunnerSet"
+                        and ref.get("apiVersion") == ARC_API and ref.get("uid")):
+                    uid = ref["uid"]
+                    registered[uid] += 1
+                    busy[uid] += has_job(state)
+                    break
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException):
         return {}
-    for runner in runners().values():
-        state = runner.get("status", {})
-        if not online(state):
-            continue
-        for ref in runner["metadata"].get("ownerReferences", []):
-            if (ref.get("controller") is True and ref.get("kind") == "EphemeralRunnerSet"
-                    and ref.get("apiVersion") == ARC_API and ref.get("uid") in owners):
-                pool, assigned, registered, busy = owners[ref["uid"]]
-                owners[ref["uid"]] = pool, assigned, registered + 1, busy + has_job(state)
-                break
-    return {pool: spare for pool, assigned, registered, busy in owners.values()
-            if (spare := registered - max(assigned, busy)) > 0}
+    return {
+        ars["metadata"]["name"]: spare_online_runners(ars, active_set, registered[uid], busy[uid])
+        for ars, active_set in pools if (uid := active_set["metadata"].get("uid"))
+    }
 
 
-def pool_offer(ars, node, drives, active_pods, active_set, runners):
+def pool_offer(ars, node, drives, active_pods, active_set):
     pool, spec = ars["metadata"]["name"], ars["spec"]
     host = node["metadata"]["name"]
     template = spec["template"]["spec"]
-    if not ready_node(node, template, host):
-        return None
+    schedulable = ready_node(node, template, host)
     replicas = active_set["spec"].get("replicas", 0)  # Zero is omitted by ARC.
     limit = spec.get("maxRunners")
     if type(replicas) is not int or replicas < 0 or (limit is not None and (type(limit) is not int or limit < 0)):
@@ -181,6 +198,17 @@ def pool_offer(ars, node, drives, active_pods, active_set, runners):
     cpu, mem = (pod_request(template, key) for key in ("cpu", "memory"))
     if work_size < 80 * GIB or cpu < 7000 or mem < 12 * GIB:
         return None
+    # Bound pods already consume resources. Only unbound desired replicas
+    # claim new slots, and their demand cannot be reused as online slots.
+    prefix = active_set["metadata"]["name"] + "-runner-"
+    bound = sum(p["namespace"] == ARC_NAMESPACE and p["name"].startswith(prefix)
+                and p.get("labels", {}).get("actions-ephemeral-runner") == "True"
+                for p in (pod["metadata"] for pod in active_pods))
+    row = {"pool": pool, "slots": 0, "pending": min(MAX_BUCKET, max(0, replicas - bound))}
+    if schedulable is None:
+        row["unverified"] = True
+    if not schedulable:
+        return row, bound
     alloc = node["status"]["allocatable"]
     free_cpu = int(amount(alloc["cpu"]) * 1000) - sum(pod_request(p["spec"], "cpu") for p in active_pods)
     free_mem = int(amount(alloc["memory"])) - sum(pod_request(p["spec"], "memory") for p in active_pods)
@@ -197,56 +225,14 @@ def pool_offer(ars, node, drives, active_pods, active_set, runners):
         if type(free) is not int or free < 0:
             raise ValueError("invalid work-disk capacity")
         disk_slots += int(free // work_size)
-    # ARC derives pod names from the owned set. Bound pods already consume the
-    # node's resources, so only the remaining desired replicas claim new slots.
-    prefix = active_set["metadata"]["name"] + "-runner-"
-    bound = [p for p in (pod["metadata"] for pod in active_pods)
-             if p["namespace"] == ARC_NAMESPACE and p["name"].startswith(prefix)
-             and p.get("labels", {}).get("actions-ephemeral-runner") == "True"]
-    pending = max(0, replicas - len(bound))
     slots = max(0, min(free_cpu // cpu, free_mem // mem, disk_slots, MAX_BUCKET))
     if limit is not None:
-        slots = min(slots, max(0, limit - len(bound)))
-    row = {"pool": pool, "slots": slots, "pending": min(MAX_BUCKET, pending)}
-    known_runners = runners() if bound else {}
-    for pod in bound:
-        # The ARC runner owns its pod and records the job it has accepted.
-        # A Pod phase alone cannot distinguish a busy runner from an idle one.
-        owner = next((r for r in pod.get("ownerReferences", [])
-                      if r.get("controller") and r.get("kind") == "EphemeralRunner"), {})
-        runner = known_runners.get(owner.get("uid"), {})
-        state = runner.get("status", {})
-        if has_job(state):
-            continue
-        if online(state):
-            row["idle"] = row.get("idle", 0) + 1
-        else:
-            row["unverified"] = True
-    return row
+        slots = min(slots, max(0, limit - bound))
+    row["slots"] = slots
+    return row, bound
 
 
-def collect_site(site, get_items, report_idle=None):
-    """Return aggregate slots only; do not carry Kubernetes objects into Actions outputs."""
-    scales = [ars for ars in get_items(ARS_PATH, {})
-              if ars["metadata"]["name"] in POOLS and ars["metadata"]["name"].startswith(f"cs-{site}-")]
-    ephemeral_sets = get_items(ERS_PATH, {})
-    pools = [(ars, active_set) for ars in scales if (active_set := active_coverage_set(ars, ephemeral_sets))]
-    if not pools:
-        return []
-
-    @cache
-    def runners():
-        try:
-            return {r["metadata"]["uid"]: r for r in get_items(RUNNERS_PATH, {})
-                    if not r["metadata"].get("deletionTimestamp")}
-        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
-            # A denied runner-status read does not discard cold capacity.
-            return {}
-
-    if report_idle is not None and (idle := spare_online_runners(pools, runners)):
-        report_idle(idle)
-        if sum(idle.values()) >= 2:
-            return []
+def cold_capacity(pools, get_items):
 
     nodes = {n["metadata"]["name"]: n for n in get_items(NODES_PATH, {})}
     storage_class, = [c for c in get_items(CLASSES_PATH, {"fieldSelector": f"metadata.name={WORK_CLASS}"})
@@ -270,9 +256,64 @@ def collect_site(site, get_items, report_idle=None):
         pods = get_items(PODS_PATH, {"fieldSelector": f"spec.nodeName={host},status.phase!=Succeeded,status.phase!=Failed"})
         active = [p for p in pods if p["spec"].get("nodeName") == host
                   and p["status"]["phase"] not in ("Succeeded", "Failed")]
-        if row := pool_offer(ars, nodes[host], drives, active, active_set, runners):
-            rows.append(row)
+        if offer := pool_offer(ars, nodes[host], drives, active, active_set):
+            row, bound = offer
+            rows.append((row, spare_online_runners(ars, active_set, bound, 0)))
     return rows
+
+
+def start_read(read, *args):
+    result = Future()
+
+    def run():
+        try:
+            result.set_result(read(*args))
+        except Exception as error:
+            result.set_exception(error)
+
+    # The site subprocess owns these reads. Parent cancellation can stop
+    # a blocked read even when the HTTP connection keeps streaming.
+    Thread(target=run, daemon=True).start()
+    return result
+
+
+def collect_site(site, get_items, report_idle=None):
+    """Return aggregate slots only; do not carry Kubernetes objects into Actions outputs."""
+    scales = [ars for ars in get_items(ARS_PATH, {})
+              if ars["metadata"]["name"] in POOLS and ars["metadata"]["name"].startswith(f"cs-{site}-")]
+    ephemeral_sets = get_items(ERS_PATH, {})
+    pools = [(ars, active_set) for ars in scales if (active_set := active_coverage_set(ars, ephemeral_sets))]
+    if not pools:
+        return []
+
+    idle_read = cold_read = None
+    if any(pool["spec"].get("replicas") for _, pool in pools):
+        idle_read = start_read(read_idle_slots, pools, get_items)
+        if report_idle is not None:
+            wait_for_reads([idle_read], timeout=IDLE_HEAD_START_SECONDS)
+            if not idle_read.done():
+                cold_read = start_read(cold_capacity, pools, get_items)
+                wait_for_reads([idle_read, cold_read], return_when=FIRST_COMPLETED)
+                if not idle_read.done() and (cold_read.exception() or not cold_read.result()):
+                    # There is no cold result to protect. Let the parent
+                    # deadline bound the outstanding online inventory.
+                    wait_for_reads([idle_read])
+            if idle_read.done():
+                idle = {pool: slots for pool, slots in idle_read.result().items() if slots}
+                if idle:
+                    report_idle(idle)
+                    if sum(idle.values()) >= 2:
+                        return []
+
+    rows = cold_read.result() if cold_read is not None else cold_capacity(pools, get_items)
+    idle = idle_read.result() if idle_read is not None and idle_read.done() else {}
+    for row, possible_idle in rows:
+        slots = idle.get(row["pool"], 0 if possible_idle == 0 else None)
+        if slots:
+            row["idle"] = slots
+        elif slots is None:
+            row["unverified"] = True
+    return [row for row, _ in rows]
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -343,10 +384,9 @@ def kube_reader(config):
     headers = {"Accept": "application/json"}
     if token is not None:
         headers["Authorization"] = "Bearer " + token
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-                                          urllib.request.HTTPSHandler(context=ctx), NoRedirect())
-
     def get_items(path, filters):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                             urllib.request.HTTPSHandler(context=ctx), NoRedirect())
         items, cursor = [], None
         for _ in range(8):
             query = dict(filters, limit=250)

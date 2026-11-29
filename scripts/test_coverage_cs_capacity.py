@@ -1,6 +1,7 @@
 import io
 import json
 import os
+from threading import Event
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -13,12 +14,12 @@ PROFILE = "matrixone.cloud/profile"
 
 
 def site_reader(site, free, *, replicas=0, limit=None, minimum=0, runner_states=(),
-                runner_bound=False, pod_cpu="0", pod_mem="0", ready=True, taints=()):
+                runner_bound=0, pod_cpu="0", pod_mem="0", ready=True, cordoned=False, taints=()):
     name = f"cs-{site}-nc-n1-pr-v1"
     node = {"metadata": {"name": HOST, "labels": {"kubernetes.io/hostname": HOST, PROFILE: "cn.cloudsigma"}},
-            "spec": {"taints": list(taints)},
+            "spec": {"taints": list(taints), "unschedulable": cordoned},
             "status": {"conditions": [{"type": k, "status": v} for k, v in
-                                      {"Ready": "True" if ready else "False", "DiskPressure": "False",
+                                      {"Ready": "Unknown" if ready is None else str(ready), "DiskPressure": "False",
                                        "MemoryPressure": "False", "PIDPressure": "False"}.items()],
                        "allocatable": {"cpu": "16", "memory": "28Gi"}}}
     template = {"nodeSelector": {"kubernetes.io/hostname": HOST, PROFILE: "cn.cloudsigma"},
@@ -48,19 +49,20 @@ def site_reader(site, free, *, replicas=0, limit=None, minimum=0, runner_states=
                      "volumeBindingMode": "WaitForFirstConsumer", "parameters": {"directpv.min.io/tier": "ephemeral"},
                      "allowedTopologies": [{"matchLabelExpressions": [
                          {"key": "directpv.min.io/identity", "values": ["allowed"]}]}]}
-    pod = {"metadata": {"name": "unrelated", "namespace": "other"},
+    pods = [{"metadata": {"name": "unrelated", "namespace": "other"},
            "spec": {"nodeName": HOST, "containers": [{"resources": {"requests": {"cpu": pod_cpu, "memory": pod_mem}}}]},
-           "status": {"phase": "Running"}}
+           "status": {"phase": "Running"}}]
     if runner_bound:
-        pod["metadata"] = {"name": f"{name}-runner-fresh", "namespace": "cicd",
-                           "labels": {"actions-ephemeral-runner": "True"}}
-        pod["spec"]["containers"] = template["containers"]
+        pods = [{"metadata": {"name": f"{name}-runner-{i}", "namespace": "cicd",
+                              "labels": {"actions-ephemeral-runner": "True"}},
+                 "spec": {"nodeName": HOST, "containers": template["containers"]},
+                 "status": {"phase": "Running"}} for i in range(runner_bound)]
 
     def get(path, filters):
         if path == cap.PODS_PATH:
             if filters.get("fieldSelector") != f"spec.nodeName={HOST},status.phase!=Succeeded,status.phase!=Failed":
                 raise AssertionError("capacity read must be limited to a candidate node")
-            return [pod]
+            return pods
         return {cap.NODES_PATH: [node], cap.ARS_PATH: [scale], cap.CLASSES_PATH: [storage_class],
                 cap.DRIVES_PATH: drives, cap.ERS_PATH: [runner_set], cap.RUNNERS_PATH: runners}[path]
 
@@ -73,10 +75,15 @@ def fixture_reader(config):
     if error := config.get("error"):
         raise OSError(error)
     reader = site_reader(**{k: v for k, v in config.items() if k != "cold_error"})
+    cold_failed = Event()
 
     def get(path, filters):
-        if config.get("cold_error") and path == cap.NODES_PATH:
-            raise OSError("cold capacity unavailable")
+        if config.get("cold_error"):
+            if path == cap.NODES_PATH:
+                cold_failed.set()
+                raise OSError("cold capacity unavailable")
+            if path == cap.RUNNERS_PATH and not cold_failed.wait(2):
+                raise TimeoutError("cold scan did not proceed while reading runner state")
         return reader(path, filters)
 
     return get
@@ -90,7 +97,7 @@ class Capacity(unittest.TestCase):
                 ("reserved for existing jobs", 0, [ready, ready], 0),
                 ("job request without workflow job ID", 2, [ready, {**ready, "jobRequestId": 3}], 1)):
             with self.subTest(name=name):
-                reader = site_reader("jed", [80], minimum=minimum, replicas=2, runner_states=states)
+                reader = site_reader("jed", [0], minimum=minimum, replicas=2, runner_states=states, runner_bound=2)
                 paths = []
                 idle = []
 
@@ -98,13 +105,18 @@ class Capacity(unittest.TestCase):
                     paths.append(path)
                     return reader(path, filters)
 
-                cap.collect_site("jed", get, idle.append)
+                rows = cap.collect_site("jed", get, idle.append)
                 self.assertEqual(idle, [{"cs-jed-nc-n1-pr-v1": available}] if available else [])
                 if available == 2:
                     self.assertEqual(paths, [cap.ARS_PATH, cap.ERS_PATH, cap.RUNNERS_PATH])
                 else:
                     self.assertIn(cap.DRIVES_PATH, paths)
                     self.assertEqual(paths.count(cap.RUNNERS_PATH), 1)
+                    row, = rows
+                    self.assertEqual(cap.net_slots(row), available)
+                    if not available:
+                        mty, = cap.collect_site("mty", site_reader("mty", [160]))
+                        self.assertEqual(cap.placement_labels({"pools": [row, mty]}, 42), [mty["pool"]] * 2)
 
     def test_idle_observations_survive_cold_inventory_failure(self):
         ready = {"ready": True, "phase": "Running"}
@@ -135,12 +147,12 @@ class Capacity(unittest.TestCase):
             ({"replicas": 2}, (2, 2)),
             ({"pod_cpu": "1600m", "pod_mem": "5Gi"}, (1, 0)),
             ({"pod_cpu": "9100m"}, (0, 0)),
-            ({"ready": False}, None),
-            ({"taints": [{"key": "reserved", "effect": "NoSchedule"}]}, None),
+            ({"ready": False}, (0, 0)),
+            ({"taints": [{"key": "reserved", "effect": "NoSchedule"}]}, (0, 0)),
         ]:
             with self.subTest(kwargs=kwargs):
                 rows = cap.collect_site("mnl2", site_reader("mnl2", [160], **kwargs))
-                self.assertEqual([(r["slots"], r["pending"]) for r in rows], [] if expected is None else [expected])
+                self.assertEqual([(r["slots"], r["pending"]) for r in rows], [expected])
 
     def test_listener_replicas_and_capped_slots_use_same_fields_across_arc_versions(self):
         for version, status in (
@@ -242,28 +254,56 @@ class Capacity(unittest.TestCase):
                 rows = list(({**row, **fields} if p == pool else row) for p, row in empty.items() if p != other)
                 self.assertEqual(cap.placement_labels({"pools": rows}, 42), expected)
 
-    def test_bound_runner_slot_is_available_only_with_idle_arc_status(self):
-        base = site_reader("jed", [0], replicas=2, limit=2, runner_bound=True)
-        for name, state, expected, uncertain in (
-                ("registered idle", {"ready": True, "phase": "Running"}, 1, False),
-                ("running a job", {"ready": True, "phase": "Running", "jobId": "assigned"}, 0, False),
-                ("not registered", {"ready": False, "phase": "Pending"}, 0, True),
-                ("missing runner read", None, 0, True)):
-            with self.subTest(name=name):
-                def get(path, filters):
-                    if path == cap.RUNNERS_PATH:
-                        if state is None:
-                            raise OSError("unavailable")
-                        return [{"metadata": {"uid": "runner-id"}, "status": state}]
-                    rows = base(path, filters)
-                    if path == cap.PODS_PATH:
-                        rows[0]["metadata"]["ownerReferences"] = [
-                            {"kind": "EphemeralRunner", "uid": "runner-id", "controller": True}]
-                    return rows
+    def test_verified_zero_and_unknown_nodes_have_different_fallbacks(self):
+        jed = "cs-jed-nc-n1-pr-v1"
+        mty = "cs-mty-nc-n1-pr-v1"
+        other_pools = [{"pool": pool, "slots": int(pool == mty), "pending": 0} for pool in cap.POOLS if pool != jed]
+        for setup, fallback in (({"cordoned": True}, cap.SHANGHAI), ({"ready": None}, cap.LABEL)):
+            with self.subTest(setup=setup):
+                row, = cap.collect_site("jed", site_reader("jed", [160], **setup))
+                self.assertEqual(cap.placement_labels({"pools": [row, *other_pools]}, 42), [mty, fallback])
 
-                row, = cap.collect_site("jed", get)
+    def test_bound_runner_slot_is_available_only_with_idle_arc_status(self):
+        ready = {"ready": True, "phase": "Running"}
+        for name, state, limit, expected, uncertain in (
+                ("registered idle", ready, 2, 1, False),
+                ("running a job", {**ready, "jobId": "assigned"}, 2, 0, False),
+                ("not registered", {"ready": False, "phase": "Pending"}, 2, 0, False),
+                ("capped demand", ready, 1, 0, True),
+                ("missing runner read", None, 2, 0, True)):
+            with self.subTest(name=name):
+                reader = site_reader("jed", [0], minimum=1, replicas=1, limit=limit, runner_bound=1,
+                                     runner_states=[state] if state is not None else [])
+
+                def get(path, filters):
+                    if path == cap.RUNNERS_PATH and state is None:
+                        raise OSError("unavailable")
+                    return reader(path, filters)
+
+                row, = cap.collect_site("jed", get, lambda _: None)
                 self.assertEqual(cap.net_slots(row), expected)
                 self.assertEqual(row.get("unverified", False), uncertain)
+
+    def test_stalled_idle_read_cannot_hide_cold_capacity(self):
+        reader = site_reader("mty", [160], replicas=1, limit=4)
+        idle_started, release_idle, idle_finished = Event(), Event(), Event()
+
+        def get(path, filters):
+            if path == cap.RUNNERS_PATH:
+                idle_started.set()
+                release_idle.wait(3)
+                idle_finished.set()
+            elif path == cap.NODES_PATH:
+                self.assertTrue(idle_started.wait(1))
+            return reader(path, filters)
+
+        try:
+            row, = cap.collect_site("mty", get, lambda _: None)
+            self.assertFalse(idle_finished.is_set())
+            self.assertEqual(cap.placement_labels({"pools": [row]}, 42), [row["pool"], cap.LABEL])
+        finally:
+            release_idle.set()
+            idle_finished.wait(1)
 
     def test_cli_reports_capacity_without_credentials(self):
         receipt = {"captured_at": 123, "pools": [{"pool": "cs-jed-nc-n1-pr-v1", "slots": 1, "pending": 0}]}
