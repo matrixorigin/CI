@@ -38,9 +38,9 @@ No credential or Kubernetes resource body is passed to selectors or workers.
 Only a timestamp and numerical capacity counts for allowlisted pools are
 passed. Missing credentials, inaccessible data, stale data and insufficient
 resources fall back to the shared queue. Each site has up to 10 seconds for
-offline kubeconfig parsing, then up to 30 seconds to read capacity. Sites run
-in parallel; both groups share one preflight that waits up to 40 seconds when
-using kubeconfigs, or 30 seconds with only the JSON credential input. A slow
+offline kubeconfig parsing, then up to 120 seconds to read capacity. Sites run
+in parallel; both groups share one preflight that waits up to 130 seconds when
+using kubeconfigs, or 120 seconds with only the JSON credential input. A slow
 or unavailable site is omitted while other completed reads remain usable. Equally
 suitable pools are spread by parent run ID. ARC 0.14 and 0.15 expose desired
 replicas on the owned `EphemeralRunnerSet`. Pods already bound to the candidate node count

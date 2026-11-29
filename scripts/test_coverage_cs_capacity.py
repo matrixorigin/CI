@@ -187,7 +187,7 @@ class Capacity(unittest.TestCase):
     def test_snapshot_adds_one_parser_allowance_for_parallel_sites(self):
         legacy = {"mty": {"token": "legacy"}, "jed": None}
         kubeconfig = {"mty": {"kubeconfig": "test-mty"}, "jed": {"kubeconfig": "test-jed"}}
-        for configs, budget in ((legacy, 30), (kubeconfig, 40)):
+        for configs, budget in ((legacy, 120), (kubeconfig, 130)):
             with self.subTest(budget=budget), patch.object(cap.time, "monotonic", return_value=100), \
                  patch.object(cap.multiprocessing, "get_context") as context:
                 workers = context.return_value.Pool.return_value.__enter__.return_value
@@ -350,6 +350,8 @@ class Capacity(unittest.TestCase):
         capacity = capacity.split("\n  legacy:", 1)[0]
         self.assertIn("id: entry", before)
         self.assertIn("Retain the authorized PR head receipt", before)
+        step_timeout = int(re.search(r"^        timeout-minutes: (\d+)$", capacity, re.MULTILINE).group(1))
+        self.assertGreater(step_timeout * 60, cap.SNAPSHOT_SECONDS + cap.KUBECONFIG_PARSE_SECONDS)
         for gate in ("inputs.enable_cs_first_pool", "steps.entry.outputs.route == 'cache'",
                      "steps.entry.outputs.allowed == 'true'", "github.run_attempt == 1",
                      "github.repository == 'matrixorigin/matrixone'",

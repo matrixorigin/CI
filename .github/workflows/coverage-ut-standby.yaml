@@ -179,7 +179,8 @@ jobs:
           github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/4.2-dev')) &&
           (github.event.pull_request.base.ref == 'main' ||
           (inputs.enable_4_2_dev && github.event.pull_request.base.ref == '4.2-dev'))
-        timeout-minutes: 1
+        # Allow the collector's 10s parser and 120s inventory budgets to finish.
+        timeout-minutes: 3
         continue-on-error: true
         env:
           CS_COVERAGE_CAPACITY_READ: ${{ secrets.CS_COVERAGE_CAPACITY_READ }}
