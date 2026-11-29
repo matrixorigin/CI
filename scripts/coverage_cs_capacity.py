@@ -229,6 +229,8 @@ def pool_offer(ars, node, drives, active_pods, active_set):
             bound += 1
             blocked += startup_blocked(pod)
     row = {"pool": pool, "slots": 0, "pending": min(MAX_BUCKET, max(0, replicas - bound))}
+    if blocked and replicas > bound - blocked:
+        row["startup_blocked"] = True
     possible_idle = spare_online_runners(ars, active_set, bound, 0)
     if schedulable is None:
         row["unverified"] = True
@@ -237,6 +239,7 @@ def pool_offer(ars, node, drives, active_pods, active_set):
     alloc = node["status"]["allocatable"]
     free_cpu = int(amount(alloc["cpu"]) * 1000) - sum(pod_request(p["spec"], "cpu") for p in active_pods)
     free_mem = int(amount(alloc["memory"])) - sum(pod_request(p["spec"], "memory") for p in active_pods)
+    free_pods = int(alloc["pods"]) - len(active_pods)
     # Never add fractions across drives: the whole PVC must fit one eligible drive.
     disk_slots = 0
     for drive in drives:
@@ -250,7 +253,7 @@ def pool_offer(ars, node, drives, active_pods, active_set):
         if type(free) is not int or free < 0:
             raise ValueError("invalid work-disk capacity")
         disk_slots += int(free // work_size)
-    slots = max(0, min(free_cpu // cpu, free_mem // mem, disk_slots, MAX_BUCKET))
+    slots = max(0, min(free_cpu // cpu, free_mem // mem, free_pods, disk_slots, MAX_BUCKET))
     if limit is not None:
         slots = min(slots, max(0, limit - bound))
     row["slots"] = slots
@@ -559,6 +562,10 @@ def ranked_pools(receipt, run_id, attempted=(), *, ended=False):
     ready = {p for p in available if idle.get(p) or rows.get(p, {}).get("idle")}
     current = attempted[-1] if attempted else None
     current_site = current.split("-")[1] if current in POOLS else None
+    held = rows.get(current, {})
+    if held.get("startup_blocked") and not held.get("provisioning") and current not in ready:
+        # Room for another pod cannot restart the runner ARC already created for this queue.
+        available[current] = 0
 
     def priority(pool):
         return (pool not in ready, pool in attempted, pool.split("-")[1] == current_site, -available[pool],
@@ -569,7 +576,6 @@ def ranked_pools(receipt, run_id, attempted=(), *, ended=False):
         if online_alternatives := candidates & ready:
             candidates = online_alternatives
         elif not ended:
-            held = rows.get(current)
             if not held or held.get("unverified") or held.get("provisioning") or available.get(current):
                 # Re-enter a cold pool only when the live target is verifiably blocked.
                 candidates.difference_update(attempted)
@@ -599,25 +605,32 @@ def placement_labels(receipt, run_id):
         elif available[first] >= 2:
             plan.append(first)
     if len(plan) < 2 and complete_cs_capacity(receipt):
-        # Group 1 owns overflow for this run, including during reassignment.
-        # Group 0 stays eligible for any CS capacity that returns.
+        # Both groups still need a runner at preflight. Reserve the last CS slot for group 0.
         return [plan[0] if plan else LABEL, SHANGHAI]
     return plan + [LABEL] * (2 - len(plan))
 
 
-def recovery_label(receipt, run_id, attempted, group, *, ended=False, starting=False):
+def recovery_labels(receipt, run_id, attempted, group, *, ended=False, starting=False):
+    """Return targets for two waiting groups and for this group alone. None keeps its reservation."""
+    if not attempted:
+        plan = placement_labels(receipt, run_id)
+        if plan[1] == SHANGHAI:
+            return plan[group], plan[0] if plan[0] != LABEL else SHANGHAI
+        return plan[group], plan[group]
     ranked, available, ready = ranked_pools(receipt, run_id, attempted, ended=ended)
     if starting and not ready.intersection(ranked):
-        return None
-    if ranked:
-        if len(attempted) == 1 and attempted[0] == LABEL and group == 1 and len(ranked) > 1:
-            # Two groups refreshing the same shared queue should not both
-            # pin to the first offer when independent slots are available.
-            return other_site_pool(ranked, ranked[0]) or ranked[1]
-        return ranked[0]
-    if group == 1 and SHANGHAI not in attempted and not any(available.values()) and complete_cs_capacity(receipt):
-        return SHANGHAI
-    return None
+        return None, None
+    target = ranked[0] if ranked else None
+    if attempted == [LABEL] and group == 1 and len(ranked) > 1:
+        target = other_site_pool(ranked, ranked[0]) or ranked[1]
+    slots = sum(available.values())
+    if not starting and slots < 2 and complete_cs_capacity(receipt):
+        overflow = SHANGHAI if attempted[-1] != SHANGHAI else None
+        if not slots:
+            return (overflow if group == 1 else None), overflow
+        if group == 1:
+            return overflow, target
+    return target, target
 
 
 def capacity_configs(environment):

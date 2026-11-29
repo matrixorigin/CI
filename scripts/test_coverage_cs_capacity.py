@@ -25,7 +25,7 @@ def site_reader(site, free, *, replicas=0, limit=None, minimum=0, runner_states=
             "status": {"conditions": [{"type": k, "status": v} for k, v in
                                       {"Ready": "Unknown" if ready is None else str(ready), "DiskPressure": "False",
                                        "MemoryPressure": "False", "PIDPressure": "False"}.items()],
-                       "allocatable": {"cpu": "16", "memory": "28Gi"}}}
+                       "allocatable": {"cpu": "16", "memory": "28Gi", "pods": "110"}}}
     template = {"nodeSelector": {"kubernetes.io/hostname": host, PROFILE: "cn.cloudsigma"},
                 "containers": [{"name": "runner", "resources": {"requests": {"cpu": "7", "memory": "12Gi"}}}],
                 "volumes": [{"name": "work", "ephemeral": {"volumeClaimTemplate": {
@@ -157,7 +157,7 @@ class Capacity(unittest.TestCase):
         attempted = [cap.LABEL, warm]
         receipt = cap.snapshot(inventory, reader=fixture_reader, placement=True, exclude=attempted)
         self.assertEqual(receipt["idle_pools"], {warm: 2})
-        self.assertEqual(cap.recovery_label(receipt, 42, attempted, 0), cold)
+        self.assertEqual(cap.recovery_labels(receipt, 42, attempted, 0)[0], cold)
 
     def test_two_cold_sites_allow_an_outstanding_online_read_to_finish(self):
         release = multiprocessing.get_context("spawn").Event()
@@ -174,7 +174,7 @@ class Capacity(unittest.TestCase):
 
         with patch.object(cap, "wait", after_cold_offers):
             receipt = cap.snapshot(inventory, reader=fixture_reader, placement=True)
-        self.assertEqual(cap.recovery_label(receipt, 42, [cap.LABEL], 1), "cs-ruh-nc-n1-pr-v1")
+        self.assertEqual(cap.recovery_labels(receipt, 42, [cap.LABEL], 1)[0], "cs-ruh-nc-n1-pr-v1")
 
     def test_disk_must_fit_whole_claim_and_not_block_other_sites(self):
         inventory = {site: dict(site=site, free=space)
@@ -201,6 +201,23 @@ class Capacity(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 rows = cap.collect_site("mnl2", site_reader("mnl2", [160], **kwargs))
                 self.assertEqual([(r["slots"], r["pending"]) for r in rows], [expected])
+
+    def test_node_pod_limit_bounds_cold_starts(self):
+        inventory = site_reader("mty", [160], replicas=1)
+        for limit, expected, starting in (("2", 1, True), ("1", 0, False), (None, None, False)):
+            with self.subTest(limit=limit):
+                def get(path, filters):
+                    items = inventory(path, filters)
+                    if path == cap.NODES_PATH:
+                        alloc = items[0]["status"]["allocatable"]
+                        if limit is None:
+                            alloc.pop("pods")
+                        else:
+                            alloc["pods"] = limit
+                    return items
+                rows = cap.collect_site("mty", get)
+                self.assertEqual([(r["slots"], bool(r.get("provisioning"))) for r in rows],
+                                 [] if expected is None else [(expected, starting)])
 
     def test_listener_replicas_and_capped_slots_use_same_fields_across_arc_versions(self):
         for version, status in (
@@ -347,6 +364,10 @@ class Capacity(unittest.TestCase):
                 row, = cap.collect_site("mty", reader)
                 self.assertEqual(row["slots"], slots)
                 self.assertEqual(bool(row.get("provisioning")), provisioning)
+        # A failed surplus pod during scale-down cannot invalidate the one desired healthy runner.
+        row, = cap.collect_site("mty", site_reader("mty", [160], replicas=1, pod_statuses=[failed, starting]))
+        self.assertNotIn("startup_blocked", row)
+        self.assertTrue(row["provisioning"])
 
     def test_stalled_idle_read_cannot_hide_cold_capacity(self):
         reader = site_reader("mty", [160], replicas=1, limit=4)
@@ -393,7 +414,7 @@ class Capacity(unittest.TestCase):
                 self.assertEqual(idle, [{pool: count}])
                 receipt = {"idle_pools": idle[0], "pools": rows}
                 self.assertEqual(cap.placement_labels(receipt, 42), placement)
-                self.assertEqual(cap.recovery_label(receipt, 42, ["cs-jed-nc-n1-pr-v1"], 0), pool)
+                self.assertEqual(cap.recovery_labels(receipt, 42, ["cs-jed-nc-n1-pr-v1"], 0)[0], pool)
 
     def test_failed_node_does_not_discard_a_peer_offer(self):
         first = site_reader("jed", [160], node_id=1)
@@ -423,21 +444,21 @@ class Capacity(unittest.TestCase):
         other_site = "cs-ruh-nc-n1-pr-v1"
         rows = [{"pool": pool, "slots": 0, "pending": 0} for pool in cap.POOLS]
         receipt = {"pools": rows}
-        self.assertIsNone(cap.recovery_label(receipt, 42, [unavailable], 0))
-        self.assertEqual(cap.recovery_label(receipt, 42, [unavailable], 1), cap.SHANGHAI)
-        self.assertIsNone(cap.recovery_label(receipt, 42, [cap.SHANGHAI, cap.LABEL], 1))
-        self.assertIsNone(cap.recovery_label({"pools": rows[:-1]}, 42, [cap.LABEL], 1))
+        self.assertEqual(cap.recovery_labels(receipt, 42, [unavailable], 0), (None, cap.SHANGHAI))
+        self.assertEqual(cap.recovery_labels(receipt, 42, [unavailable], 1)[0], cap.SHANGHAI)
+        self.assertEqual(cap.recovery_labels(receipt, 42, [cap.SHANGHAI, cap.LABEL], 1), (cap.SHANGHAI,) * 2)
+        self.assertEqual(cap.recovery_labels({"pools": rows[:-1]}, 42, [cap.LABEL], 1), (None, None))
         for row in rows:
             row["slots"] = {unavailable: 3, same_site: 2, other_site: 1}.get(row["pool"], 0)
-        self.assertEqual(cap.recovery_label(receipt, 42, [unavailable], 1), other_site)
-        self.assertEqual(cap.recovery_label(receipt, 42, [unavailable, other_site, cap.LABEL], 1), same_site)
-        self.assertEqual([cap.recovery_label(receipt, 42, [cap.LABEL], g) for g in (0, 1)],
+        self.assertEqual(cap.recovery_labels(receipt, 42, [unavailable], 1)[0], other_site)
+        self.assertEqual(cap.recovery_labels(receipt, 42, [unavailable, other_site, cap.LABEL], 1)[0], same_site)
+        self.assertEqual([cap.recovery_labels(receipt, 42, [cap.LABEL], g)[0] for g in (0, 1)],
                          [unavailable, other_site])
-        self.assertEqual(cap.recovery_label(receipt, 42, [unavailable, other_site], 0), same_site)
+        self.assertEqual(cap.recovery_labels(receipt, 42, [unavailable, other_site], 0)[0], same_site)
         receipt["idle_pools"] = {unavailable: 1}
-        self.assertEqual(cap.recovery_label(receipt, 42, [unavailable, other_site], 0), unavailable)
+        self.assertEqual(cap.recovery_labels(receipt, 42, [unavailable, other_site], 0)[0], unavailable)
         both_cold = {"pools": [r for r in rows if r["pool"] in (unavailable, other_site)]}
-        self.assertEqual(cap.recovery_label(both_cold, 42, [unavailable, other_site], 0, ended=True), unavailable)
+        self.assertEqual(cap.recovery_labels(both_cold, 42, [unavailable, other_site], 0, ended=True)[0], unavailable)
 
     def test_cli_reports_capacity_without_credentials(self):
         receipt = {"captured_at": 123, "pools": [{"pool": "cs-jed-nc-n1-pr-v1", "slots": 1, "pending": 0}]}

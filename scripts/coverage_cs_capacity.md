@@ -9,15 +9,18 @@ capacity. This costs one hosted selector and one initial child dispatch per
 group. A failed-job rerun rechecks the live PR and shares the same admission
 and collection path.
 
-For fewer than two spare runners, preflight checks CPU, memory and space
-for a complete DirectPV work volume. Pending ARC replicas consume slots.
+For fewer than two spare runners, preflight checks CPU, memory, the node's
+allocatable Pod count and space for a complete DirectPV work volume. Pending ARC replicas consume slots.
 The online read gets a 250-millisecond head start. Once two sites have
 cold offers, other sites can still report idle runners during the first
 six seconds of the snapshot. The collector keeps
 completed node offers when another node times out. An incomplete inventory
 can route work to verified CS pools. Unmatched groups use the shared CS label.
-When complete inventory confirms a CS shortage, group 1 can use Shanghai.
-Only group 1 owns this overflow.
+When complete inventory shows one CS slot for two waiting groups, group 0
+takes CS and group 1 can use Shanghai. The last waiting group prefers any
+verified CS slot and can use Shanghai when all CS pools are exhausted.
+Only when these two outcomes differ does the selector read its sibling's
+grant step in the same parent attempt. Missing peer metadata favors CS.
 
 While a job waits for a runner, its selector checks capacity after three
 minutes for an exact pool or five minutes for the shared label. A verified
@@ -29,9 +32,10 @@ wait. When that first grace expires, another cold pool can take over.
 If the replacement is also provisioning, it keeps its place while its demand
 fits. A pod in container or init-container backoff still occupies CPU, memory
 and a runner slot. It cannot justify waiting for registration. A ready
-alternative can take over at any check. A verified shortage at
-the current target also permits returning to a previously tried cold pool with
-fresh capacity. Further checks are five minutes apart within the 30-minute
+alternative can take over at any check. When the current pool is full or
+its runner is in backoff, a previously tried cold pool with fresh capacity
+can take over. A renewed CS shortage also allows a return to Shanghai.
+Further checks are five minutes apart within the 30-minute
 selection budget. A finished reservation can be replaced with a cold pool.
 Each group can try at most four placements.
 

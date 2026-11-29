@@ -1343,12 +1343,14 @@ class QueueRecovery(unittest.TestCase):
     alternate = "cs-ruh-nc-n0-pr-v1"
 
     def run_case(self, initial, *, offers=(), assignments=(), snapshot_delay=0, retry_after=None, job_state=None,
-                 cancel_error=None, cancel_delay=0, dispatch_error=None, winner=52, error=None, cleanup=False):
+                 cancel_error=None, cancel_delay=0, dispatch_error=None, winner=52, error=None, cleanup=False,
+                 group=1, sibling_steps=(), placement_time="1000"):
         now = 1000
         next_request = 0
         rejected_payload = None
         events, children, cancellations = [], {}, {}
         offers = iter(offers)
+        sibling_steps = iter(sibling_steps)
         assignments = dict(assignments)
         parent = dict(id=42, run_attempt=1, repository={"full_name": s.REPO}, path=s.ENTRY,
                       event="pull_request_target", head_repository={"full_name": "fork/matrixone"},
@@ -1365,6 +1367,16 @@ class QueueRecovery(unittest.TestCase):
                 return {"object": {"sha": "b" * 40}}, now
             if path == "/actions/runs/42":
                 return parent, now
+            if path == "/actions/runs/42/attempts/1/jobs?per_page=100&page=1":
+                events.append(("sibling",))
+                outcome = next(sibling_steps)
+                if isinstance(outcome, urllib.error.HTTPError):
+                    next_request = now + int((outcome.headers or {}).get("Retry-After", 0))
+                    raise outcome
+                jobs = [] if outcome is None else [dict(name=f"Route Coverage group {1-group} / GROUP{1-group}",
+                    run_id=42, run_attempt=1, status="in_progress", conclusion=None,
+                    steps=[dict(name=s.GRANT_STEP, conclusion=None if outcome == "pending" else outcome)])]
+                return {"jobs": jobs}, now
             if path == f"/actions/workflows/{s.WORKER}/dispatches":
                 child = 51 + len(children)
                 if child == 52 and dispatch_error is not None and ("dispatch error", child) not in events:
@@ -1405,7 +1417,7 @@ class QueueRecovery(unittest.TestCase):
                         next_request = now + cooldown
                         raise urllib.error.HTTPError(path, 429, "Too Many Requests", {"Retry-After": str(cooldown)}, None)
                 runner = label if label != s.capacity.LABEL else self.alternate
-                job = dict(id=child * 10, name=f"Coverage reservation {pool.upper()} group 1",
+                job = dict(id=child * 10, name=f"Coverage reservation {pool.upper()} group {group}",
                            run_id=child, run_attempt=1, labels=[label], conclusion=None,
                            status="completed" if cancelled else status,
                            runner_id=child if assigned else 0, runner_name=f"{runner}-abc-runner-def" if assigned else "")
@@ -1420,16 +1432,16 @@ class QueueRecovery(unittest.TestCase):
 
         def refresh(config, **options):
             events.append(("refresh",))
-            self.assertEqual(options, {"placement": True, "exclude": (children[max(children)][2],)})
+            self.assertEqual(options, {"placement": True, "exclude": (children[max(children)][2],) if children else ()})
             sleep(snapshot_delay)
             return {"pools": [{"pool": label, "slots": 0, "pending": 0, **(offer if isinstance(offer, dict) else {"slots": offer})}
                               for label, offer in next(offers, [])]}
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            env = dict(GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="1", GROUP="1", HEAD="a" * 40,
+            env = dict(GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="1", GROUP=str(group), HEAD="a" * 40,
                        SOURCE="fork/matrixone", PR="33174", COVERAGE_INITIAL_LABEL=initial,
-                       COVERAGE_PLACEMENT_CAPTURED_AT="1000", RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(root / "outputs"),
+                       COVERAGE_PLACEMENT_CAPTURED_AT=placement_time, RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(root / "outputs"),
                        GITHUB_ENV=str(root / "env"), COVERAGE_API_RETRY_AT="0")
             with patch.dict(os.environ, env), patch.object(s, "api", side_effect=request), \
                  patch.object(s.time, "time", side_effect=lambda: now), \
@@ -1531,14 +1543,17 @@ class QueueRecovery(unittest.TestCase):
                 self.assertEqual(events[:first_cancel].count(("refresh",)), 2 if winner == 52 and (bound or free) else 1)
 
     def test_blocked_target_can_return_to_a_recovered_cold_pool(self):
-        blocked = {"slots": 0, "pending": 1}
-        offers = [[(self.primary, blocked), (self.alternate, 1)],
-                  [(self.primary, 1), (self.alternate, blocked)]]
-        self.assertEqual(self.run_case(self.primary, offers=offers, assignments=[(53, 0)], winner=53), [
-            ("dispatch", 51, self.primary), ("refresh",), ("cancel", 51), ("terminal", 51),
-            ("dispatch", 52, self.alternate), ("refresh",), ("cancel", 52), ("terminal", 52),
-            ("dispatch", 53, self.primary),
-        ])
+        from scripts.test_coverage_cs_capacity import site_reader
+
+        backoff = {"phase": "Pending", "containerStatuses": [{"state": {"waiting": {"reason": "ImagePullBackOff"}}}]}
+        for free in (0, 80):
+            with self.subTest(free=free):
+                failed, = s.capacity.collect_site("ruh", site_reader("ruh", [free], node_id=0, replicas=1,
+                                                                     pod_statuses=[backoff]))
+                self.assertEqual(failed["slots"], free // 80)
+                offers = [[(self.primary, 0), (self.alternate, 1)], [(self.primary, 1), (self.alternate, failed)]]
+                events = self.run_case(self.primary, offers=offers, assignments=[(53, 0)], winner=53)
+                self.assertEqual([e[-1] for e in events if e[0] == "dispatch"], [self.primary, self.alternate, self.primary])
 
     def test_single_shared_group_takes_the_idle_runner_before_a_cold_site(self):
         mixed = [(self.primary, {"idle": 1}), (self.alternate, 1)]
@@ -1573,6 +1588,35 @@ class QueueRecovery(unittest.TestCase):
         full = [(label, 0) for label in s.capacity.POOLS]
         self.assertEqual(self.run_case(s.capacity.SHANGHAI, offers=[full], assignments=[(51, 240)], winner=51),
                          [("dispatch", 51, s.capacity.SHANGHAI), ("refresh",)])
+
+    def test_complete_shortage_routes_only_the_overflow_group(self):
+        one = [(p, int(p == self.primary)) for p in s.capacity.POOLS]
+        zero = [(p, 0) for p in s.capacity.POOLS]
+        shanghai = s.capacity.SHANGHAI
+        for group, offers, peer, target in (
+                (0, one, (), self.primary), (1, one, ("pending",), shanghai),
+                (1, one, ("success",), self.primary), (1, one, (None,), self.primary),
+                (0, zero, ("pending",), None), (0, zero, (None,), None), (0, zero, ("success",), shanghai)):
+            with self.subTest(group=group, peer=peer, target=target):
+                events = self.run_case(s.capacity.LABEL, offers=[offers], group=group, sibling_steps=peer,
+                                       assignments={52: 0} if target else {51: 360}, winner=52 if target else 51)
+                self.assertEqual([e[-1] for e in events if e[0] == "dispatch"],
+                                 [s.capacity.LABEL, target] if target else [s.capacity.LABEL])
+                self.assertEqual(events.count(("sibling",)), len(peer))
+        events = self.run_case(shanghai, offers=[one, zero], sibling_steps=["success"], assignments={53: 0}, winner=53)
+        self.assertEqual([e[-1] for e in events if e[0] == "dispatch"], [shanghai, self.primary, shanghai])
+        events = self.run_case(shanghai, offers=[one], sibling_steps=["success"], placement_time="0",
+                               assignments={51: 0}, winner=51)
+        self.assertEqual(events, [("refresh",), ("sibling",), ("dispatch", 51, self.primary)])
+
+    def test_sibling_cooldown_refreshes_capacity_before_withdrawal(self):
+        one = [(p, int(p == self.primary)) for p in s.capacity.POOLS]
+        throttle = urllib.error.HTTPError("/jobs", 429, "injected", {"Retry-After": "90"}, None)
+        events = self.run_case(s.capacity.LABEL, offers=[one, [(self.alternate, 2)]], sibling_steps=[throttle, "pending"],
+                               assignments={52: 0})
+        self.assertEqual(events[:6], [("dispatch", 51, s.capacity.LABEL), ("refresh",), ("sibling",),
+                                     ("sibling",), ("refresh",), ("cancel", 51)])
+        self.assertEqual(events[-1], ("dispatch", 52, self.alternate))
 
     def test_indexing_lag_never_withdraws_a_possible_assignment(self):
         for partial in ({"runner_name": self.primary + "-abc-runner-def", "runner_id": 51},

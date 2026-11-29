@@ -262,6 +262,25 @@ def selector_active(t):
                 for step in selector["steps"]))
 
 
+def sibling_needs_runner(t, deadline):
+    """Once the sibling starts uploading its grant it cannot reserve another worker in this attempt."""
+    try:
+        with admission_window(deadline):
+            job = required_admission_read(selector_job, dict(t, group=1 - t["group"]), include_not_granted=True)
+        if job:
+            grant, = [step for step in job["steps"] if step["name"] == GRANT_STEP]
+            if (job["status"] == "completed" or grant.get("status") in ("in_progress", "completed")
+                    or grant.get("conclusion") == "success"):
+                return False
+            if job["status"] in ("queued", "in_progress") and job.get("conclusion") is None:
+                return True
+    except urllib.error.HTTPError as error:
+        error.close()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
 def retry_hint(error, headers, *, rate_limited):
     retry_after = headers.get("Retry-After")
     if retry_after is not None:
@@ -841,6 +860,36 @@ def select_worker(t, label, deadline):
     """Hold one reservation at a time and bound the number of handoffs."""
     attempted = []
     configs = capacity.capacity_configs(os.environ)
+    sibling_done_selecting = False
+
+    def offers(ended, protect_until):
+        held = tuple(attempted[-1:])
+        receipt = capacity.snapshot(configs, placement=True, exclude=held)
+        starting = (not ended and time.monotonic() < protect_until and
+                    any(row["pool"] in held and row.get("provisioning") for row in receipt["pools"]))
+        together, alone = capacity.recovery_labels(receipt, t["parent"], attempted, t["group"],
+                                                   ended=ended, starting=starting)
+        return together, alone, starting
+
+    def placement(ended=False, protect_until=0):
+        nonlocal sibling_done_selecting
+        together, alone, starting = offers(ended, protect_until)
+        if together == alone or sibling_done_selecting:
+            return alone, starting
+        since = time.monotonic()
+        waiting = sibling_needs_runner(t, deadline)
+        sibling_done_selecting = waiting is False
+        if time.monotonic() - since >= capacity.SNAPSHOT_SECONDS:
+            # A metadata cooldown can outlive the capacity it was meant to route.
+            if deadline - time.monotonic() <= capacity.SNAPSHOT_SECONDS:
+                return None, False
+            together, alone, starting = offers(ended, protect_until)
+        # Missing peer metadata favors CS for either group.
+        use_alone = sibling_done_selecting or (waiting is None and t["group"] == 1)
+        return (alone if use_alone else together), starting
+
+    if label is None:
+        label = placement()[0] or capacity.LABEL
     while time.monotonic() < deadline:
         moved_from_cs_pool = any(previous in FIRST_CS_POOLS for previous in attempted)
         attempted.append(label)
@@ -875,13 +924,7 @@ def select_worker(t, label, deadline):
             starting = False
             if ((ended or unassigned(job)) and len(attempted) < MAX_RESERVATIONS
                     and deadline - time.monotonic() > capacity.SNAPSHOT_SECONDS):
-                receipt = capacity.snapshot(configs, placement=True, exclude=(label,))
-                # Moving a second time between healthy cold starts can exhaust the
-                # selection budget. Keep the new queue while its demand still fits.
-                starting = (not ended and (moved_from_cs_pool or time.monotonic() < startup_until) and
-                            any(row["pool"] == label and row.get("provisioning") for row in receipt["pools"]))
-                replacement = capacity.recovery_label(receipt, t["parent"], attempted, t["group"],
-                                                      ended=ended, starting=starting)
+                replacement, starting = placement(ended, deadline if moved_from_cs_pool else startup_until)
                 if ended and replacement is None and capacity.LABEL not in attempted:
                     replacement = capacity.LABEL
             if replacement is not None:
@@ -918,8 +961,7 @@ def choose():
         captured = int(os.environ.get("COVERAGE_PLACEMENT_CAPTURED_AT", "0"))
         now = time.time()
         if label != capacity.LABEL and not now - FIRST_POOL_MAX_AGE <= captured <= now:
-            receipt = capacity.snapshot(capacity.capacity_configs(os.environ), placement=True)
-            label = capacity.placement_labels(receipt, t["parent"])[t["group"]]
+            label = None  # Refresh with the same sibling-demand policy used for queued reservations.
     r, nonce, pool = select_worker(t, label, deadline)
     # Grant is immutable and costs no extra control token on the worker. Until
     # this point neither pool has been authorized to check out or run PR code.
