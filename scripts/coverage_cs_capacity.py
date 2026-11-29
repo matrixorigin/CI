@@ -6,6 +6,7 @@ import multiprocessing
 import os
 import re
 import ssl
+import sys
 import time
 import urllib.request
 from decimal import Decimal, ROUND_CEILING
@@ -17,7 +18,7 @@ POOLS = frozenset(f"cs-{site}-nc-n{node}-pr-v1" for site in SITES
 LABEL = "cs-node-cache-7c14g"
 WORK_CLASS = "directpv-min-io-ephemeral"
 GIB = 1024 ** 3
-MAX_BUCKET = 128  # The selector rejects out-of-range receipts.
+MAX_BUCKET = 128
 MAX_PAGE_BYTES = 8 * 1024 * 1024
 SNAPSHOT_SECONDS = 15
 ARC_API = "actions.github.com/v1alpha1"
@@ -256,7 +257,7 @@ def snapshot(configs, reader=kube_reader):
             except multiprocessing.TimeoutError:
                 rows = None
             if rows is None:
-                print(f"Capacity unavailable for {site.upper()}; will not target its pools.", flush=True)
+                print(f"Capacity unavailable for {site.upper()}.", file=sys.stderr, flush=True)
             else:
                 receipt["pools"].extend(rows)
     return receipt
@@ -270,13 +271,7 @@ def main():
             raise ValueError("invalid capacity configuration")
     except ValueError:
         configs = {}
-    data = snapshot(configs)
-    if not any(row["slots"] > row["pending"] for row in data["pools"]):
-        print("No verified CS capacity offer; keeping the shared queue.", flush=True)
-        return
-    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-        print("snapshot=" + json.dumps(data, separators=(",", ":")), file=output)
-    print(f"Checked capacity for {len(data['pools'])} approved CS pools.", flush=True)
+    print(json.dumps(snapshot(configs), separators=(",", ":")))
 
 
 if __name__ == "__main__":

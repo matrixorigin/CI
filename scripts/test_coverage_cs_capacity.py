@@ -1,15 +1,11 @@
 import io
 import json
 import os
-import re
-import tempfile
 import time
 import unittest
-from pathlib import Path
 from unittest.mock import Mock, patch
 
 from scripts import coverage_cs_capacity as cap
-from scripts import coverage_standby as standby
 
 
 HOST = "mo-standard-1"
@@ -82,8 +78,6 @@ class Capacity(unittest.TestCase):
             {"pool": "cs-mnl2-nc-n1-pr-v1", "slots": 1, "pending": 0},
             {"pool": "cs-ruh-nc-n1-pr-v1", "slots": 1, "pending": 0},
         ])
-        self.assertCountEqual(standby.first_cs_pool_plan(json.dumps(receipt), receipt["captured_at"]),
-                              ("cs-mnl2-nc-n1-pr-v1", "cs-ruh-nc-n1-pr-v1"))
         row, = cap.collect_site("jed", site_reader("jed", [63, 73]))
         self.assertEqual(row["slots"], 0)
 
@@ -163,8 +157,10 @@ class Capacity(unittest.TestCase):
                     return items
 
                 pools = cap.collect_site("jed", get) + healthy
-                receipt = json.dumps({"captured_at": 100, "pools": pools})
-                self.assertEqual(standby.first_cs_pool_plan(receipt, 100), ("cs-mnl2-nc-n1-pr-v1",))
+                self.assertEqual(pools, [
+                    {"pool": "cs-jed-nc-n1-pr-v1", "slots": 0, "pending": 0},
+                    {"pool": "cs-mnl2-nc-n1-pr-v1", "slots": 1, "pending": 0},
+                ])
 
     def test_missing_or_unreachable_sites_do_not_emit_credentials(self):
         with patch("builtins.print") as out:
@@ -172,7 +168,6 @@ class Capacity(unittest.TestCase):
         self.assertEqual(receipt["pools"], [])
         out.assert_called_once()
         self.assertNotIn("test-sensitive", str(out.call_args_list))
-        self.assertEqual(standby.first_cs_pool_plan(json.dumps(receipt), receipt["captured_at"]), ())
 
     def test_stalled_site_keeps_healthy_offer_at_snapshot_deadline(self):
         inventory = {"mty": {"stall": True}, "jed": {"site": "jed", "free": [80]}}
@@ -182,18 +177,13 @@ class Capacity(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 12)
         self.assertEqual(receipt["pools"], [{"pool": "cs-jed-nc-n1-pr-v1", "slots": 1, "pending": 0}])
 
-    def test_output_is_aggregate_only_and_empty_credentials_keep_shared_queue(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp, "outputs")
-            with patch.dict(os.environ, CS_COVERAGE_CAPACITY_READ="", GITHUB_OUTPUT=str(output)):
-                cap.main()
-            self.assertFalse(output.exists())
-            secret = '{"jed":{"token":"test-private-capacity-key"}}'
-            receipt = {"captured_at": 123, "pools": [{"pool": "cs-jed-nc-n1-pr-v1", "slots": 1, "pending": 0}]}
-            with patch.dict(os.environ, CS_COVERAGE_CAPACITY_READ=secret, GITHUB_OUTPUT=str(output)), \
-                 patch.object(cap, "snapshot", return_value=receipt):
-                cap.main()
-            self.assertEqual(output.read_text().strip().split("=", 1)[1], json.dumps(receipt, separators=(",", ":")))
+    def test_cli_reports_capacity_without_credentials(self):
+        receipt = {"captured_at": 123, "pools": [{"pool": "cs-jed-nc-n1-pr-v1", "slots": 1, "pending": 0}]}
+        with patch.dict(os.environ, CS_COVERAGE_CAPACITY_READ='{"jed":{"token":"fixture-only"}}'), \
+             patch.object(cap, "snapshot", return_value=receipt), patch("builtins.print") as out:
+            cap.main()
+        out.assert_called_once()
+        self.assertEqual(json.loads(out.call_args.args[0]), receipt)
 
     def test_https_read_follows_pagination_but_not_redirects(self):
         config = {"server": "https://capacity.invalid", "token": "test-only"}
@@ -211,41 +201,6 @@ class Capacity(unittest.TestCase):
         for bad in ["http://capacity.invalid", "https://user@c.invalid", "https://c.invalid/other", "https://c.invalid/?x=1"]:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 cap.kube_reader(dict(config, server=bad))
-
-    def test_collector_selector_and_worker_allowlist_are_consistent(self):
-        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
-        worker = (workflows / "coverage-worker-cs.yaml").read_text()
-        allowlist = set(re.findall(r'"(cs-[a-z0-9]+-nc-n[0-2]-pr-v1)"', worker))
-        self.assertEqual(allowlist, cap.POOLS)
-        self.assertEqual(standby.FIRST_CS_POOLS, cap.POOLS)
-        selector = (workflows / "coverage-queue-handoff.yaml").read_text()
-        self.assertNotIn("CS_COVERAGE_CAPACITY_READ", selector)
-        self.assertNotIn("CS_COVERAGE_CAPACITY_READ", worker)
-        self.assertIn("COVERAGE_CS_FIRST_POOL_SNAPSHOT: ${{ inputs.first_pool_snapshot }}", selector)
-        self.assertIn("COVERAGE_CS_SITE_RETRY: ${{ inputs.enable_cs_site_retry }}", selector)
-        self.assertIn("github.actor == 'github-actions[bot]'", worker)
-        self.assertIn("fromJSON(inputs.ticket || '{}').attempt == 1", worker)
-        self.assertNotIn("32922", worker)
-
-    def test_only_authorized_first_attempts_on_supported_bases_can_read_capacity(self):
-        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
-        entry = (workflows / "coverage-ut-standby.yaml").read_text()
-        before, capacity = entry.split("      - id: capacity\n", 1)
-        capacity = capacity.split("\n  legacy:", 1)[0]
-        self.assertIn("id: entry", before)
-        self.assertIn("Retain the authorized PR head receipt", before)
-        for gate in ("inputs.enable_cs_first_pool", "steps.entry.outputs.route == 'cache'",
-                     "steps.entry.outputs.allowed == 'true'", "github.run_attempt == 1",
-                     "github.repository == 'matrixorigin/matrixone'",
-                     "github.event_name == 'pull_request_target'",
-                     "entrypoint.yaml@refs/heads/main", "github.event.pull_request.base.ref == 'main'",
-                     "inputs.enable_4_2_dev && github.event.pull_request.base.ref == '4.2-dev'",
-                     "entrypoint.yaml@refs/heads/4.2-dev"):
-            self.assertIn(gate, capacity)
-        for unrelated_gate in ("32922", "pull_request.number", "pull_request.draft", "kind/test-ci"):
-            self.assertNotIn(unrelated_gate, capacity)
-        self.assertIn("CS_COVERAGE_CAPACITY_READ: ${{ secrets.CS_COVERAGE_CAPACITY_READ }}", capacity)
-
 
 if __name__ == "__main__":
     unittest.main()

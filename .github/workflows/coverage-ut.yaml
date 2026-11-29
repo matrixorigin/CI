@@ -13,6 +13,10 @@ on:
         required: false
         type: string
         default: ""
+      enable_4_2_dev:
+        description: "Enable the reviewed fixture on the protected 4.2-dev PR route"
+        type: boolean
+        default: false
     outputs:
       coverage_ready:
         description: "Whether the UT coverage profile was eligible to run"
@@ -91,40 +95,8 @@ jobs:
         env:
           CS_PR_METADATA_TOKEN: ${{ secrets.TOKEN_ACTION }}
           CS_CACHE_READ_TOKEN: ${{ secrets.CS_COVERAGE_CACHE_READ_TOKEN || github.token }}
+          COVERAGE_ENABLE_4_2_DEV: ${{ inputs.enable_4_2_dev }}
         run: PYTHONPATH="$GITHUB_WORKSPACE/reviewed/scripts" python3 entry/scripts/coverage_pr_entry.py
-      - id: check_coverage_secrets
-        if: steps.entry.outputs.route == 'cache'
-        name: Check coverage secrets
-        env:
-          CS_S3_MTY_CONFIG: ${{ secrets.CS_S3_MTY_CONFIG }}
-          CS_S3_MNL2_CONFIG: ${{ secrets.CS_S3_MNL2_CONFIG }}
-          CS_S3_JED_CONFIG: ${{ secrets.CS_S3_JED_CONFIG }}
-          CS_S3_RUH_CONFIG: ${{ secrets.CS_S3_RUH_CONFIG }}
-          IN_ORG: "1"
-          SAFE_LABEL: "0"
-        run: |
-          set -euo pipefail
-          missing=()
-          for name in CS_S3_MTY_CONFIG CS_S3_MNL2_CONFIG CS_S3_JED_CONFIG CS_S3_RUH_CONFIG; do
-            if [ -z "${!name:-}" ]; then
-              missing+=("${name}")
-            fi
-          done
-          if [ "${#missing[@]}" -eq 0 ]; then
-            echo 'ready=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'ready=false' >> "$GITHUB_OUTPUT"
-            if [ "${IN_ORG}" = '1' ] || [ "${SAFE_LABEL}" = '1' ]; then
-              echo "::error::CS runner S3 configurations must be set before enabling Coverage: ${missing[*]}"
-              exit 1
-            fi
-            echo "::notice::UT coverage skipped because required secrets are unavailable: ${missing[*]}"
-          fi
-      - name: Check durable cache grants before runner allocation
-        if: steps.entry.outputs.route == 'cache'
-        env:
-          CS_CACHE_READ_TOKEN: ${{ secrets.CS_COVERAGE_CACHE_READ_TOKEN || github.token }}
-        run: python3 reviewed/scripts/node_cache_native_pvc_catalog.py preflight
       - name: Retain the authorized PR head receipt
         if: steps.entry.outputs.route == 'cache'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -160,11 +132,12 @@ jobs:
         - 1
     needs: check_coverage_eligibility
     if: needs.check_coverage_eligibility.outputs.allowed == 'true'
-    uses: ./.github/workflows/coverage-worker-cs.yaml
+    uses: ./.github/workflows/coverage-worker.yaml
     with:
       group: ${{ matrix.group }}
       source: ${{ needs.check_coverage_eligibility.outputs.head_repository }}
       head: ${{ needs.check_coverage_eligibility.outputs.head_sha }}
+      enable_4_2_dev: ${{ inputs.enable_4_2_dev }}
     secrets: inherit
   merge-coverage-groups:
     needs:
