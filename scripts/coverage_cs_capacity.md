@@ -23,10 +23,12 @@ idle alternative takes priority over any cold offer. Among equally ready
 alternatives the groups can spread across sites. If ARC has demand that fits
 the current node, or a bound runner is still registering, an exact reservation
 gets up to five minutes from dispatch to start. A disk shortage earns no extra
-wait. When that grace expires, an untried cold pool can take over. Further
-checks are five minutes apart, within the 30-minute selection budget.
-A live reservation can return to a previously tried pool when a runner is
-ready there. After a reservation ends, a cold pool can be selected again.
+wait. When that first grace expires, another cold pool can take over.
+If the replacement is also provisioning, it keeps its place while its demand
+fits. A ready alternative can take over at any check. A verified shortage at
+the current target also permits returning to a previously tried cold pool with
+fresh capacity. Further checks are five minutes apart within the 30-minute
+selection budget. A finished reservation can be replaced with a cold pool.
 Each group can try at most four placements.
 
 The selector checks assignment immediately before withdrawal and waits for

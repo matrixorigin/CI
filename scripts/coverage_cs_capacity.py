@@ -337,8 +337,7 @@ def collect_site(site, get_items, report_idle=None, *, deadline=None, exclude=()
         elif spare is None:
             row["unverified"] = True
         # Existing demand may consume the last physical slot before its runner registers.
-        if (0 < row["pending"] <= row["slots"] or
-                (registered is not None and registered < bound)):
+        if row["pending"] <= row["slots"] and (row["pending"] or (registered is not None and registered < bound)):
             row["provisioning"] = True
     return [row for row, _, _ in rows]
 
@@ -544,7 +543,10 @@ def ranked_pools(receipt, run_id, attempted=(), *, ended=False):
         if online_alternatives := candidates & ready:
             candidates = online_alternatives
         elif not ended:
-            candidates.difference_update(attempted)
+            held = rows.get(current)
+            if not held or held.get("unverified") or held.get("provisioning") or available.get(current):
+                # Re-enter a cold pool only when the live target is verifiably blocked.
+                candidates.difference_update(attempted)
     return sorted(candidates, key=priority), available, ready
 
 

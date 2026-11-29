@@ -842,6 +842,7 @@ def select_worker(t, label, deadline):
     attempted = []
     configs = capacity.capacity_configs(os.environ)
     while time.monotonic() < deadline:
+        moved_from_cs_pool = any(previous in FIRST_CS_POOLS for previous in attempted)
         attempted.append(label)
         pool = "idc" if label == capacity.SHANGHAI else "cs"
         t.pop("scale_set", None)
@@ -876,7 +877,9 @@ def select_worker(t, label, deadline):
             if ((ended or unassigned(job)) and len(attempted) < MAX_RESERVATIONS
                     and deadline - time.monotonic() > capacity.SNAPSHOT_SECONDS):
                 receipt = capacity.snapshot(configs, placement=True, exclude=(label,))
-                starting = (not ended and time.monotonic() < startup_until and
+                # Moving a second time between healthy cold starts can exhaust the
+                # selection budget. Keep the new queue while its demand still fits.
+                starting = (not ended and (moved_from_cs_pool or time.monotonic() < startup_until) and
                             any(row["pool"] == label and row.get("provisioning") for row in receipt["pools"]))
                 replacement = capacity.recovery_label(receipt, t["parent"], attempted, t["group"],
                                                       ended=ended, starting=starting)

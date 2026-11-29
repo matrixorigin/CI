@@ -1518,7 +1518,9 @@ class QueueRecovery(unittest.TestCase):
                 rows = s.capacity.collect_site("mty", site_reader("mty", [free], limit=1, replicas=1,
                     runner_bound=bound, runner_states=[{"phase": "Pending", "ready": False}]))
                 first = [(self.primary, rows[0]), (self.alternate, 1)]
-                later = [(self.alternate, {"pending": 1, "slots": 1, "provisioning": True}), (self.primary, 1)]
+                # A third cold site also has room. Starting over there would time out the 22-minute worker.
+                later = [(self.alternate, {"pending": 1, "slots": 1, "provisioning": True}),
+                         (self.primary, 1), ("cs-jed-nc-n1-pr-v1", 1)]
                 assignments = {51: starts_in} if starts_in else {52: next_start}
                 events = self.run_case(self.primary, offers=[first, first] + [later] * 5,
                                        assignments=assignments, winner=winner)
@@ -1527,6 +1529,16 @@ class QueueRecovery(unittest.TestCase):
                     [("cancel", 51), ("dispatch", 52, self.alternate)] if winner == 52 else []))
                 first_cancel = events.index(("cancel", 51)) if winner == 52 else len(events)
                 self.assertEqual(events[:first_cancel].count(("refresh",)), 2 if winner == 52 and (bound or free) else 1)
+
+    def test_blocked_target_can_return_to_a_recovered_cold_pool(self):
+        blocked = {"slots": 0, "pending": 1}
+        offers = [[(self.primary, blocked), (self.alternate, 1)],
+                  [(self.primary, 1), (self.alternate, blocked)]]
+        self.assertEqual(self.run_case(self.primary, offers=offers, assignments=[(53, 0)], winner=53), [
+            ("dispatch", 51, self.primary), ("refresh",), ("cancel", 51), ("terminal", 51),
+            ("dispatch", 52, self.alternate), ("refresh",), ("cancel", 52), ("terminal", 52),
+            ("dispatch", 53, self.primary),
+        ])
 
     def test_single_shared_group_takes_the_idle_runner_before_a_cold_site(self):
         mixed = [(self.primary, {"idle": 1}), (self.alternate, 1)]
