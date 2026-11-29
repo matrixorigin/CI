@@ -42,9 +42,8 @@ WORKER_READ_RECOVERY_SECONDS = 90
 # A running or completed worker can outlast one GitHub quota window.
 RESULT_RATE_LIMIT_RECOVERY_SECONDS = 60 * 60
 PROGRESS_INTERVAL = 300
-HANDOFF_POLLS = 60
-HANDOFF_POLL_SECONDS = 5
-CANCEL_CONFIRM_POLLS = 12
+PARENT_READ_RECOVERY_SECONDS = 5 * 60
+CANCEL_CONFIRM_SECONDS = 5 * 60
 DISPATCH_METADATA_POLLS = 24
 WORKER_METADATA_POLL_SECONDS = 5
 # One deadline for both identity and grant, inside the workflow's 20-minute step.
@@ -370,7 +369,7 @@ def parent_meta(t, require_selector=False, *, deadline=None):
     # Retry the whole check so a stale selector cannot authorize checkout.
     if deadline is None:
         return required_admission_read(_parent_meta, t, require_selector)
-    with admission_window(min(deadline, time.monotonic() + HANDOFF_POLLS * HANDOFF_POLL_SECONDS)):
+    with admission_window(min(deadline, time.monotonic() + PARENT_READ_RECOVERY_SECONDS)):
         return required_admission_read(_parent_meta, t, require_selector)
 
 
@@ -558,13 +557,27 @@ def observe(r, t, pool, *, cache=None):
 
 
 def dispatch(t, pool, revision, deadline, *, remember):
-    """Return the exact dispatched ID and its first CS observation (IDC: None)."""
-    parent_meta(t, deadline=deadline)
-    check(time.monotonic() < deadline, "selection deadline exceeded before dispatch")
-    # At most one POST. If the response is lost, fail closed; no blind retries.
-    body, dispatched_at = api(f"/actions/workflows/{WORKER}/dispatches", {
-        "ref": WORKER_REF, "return_run_details": True,
-        "inputs": {"ticket": json.dumps(t, separators=(",", ":")), "pool": pool}})
+    """Return the verified dispatch ID and the first observation of its job."""
+    payload = {"ref": WORKER_REF, "return_run_details": True,
+               "inputs": {"ticket": json.dumps(t, separators=(",", ":")), "pool": pool}}
+    backoff = 0
+    while True:
+        parent_meta(t, deadline=deadline)
+        check(time.monotonic() < deadline, "selection deadline exceeded before dispatch")
+        try:
+            body, dispatched_at = api(f"/actions/workflows/{WORKER}/dispatches", payload)
+            break
+        except urllib.error.HTTPError as error:
+            # Only a confirmed throttle proves the POST was rejected.
+            hint = confirmed_rate_limit_hint(error)
+            if hint is None:
+                raise
+            error.close()
+            delay, backoff = rate_limit_pause(hint, backoff)
+            if time.monotonic() + delay >= deadline:
+                raise WorkerReadThrottled("dispatch cooldown exceeds the remaining selection budget") from error
+            print(f"GitHub throttled worker dispatch; retrying in {delay:.0f}s", flush=True)
+            time.sleep(delay)
     returned_id = r = body.get("workflow_run_id")
     check(r is None or (type(r) is int and r > 0), "invalid dispatch run ID")
     if r is not None:
@@ -679,32 +692,27 @@ def reserve(t, pool, deadline):
     raise ValueError("workflow revision kept changing; no worker granted")
 
 
-def read_worker(phase, read, *args, deadline=float("inf"), retry_pending=True,
-                rate_limit_budget=HANDOFF_POLLS * HANDOFF_POLL_SECONDS):
-    """Use the handoff budget for control reads and a larger budget for results."""
+def read_worker(phase, read, *args, deadline, retry_pending=True):
+    """Honor GitHub cooldowns up to the caller's deadline and limit ordinary retries."""
     retryable = (OSError, WorkerIdentityPending) if retry_pending else OSError
-    retry_started = None
     ordinary_deadline = None
     backoff = 0
     rate_backoff = 0
     while True:
-        if deadline != float("inf") and time.monotonic() >= deadline:
+        if time.monotonic() >= deadline:
             raise TimeoutError(f"{phase}: phase deadline exceeded")
         try:
             result = read(*args)
         except retryable as error:
             delay, rate_limited = metadata_read_retry(error)
             now = time.monotonic()
-            if retry_started is None:
-                retry_started = now
-                if not rate_limited:
-                    print(f"{phase}: metadata temporarily unavailable; retrying read", flush=True)
-            retry_until = min(deadline, retry_started + rate_limit_budget)
+            retry_until = deadline
             if rate_limited:
                 ordinary_deadline = None
                 delay, rate_backoff = rate_limit_pause(delay, rate_backoff)
             else:
                 if ordinary_deadline is None:
+                    print(f"{phase}: metadata temporarily unavailable; retrying read", flush=True)
                     ordinary_deadline = now + WORKER_READ_RECOVERY_SECONDS
                 retry_until = min(retry_until, ordinary_deadline)
                 # Indexing lag gets steady polls within the ordinary read budget.
@@ -724,7 +732,7 @@ def read_worker(phase, read, *args, deadline=float("inf"), retry_pending=True,
                 raise WorkerReadThrottled(f"{phase}: GitHub cooldown ({delay:.0f}s) exceeds the remaining "
                                           f"read budget ({max(0, retry_until - now):.0f}s)") from error
             raise TimeoutError(f"{phase}: worker metadata did not recover within the retry budget") from error
-        if deadline != float("inf") and time.monotonic() >= deadline:
+        if time.monotonic() >= deadline:
             raise TimeoutError(f"{phase}: phase deadline exceeded")
         return result
 
@@ -778,14 +786,19 @@ def withdraw(r, t, pool, rev, deadline, *, may_cancel=None):
     verify = partial(child_meta, r, t, pool, rev)
     if not request_cancellation(r, verify, deadline, confirming=True, may_cancel=may_cancel):
         return False
-    # Bound ordinary polling separately from server-requested cooldowns.
-    for poll in range(CANCEL_CONFIRM_POLLS):
+    # GitHub allows five minutes for cancellation. Poll promptly at first,
+    # then back off while the same ungranted run is stopping.
+    confirm_by = min(deadline, time.monotonic() + CANCEL_CONFIRM_SECONDS)
+    interval = WORKER_METADATA_POLL_SECONDS
+    while time.monotonic() < deadline:
         meta = read_worker(f"confirming worker {r} cancellation", verify, deadline=deadline)
         if meta["status"] == "completed":
             return True
-        if poll + 1 == CANCEL_CONFIRM_POLLS or time.monotonic() + HANDOFF_POLL_SECONDS >= deadline:
+        remaining = confirm_by - time.monotonic()
+        if remaining <= 0:
             break
-        time.sleep(HANDOFF_POLL_SECONDS)
+        time.sleep(min(interval, remaining))
+        interval = min(30, interval * 2)
     raise ValueError("worker termination not confirmed; replacement not dispatched")
 
 
@@ -810,7 +823,7 @@ def wait_for_assignment(r, t, pool, job, cache, interval, checkpoint, deadline):
 
 
 def select_worker(t, label, deadline):
-    """Give each label at most one ungranted reservation."""
+    """Hold one reservation at a time and bound the number of handoffs."""
     attempted = []
     configs = capacity.capacity_configs(os.environ)
     while time.monotonic() < deadline:
@@ -844,8 +857,8 @@ def select_worker(t, label, deadline):
             replacement = None
             if ((ended or unassigned(job)) and len(attempted) < MAX_RESERVATIONS
                     and deadline - time.monotonic() > capacity.SNAPSHOT_SECONDS):
-                receipt = capacity.snapshot(configs, placement=True, exclude=tuple(attempted))
-                replacement = capacity.recovery_label(receipt, t["parent"], attempted, t["group"])
+                receipt = capacity.snapshot(configs, placement=True, exclude=(label,))
+                replacement = capacity.recovery_label(receipt, t["parent"], attempted, t["group"], ended=ended)
                 if ended and replacement is None and capacity.LABEL not in attempted:
                     replacement = capacity.LABEL
             if replacement is not None:
@@ -1215,7 +1228,7 @@ def wait():
     cache = {}
     while True:
         m = read_worker(f"{pool} worker {r} result", worker_attempt, r, cache,
-                        rate_limit_budget=RESULT_RATE_LIMIT_RECOVERY_SECONDS)
+                        deadline=time.monotonic() + RESULT_RATE_LIMIT_RECOVERY_SECONDS)
         check(m["id"] == r and m["run_attempt"] == 1, "selected worker attempt identity mismatch")
         if m["status"] == "completed":
             check(m["conclusion"] == "success", "selected coverage group did not pass")

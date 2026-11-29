@@ -332,6 +332,26 @@ class Capacity(unittest.TestCase):
             release_idle.set()
             idle_finished.wait(1)
 
+    def test_zero_cold_slots_preserve_a_later_online_offer(self):
+        ready = {"ready": True, "phase": "Pending"}
+        cold_finished = Event()
+        reader = site_reader("ruh", [0], replicas=2, minimum=2, runner_bound=2, runner_states=[ready, ready])
+
+        def get(path, filters):
+            if path == cap.RUNNERS_PATH:
+                self.assertTrue(cold_finished.wait(2))
+                time.sleep(0.05)
+            elif path == cap.PODS_PATH:
+                cold_finished.set()
+            return reader(path, filters)
+
+        idle = []
+        with patch.object(cap, "IDLE_HEAD_START_SECONDS", 0):
+            rows = cap.collect_site("ruh", get, idle.append)
+        receipt = {"idle_pools": idle[0] if idle else {}, "pools": rows}
+        self.assertEqual(cap.placement_labels(receipt, 42), [cap.LABEL, cap.LABEL])
+        self.assertEqual(cap.recovery_label(receipt, 42, ["cs-jed-nc-n1-pr-v1"], 0), "cs-ruh-nc-n1-pr-v1")
+
     def test_failed_node_does_not_discard_a_peer_offer(self):
         first = site_reader("jed", [160], node_id=1)
         second = site_reader("jed", [0], node_id=2)
@@ -370,6 +390,11 @@ class Capacity(unittest.TestCase):
         self.assertEqual(cap.recovery_label(receipt, 42, [unavailable, other_site, cap.LABEL], 1), same_site)
         self.assertEqual([cap.recovery_label(receipt, 42, [cap.LABEL], g) for g in (0, 1)],
                          [unavailable, other_site])
+        self.assertEqual(cap.recovery_label(receipt, 42, [unavailable, other_site], 0), same_site)
+        receipt["idle_pools"] = {unavailable: 1}
+        self.assertEqual(cap.recovery_label(receipt, 42, [unavailable, other_site], 0), unavailable)
+        both_cold = {"pools": [r for r in rows if r["pool"] in (unavailable, other_site)]}
+        self.assertEqual(cap.recovery_label(both_cold, 42, [unavailable, other_site], 0, ended=True), unavailable)
 
     def test_cli_reports_capacity_without_credentials(self):
         receipt = {"captured_at": 123, "pools": [{"pool": "cs-jed-nc-n1-pr-v1", "slots": 1, "pending": 0}]}

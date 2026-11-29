@@ -314,19 +314,20 @@ def collect_site(site, get_items, report_idle=None, *, deadline=None, exclude=()
         idle_read = start_read(read_idle_slots, pools, get_items)
         if report_idle is not None:
             wait_for_reads([idle_read], timeout=IDLE_HEAD_START_SECONDS)
+        if not idle_read.done():
+            cold_read = start_read(cold_capacity, pools, get_items, deadline)
+            wait_for_reads([idle_read, cold_read], return_when=FIRST_COMPLETED)
             if not idle_read.done():
-                cold_read = start_read(cold_capacity, pools, get_items, deadline)
-                wait_for_reads([idle_read, cold_read], return_when=FIRST_COMPLETED)
-                if not idle_read.done() and (cold_read.exception() or not cold_read.result()):
-                    # There is no cold result to protect. Let the parent
-                    # deadline bound the outstanding online inventory.
-                    wait_for_reads([idle_read])
-            if idle_read.done():
-                idle = {pool: slots for pool, slots in idle_read.result().items() if slots}
-                if idle:
-                    report_idle(idle)
-                    if two_idle_runners(idle, exclude):
-                        return []
+                rows = [] if cold_read.exception() else cold_read.result()
+                if not any(net_slots(row) for row, _ in rows if row["pool"] not in exclude):
+                    # Zero provisionable slots says nothing about registered runners.
+                    wait_for_reads([idle_read], timeout=max(0, deadline - time.monotonic()))
+        if report_idle is not None and idle_read.done():
+            idle = {pool: slots for pool, slots in idle_read.result().items() if slots}
+            if idle:
+                report_idle(idle)
+                if two_idle_runners(idle, exclude):
+                    return []
 
     rows = cold_read.result() if cold_read is not None else cold_capacity(pools, get_items, deadline)
     idle = idle_read.result() if idle_read is not None and idle_read.done() else {}
@@ -519,15 +520,25 @@ def snapshot(configs, reader=kube_reader, *, placement=False, exclude=()):
     return receipt
 
 
-def ranked_pools(receipt, run_id, exclude=()):
+def ranked_pools(receipt, run_id, attempted=(), *, ended=False):
     idle = receipt.get("idle_pools", {})
     rows = {row["pool"]: row for row in receipt["pools"]}
     available = {pool: net_slots(row) for pool, row in rows.items() if pool in POOLS}
     for pool, slots in idle.items():
         available[pool] = max(slots, available.get(pool, 0))
-    return sorted((p for p, count in available.items() if count and p not in exclude),
-                    key=lambda p: (-bool(idle.get(p) or rows.get(p, {}).get("idle")), -available[p],
-                                   hashlib.sha256(f"{run_id}:{p}".encode()).digest())), available
+    ready = {p for p in available if idle.get(p) or rows.get(p, {}).get("idle")}
+    current = attempted[-1] if attempted else None
+    current_site = current.split("-")[1] if current in POOLS else None
+
+    def priority(pool):
+        return (pool not in ready, pool in attempted, pool.split("-")[1] == current_site, -available[pool],
+                hashlib.sha256(f"{run_id}:{pool}".encode()).digest())
+
+    candidates = {p for p, count in available.items() if count and p != current}
+    if not ended and available.get(current):
+        # Both pools can still provision. Restarting an old cold queue loses its place.
+        candidates.difference_update(set(attempted) - ready)
+    return sorted(candidates, key=priority), available
 
 
 def complete_cs_capacity(receipt):
@@ -559,13 +570,10 @@ def placement_labels(receipt, run_id):
     return plan + [LABEL] * (2 - len(plan))
 
 
-def recovery_label(receipt, run_id, attempted, group):
-    ranked, available = ranked_pools(receipt, run_id, exclude=attempted)
+def recovery_label(receipt, run_id, attempted, group, *, ended=False):
+    ranked, available = ranked_pools(receipt, run_id, attempted, ended=ended)
     if ranked:
-        failed = attempted[-1]
-        if failed in POOLS:
-            return other_site_pool(ranked, failed) or ranked[0]
-        if failed == LABEL and group == 1 and len(ranked) > 1:
+        if len(attempted) == 1 and attempted[0] == LABEL and group == 1 and len(ranked) > 1:
             # Two groups refreshing the same shared queue should not both
             # pin to the first offer when independent slots are available.
             return other_site_pool(ranked, ranked[0]) or ranked[1]

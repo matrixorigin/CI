@@ -7,6 +7,8 @@ send both groups straight to the native shared CS queue. A single spare
 online runner can fill one group while the collector checks cold capacity
 for the other. The online read gets a 250-millisecond head start. The cold
 scan keeps completed node offers when a peer times out or returns an error.
+If the cold scan finds no usable alternative, the collector uses the remaining
+snapshot time to check for registered idle runners.
 Both paths use ARC readiness and assigned-job accounting across ARC versions.
 
 Prefer CS pools with verified capacity and spread the groups across
@@ -23,15 +25,22 @@ groups enter the shared CS queue through the same reservation flow.
 While a job is queued without a runner, the selector checks capacity after
 three minutes for a targeted pool or five minutes for shared CS. It checks
 again every five minutes within the 30-minute selection budget. The group
-keeps its place until there is a verified alternative, preferably on another
-CS site. A finished, ungranted worker can fall back to an untried shared CS
-queue. A group can reserve up to four distinct labels.
+keeps its place until there is a verified alternative. Ready runners take
+priority. Among comparable offers, recovery prefers an untried pool and a
+different site. A fresh offer can bring a previously tried CS pool back into
+consideration. A finished, ungranted worker can fall back to an untried shared
+CS queue. If the current pool still has capacity, the selector keeps its place
+when the only alternatives are previously tried pools that still need to provision.
+Each group can try at most four placements, including repeat visits.
 
 The selector checks the original job again immediately before withdrawal.
 Any sign of assignment keeps the reservation. An in-progress job on a matching
 runner can receive the grant. A replacement can start only after the original
-run ends. GitHub cooldowns apply across capacity checks, cancellation retries
-and the selector's cleanup step.
+run ends. After GitHub accepts cancellation, confirmation polls back off for
+up to five minutes within the selection budget. For a rate-limited dispatch,
+the selector waits for GitHub's cooldown and rechecks the parent before it
+resubmits the same ticket. An ambiguous dispatch response stops selection.
+The cleanup step observes any outstanding cooldown.
 
 A failed-job rerun rechecks the live PR and starts on the shared CS queue.
 For a reserved group, the selector confirms that older grants have ended
