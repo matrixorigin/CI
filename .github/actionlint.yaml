@@ -1,7 +1,7 @@
 self-hosted-runner:
   labels:
     - amd64-mo-shanghai-ut-safe
-    - matrixone-ut-coverage
+    - cs-node-cache-7c14g
     - amd64-mo-shanghai-8c16g
     - amd64-mo-guangzhou-2xlarge16
     - amd64-mo-guangzhou-2xlarge32
