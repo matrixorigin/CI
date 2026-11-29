@@ -23,6 +23,7 @@ GIB = 1024 ** 3
 MAX_BUCKET = 128  # The selector rejects out-of-range receipts.
 MAX_PAGE_BYTES = 8 * 1024 * 1024
 MAX_KUBECONFIG_BYTES = 64 * 1024
+KUBECONFIG_PARSE_SECONDS = 10
 SNAPSHOT_SECONDS = 30
 ARC_API = "actions.github.com/v1alpha1"
 ARC_NAMESPACE = "cicd"
@@ -236,7 +237,7 @@ def kubeconfig_connection(raw):
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 env={"PATH": os.environ.get("PATH", os.defpath), "KUBERC": "off"},
                 cwd=directory,
-                check=True, timeout=3,
+                check=True, timeout=KUBECONFIG_PARSE_SECONDS,
             ).stdout
         except subprocess.SubprocessError:
             raise ValueError("failed to parse capacity kubeconfig") from None
@@ -320,7 +321,11 @@ def snapshot(configs, reader=kube_reader):
     sites = [site for site in SITES if site in configs]
     if not sites:
         return receipt
-    deadline = time.monotonic() + SNAPSHOT_SECONDS
+    # Each site's API budget starts after parsing. Give the parallel workers
+    # one shared parser allowance, not one extra wait per configured site.
+    using_kubeconfig = any(isinstance(configs[site], dict) and "kubeconfig" in configs[site]
+                           for site in sites)
+    deadline = time.monotonic() + SNAPSHOT_SECONDS + (KUBECONFIG_PARSE_SECONDS if using_kubeconfig else 0)
     # The hosted step is on the critical path for both groups. Terminate any
     # unfinished site reads at exit, even if DNS or a streaming body is stuck.
     with multiprocessing.get_context("spawn").Pool(len(sites)) as pool:

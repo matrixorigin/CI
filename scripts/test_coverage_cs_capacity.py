@@ -3,6 +3,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import tempfile
 import time
 import unittest
@@ -183,6 +184,18 @@ class Capacity(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 12)
         self.assertEqual(receipt["pools"], [{"pool": "cs-jed-nc-n1-pr-v1", "slots": 1, "pending": 0}])
 
+    def test_snapshot_adds_one_parser_allowance_for_parallel_sites(self):
+        legacy = {"mty": {"token": "legacy"}, "jed": None}
+        kubeconfig = {"mty": {"kubeconfig": "test-mty"}, "jed": {"kubeconfig": "test-jed"}}
+        for configs, budget in ((legacy, 30), (kubeconfig, 40)):
+            with self.subTest(budget=budget), patch.object(cap.time, "monotonic", return_value=100), \
+                 patch.object(cap.multiprocessing, "get_context") as context:
+                workers = context.return_value.Pool.return_value.__enter__.return_value
+                result = workers.apply_async.return_value
+                result.get.return_value = []
+                cap.snapshot(configs)
+                self.assertEqual([call.kwargs["timeout"] for call in result.get.call_args_list], [budget, budget])
+
     def test_output_is_aggregate_only_and_empty_credentials_keep_shared_queue(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp, "outputs")
@@ -233,6 +246,7 @@ class Capacity(unittest.TestCase):
             nonlocal config_path
             self.assertEqual(args[:4], ["kubectl", "config", "view", "--kubeconfig"])
             self.assertNotIn("--flatten", args)
+            self.assertEqual(kwargs["timeout"], 10)
             config_path = Path(args[4])
             self.assertEqual(config_path.stat().st_mode & 0o777, 0o600)
             self.assertEqual(config_path.read_text(), raw)
@@ -245,6 +259,13 @@ class Capacity(unittest.TestCase):
             self.assertFalse(config_path.exists())
             self.assertEqual(get(cap.NODES_PATH, {}), [1])
         self.assertEqual(opener.open.call_args.args[0].get_header("Authorization"), "Bearer test-only-token")
+
+    def test_kubeconfig_parser_timeout_returns_no_offer_without_contacting_api(self):
+        timed_out = subprocess.TimeoutExpired(["kubectl", "config", "view"], 10)
+        with patch.object(cap.subprocess, "run", side_effect=timed_out), \
+             patch.object(cap.urllib.request, "build_opener") as opener:
+            self.assertIsNone(cap.site_offer("jed", {"kubeconfig": "test-config"}, cap.kube_reader))
+            opener.assert_not_called()
 
     def test_inline_client_certificate_without_authorization_header(self):
         encode = lambda data: base64.b64encode(data).decode("ascii")
