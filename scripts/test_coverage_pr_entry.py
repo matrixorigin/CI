@@ -234,6 +234,13 @@ class EntryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             output = directory / "output"
+            # The CI validation pod may itself mount a service-account token.
+            # Exercise the workflow's real predicates against isolated paths.
+            mounts = ("/var/run/secrets/kubernetes.io/serviceaccount/token",
+                      "/var/run/docker.sock", "/run/containerd/containerd.sock")
+            for mount in mounts:
+                self.assertIn(mount, script)
+                script = script.replace(mount, str(directory / Path(mount).name))
             for command, contents in {
                 "uname": 'echo "$TEST_ARCH"',
                 "id": 'echo "$TEST_UID"',
@@ -243,6 +250,14 @@ class EntryTest(unittest.TestCase):
                 executable = directory / command
                 executable.write_text("#!/bin/bash\n" + contents + "\n")
                 executable.chmod(0o755)
+            base_env = {
+                "PATH": f"{directory}:{os.environ['PATH']}",
+                "GITHUB_OUTPUT": str(output),
+                "GITHUB_WORKSPACE": str(directory),
+                "ACTUAL_RUNNER": "amd64-mo-shanghai-ut-safe-abc-runner-def",
+                "TEST_ARCH": "x86_64", "TEST_UID": "1001",
+                "TEST_FREE_KB": "62914560", "TEST_SUDO_EXIT": "1",
+            }
             for label, extra, allowed in (
                     ("isolated", {}, True),
                     ("different Shanghai pool", {"ACTUAL_RUNNER": "amd64-mo-shanghai-8c16g-abc-runner-def"}, False),
@@ -252,18 +267,24 @@ class EntryTest(unittest.TestCase):
                     ("small workspace", {"TEST_FREE_KB": "62914559"}, False)):
                 with self.subTest(label=label):
                     output.write_text("")
-                    env = {
-                        "PATH": f"{directory}:{os.environ['PATH']}",
-                        "GITHUB_OUTPUT": str(output),
-                        "GITHUB_WORKSPACE": str(directory),
-                        "ACTUAL_RUNNER": "amd64-mo-shanghai-ut-safe-abc-runner-def",
-                        "TEST_ARCH": "x86_64", "TEST_UID": "1001",
-                        "TEST_FREE_KB": "62914560", "TEST_SUDO_EXIT": "1",
-                        **extra,
-                    }
-                    result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+                    result = subprocess.run(["bash", "-c", script], env={**base_env, **extra},
+                                            capture_output=True, text=True)
                     self.assertEqual(result.returncode == 0, allowed, result.stdout + result.stderr)
                     self.assertEqual(output.read_text(), "site=shanghai\n" if allowed else "")
+            for mount in mounts:
+                with self.subTest(mount=mount):
+                    output.write_text("")
+                    path = directory / Path(mount).name
+                    # A dangling socket link still indicates an unexpected mount.
+                    if path.name == "token":
+                        path.touch()
+                    else:
+                        path.symlink_to(directory / "unavailable")
+                    result = subprocess.run(["bash", "-c", script], env=base_env, capture_output=True, text=True)
+                    path.unlink()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Coverage runner exposes", result.stdout)
+                    self.assertEqual(output.read_text(), "")
         self.assertLess(worker.index("Verify assigned runner before checkout"),
                         worker.index("Checkout MatrixOne source"))
 
