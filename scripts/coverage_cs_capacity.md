@@ -38,10 +38,10 @@ No credential or Kubernetes resource body is passed to selectors or workers.
 Only a timestamp and numerical capacity counts for allowlisted pools are
 passed. Missing credentials, inaccessible data, stale data and insufficient
 resources fall back to the shared queue. Each initial parent run shares one
-15-second collection budget for both groups. A slow or unavailable site is
-omitted while other completed reads remain usable. Equally suitable pools are
-spread by parent run ID. ARC 0.14 and 0.15 expose desired replicas on the
-owned `EphemeralRunnerSet`. Pods already bound to the candidate node count
+30-second collection budget across all sites for both groups. A slow or
+unavailable site is omitted while other completed reads remain usable. Equally
+suitable pools are spread by parent run ID. ARC 0.14 and 0.15 expose desired
+replicas on the owned `EphemeralRunnerSet`. Pods already bound to the candidate node count
 toward that target and already consume the node's resources. The remaining
 desired replicas reduce the offer. Validate read access, S3 fixture health and
 real allocations at the configured sites before enabling the repository setting.
