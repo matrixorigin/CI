@@ -77,11 +77,8 @@ jobs:
       allowed: ${{ steps.entry.outputs.allowed }}
       head_sha: ${{ steps.entry.outputs.head_sha }}
       head_repository: ${{ steps.entry.outputs.head_repository }}
-      native_groups: >-
-        ${{ github.run_attempt == 1 && ((steps.placement.outcome == 'success' && steps.placement.outputs.native) || '[0,1]') || '[]' }}
-      recoverable_groups: >-
-        ${{ github.run_attempt > 1 && '[{"group":0},{"group":1}]' ||
-        (steps.placement.outcome == 'success' && steps.placement.outputs.recoverable) || '[]' }}
+      use_native: ${{ steps.placement.outcome == 'success' && steps.placement.outputs.use_native == 'true' }}
+      runner_labels: ${{ (steps.placement.outcome == 'success' && steps.placement.outputs.runner_labels) || '["",""]' }}
       captured_at: ${{ steps.placement.outputs.captured_at || '0' }}
     steps:
       - name: Start the Coverage preflight budget
@@ -157,9 +154,9 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        group: ${{ fromJSON(needs.check_coverage_eligibility.outputs.native_groups) }}
+        group: [0, 1]
     needs: check_coverage_eligibility
-    if: needs.check_coverage_eligibility.outputs.allowed == 'true' && needs.check_coverage_eligibility.outputs.native_groups != '[]'
+    if: needs.check_coverage_eligibility.outputs.allowed == 'true' && needs.check_coverage_eligibility.outputs.use_native == 'true'
     permissions:
       contents: read
       actions: read
@@ -173,21 +170,21 @@ jobs:
   recoverable-coverage:
     name: Route Coverage group ${{ matrix.group }}
     needs: check_coverage_eligibility
-    if: needs.check_coverage_eligibility.outputs.allowed == 'true' && needs.check_coverage_eligibility.outputs.recoverable_groups != '[]'
+    if: needs.check_coverage_eligibility.outputs.allowed == 'true' && needs.check_coverage_eligibility.outputs.use_native != 'true'
     permissions:
       contents: read
       actions: write
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.check_coverage_eligibility.outputs.recoverable_groups) }}
+        group: [0, 1]
     uses: ./.github/workflows/coverage-queue-handoff.yaml
     with:
       group: ${{ matrix.group }}
       source: ${{ needs.check_coverage_eligibility.outputs.head_repository }}
       head: ${{ needs.check_coverage_eligibility.outputs.head_sha }}
       enable_4_2_dev: ${{ inputs.enable_4_2_dev }}
-      runner_label: ${{ matrix.label || '' }}
+      runner_label: ${{ fromJSON(needs.check_coverage_eligibility.outputs.runner_labels)[matrix.group] }}
       captured_at: ${{ needs.check_coverage_eligibility.outputs.captured_at }}
     secrets: inherit
   merge-coverage-groups:

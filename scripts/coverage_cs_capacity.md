@@ -17,24 +17,24 @@ When all approved CS pools are accounted for and there are too few CS slots,
 group 1 can use Shanghai immediately. The same group owns overflow during
 reassignment, so a run can place at most one group there.
 A confirmed scheduling restriction contributes zero new slots on
-that node. Missing inventory and uncertain capacity leave unmatched groups
-on the shared CS queue.
+that node. With missing inventory or an unavailable preflight, unmatched
+groups enter the shared CS queue through the same reservation flow.
 
-A targeted CS or Shanghai placement uses the existing single-group reservation.
-The selector allows three minutes for runner assignment once the reservation is
-visible. It checks for an assignment at the deadline and grants a worker that
-has picked up the job. If the reservation still cannot start, the selector
-withdraws it and verifies that it ended before refreshing capacity once. A
-verified alternative CS pool takes precedence, with a preference for another
-site. If there is insufficient evidence, the group enters the shared CS queue.
-The selector allows 15 minutes for a final shared reservation and 30 minutes
-for selection overall. The reservation identity and grant bind one group to one
-worker. GitHub schedules native shared groups directly.
+The selector checks a targeted reservation after three minutes if it is still
+waiting. For a shared reservation it checks after five minutes and again at
+15 minutes if capacity remains unknown. Each check uses the same bounded
+capacity collector. A verified alternative CS pool takes precedence, with a
+preference for another site. Before moving the group, the selector reconciles
+any assignment that became visible during the capacity read and verifies
+that an ungranted reservation has ended. A group can reserve up to four
+distinct labels within its 30-minute selection budget. GitHub read cooldowns
+can cross a queue checkpoint within that budget. The reservation identity and
+grant bind one group to one worker.
 
-A failed-job rerun uses the shared CS queue and rechecks the live PR. The
-selector confirms that older grants for that group have ended before retrying.
-The worker validates the assigned runner and uses site-local storage. The
-parent collects the selected group's profile and merges both groups.
+A failed-job rerun rechecks the live PR and starts on the shared CS queue.
+For a reserved group, the selector confirms that older grants have ended
+before retrying. The worker validates the assigned runner and uses site-local
+storage. The parent collects the selected group's profile and merges both groups.
 
 ## Capacity credentials and diagnostics
 

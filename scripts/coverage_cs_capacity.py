@@ -533,14 +533,23 @@ def complete_cs_capacity(receipt):
     return {row["pool"] for row in rows} == POOLS and not any(row.get("unverified") for row in rows)
 
 
+def two_idle_runners(receipt):
+    return sum(receipt.get("idle_pools", {}).values()) >= 2
+
+
+def other_site_pool(ranked, pool):
+    site = pool.split("-")[1]
+    return next((candidate for candidate in ranked if candidate.split("-")[1] != site), None)
+
+
 def placement_labels(receipt, run_id):
-    if sum(receipt.get("idle_pools", {}).values()) >= 2:
+    if two_idle_runners(receipt):
         return [LABEL, LABEL]
     ranked, available = ranked_pools(receipt, run_id)
     plan = ranked[:1]
     if ranked:
         first = ranked[0]
-        other = next((p for p in ranked[1:] if p.split("-")[1] != first.split("-")[1]), None)
+        other = other_site_pool(ranked, first)
         if other or len(ranked) > 1:
             plan.append(other or ranked[1])
         elif available[first] >= 2:
@@ -552,16 +561,20 @@ def placement_labels(receipt, run_id):
     return plan + [LABEL] * (2 - len(plan))
 
 
-def recovery_label(receipt, run_id, failed, group):
-    ranked, available = ranked_pools(receipt, run_id, exclude=(failed,))
+def recovery_label(receipt, run_id, attempted, group):
+    ranked, available = ranked_pools(receipt, run_id, exclude=attempted)
     if ranked:
-        parts = failed.split("-")
+        failed = attempted[-1]
         if failed in POOLS:
-            return next((pool for pool in ranked if pool.split("-")[1] != parts[1]), ranked[0])
+            return other_site_pool(ranked, failed) or ranked[0]
+        if failed == LABEL and group == 1 and len(ranked) > 1:
+            # Two groups refreshing the same shared queue should not both
+            # pin to the first offer when independent slots are available.
+            return other_site_pool(ranked, ranked[0]) or ranked[1]
         return ranked[0]
-    if group == 1 and failed != SHANGHAI and not any(available.values()) and complete_cs_capacity(receipt):
+    if group == 1 and SHANGHAI not in attempted and not any(available.values()) and complete_cs_capacity(receipt):
         return SHANGHAI
-    return LABEL
+    return None if LABEL in attempted else LABEL
 
 
 def capacity_configs(environment):
@@ -583,13 +596,12 @@ def main():
     data = snapshot(capacity_configs(os.environ), placement=choose)
     if choose:
         labels = placement_labels(data, os.environ["GITHUB_RUN_ID"])
-        native = [group for group, label in enumerate(labels) if label == LABEL]
-        recoverable = [{"group": group, "label": label} for group, label in enumerate(labels) if group not in native]
+        use_native = two_idle_runners(data)
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-            for key, value in (("native", native), ("recoverable", recoverable)):
+            for key, value in (("use_native", use_native), ("runner_labels", labels)):
                 print(key + "=" + json.dumps(value, separators=(",", ":")), file=output)
             print(f"captured_at={data.get('captured_at', 0)}", file=output)
-        if sum(data.get("idle_pools", {}).values()) >= 2:
+        if use_native:
             print("Two online CS runners are idle. Using the shared queue.")
         else:
             print(f"Observed {len(data['pools'])} of {len(POOLS)} approved CS pools.")

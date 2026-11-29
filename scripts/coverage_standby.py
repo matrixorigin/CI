@@ -34,7 +34,9 @@ FIRST_CS_POOLS = capacity.POOLS
 FIRST_POOL_MAX_AGE = 180
 # Include cold runner provisioning. A protected-branch canary took 154 seconds.
 POOL_WAIT_SECONDS = 180
+SHARED_RECHECK_SECONDS = 5 * 60
 SHARED_WAIT_SECONDS = 15 * 60
+MAX_RESERVATIONS = 4
 HANDOFF_SECONDS = 60
 # Leave the rest of the hosted job for the admitted worker's execution.
 SELECTOR_RESERVATION_SECONDS = 30 * 60
@@ -483,6 +485,10 @@ def assigned(job, pool):
             and runner_matches_pool(job.get("runner_name") or "", pool))
 
 
+def ready_to_grant(job, pool):
+    return job is not None and job["status"] == "in_progress" and assigned(job, pool)
+
+
 def worker_labels(pool, site=None, scale_set=None):
     if scale_set is not None:
         check(pool == "cs" and site is None and isinstance(scale_set, str)
@@ -797,60 +803,65 @@ def withdraw(r, t, pool, rev, deadline):
     raise ValueError("worker termination not confirmed; replacement not dispatched")
 
 
-def wait_for_assignment(r, t, pool, rev, first, deadline):
-    """Grant an assigned worker, or withdraw an ungranted reservation before replacement."""
-    exact = pool == "idc" or "scale_set" in t
-    candidate_deadline = min(deadline, time.monotonic() + (POOL_WAIT_SECONDS if exact else SHARED_WAIT_SECONDS))
-    job, _ = first
-    cache = {}
-    while True:
-        if job is not None and job["status"] == "in_progress" and assigned(job, pool):
-            return True
-        remaining = candidate_deadline - time.monotonic()
-        if remaining <= 0 or (job is not None and job["status"] == "completed"):
+def wait_for_assignment(r, t, pool, job, cache, checkpoint, deadline):
+    interval = 15 if pool == "idc" or "scale_set" in t else 30
+    while not ready_to_grant(job, pool) and (job is None or job["status"] != "completed"):
+        remaining = checkpoint - time.monotonic()
+        if remaining <= 0:
             break
-        time.sleep(min(15 if exact else 30, remaining))
-        if time.monotonic() >= candidate_deadline:
+        time.sleep(min(interval, remaining))
+        if time.monotonic() >= deadline:
             break
+        # A queue checkpoint does not end the GitHub cooldown budget. A runner
+        # may take the job while our metadata reads are throttled.
         try:
             job, _ = read_worker(f"{pool} reservation {r}", partial(observe, cache=cache), r, t, pool,
-                                 deadline=candidate_deadline)
+                                 deadline=deadline)
         except WorkerReadThrottled:
             raise
         except TimeoutError:
-            break  # Reconcile against the exact reservation before deciding on withdrawal.
-
-    # Reconcile an assignment crossing the deadline before cancelling the run.
-    handoff_deadline = min(deadline, time.monotonic() + HANDOFF_SECONDS)
-    assignment_deadline = min(handoff_deadline, time.monotonic() + FIRST_POOL_ASSIGNMENT_GRACE)
-    handoff = partial(observe_handoff, assignment_deadline=assignment_deadline)
-    job, ended = read_worker(f"{pool} worker {r} handoff", handoff, r, t, pool, rev,
-                            deadline=handoff_deadline)
-    if not ended:
-        if job is not None and job["status"] == "in_progress" and assigned(job, pool):
-            return True
-        withdraw(r, t, pool, rev, handoff_deadline)
-    return False
+            break  # Reconcile the reservation before deciding on withdrawal.
+    return job
 
 
 def select_worker(t, label, deadline):
-    """At most one replacement snapshot and one final shared reservation."""
-    for reservation in range(3):
+    """Give each label at most one ungranted reservation."""
+    attempted = []
+    configs = capacity.capacity_configs(os.environ)
+    while label is not None:
+        attempted.append(label)
         pool = "idc" if label == capacity.SHANGHAI else "cs"
         t.pop("scale_set", None)
         if label in FIRST_CS_POOLS:
             t["scale_set"] = label
-        r, rev, nonce, first = reserve(t, pool, deadline)
-        if wait_for_assignment(r, t, pool, rev, first, deadline):
+        r, rev, nonce, (job, _) = reserve(t, pool, deadline)
+        started = time.monotonic()
+        checkpoints = (SHARED_RECHECK_SECONDS, SHARED_WAIT_SECONDS) if label == capacity.LABEL else (POOL_WAIT_SECONDS,)
+        cache = {}
+        replacement = None
+        for delay in checkpoints:
+            job = wait_for_assignment(r, t, pool, job, cache, min(deadline, started + delay), deadline)
+            if ready_to_grant(job, pool):
+                return r, nonce, pool
+            if len(attempted) < MAX_RESERVATIONS and deadline - time.monotonic() > capacity.SNAPSHOT_SECONDS:
+                receipt = capacity.snapshot(configs, placement=True, exclude=tuple(attempted))
+                replacement = capacity.recovery_label(receipt, t["parent"], attempted, t["group"])
+            if (replacement is not None or time.monotonic() >= min(deadline, started + checkpoints[-1])
+                    or (job is not None and job["status"] == "completed")):
+                break
+            print(f"Group {t['group']}: no verified replacement; keeping {label} queued", flush=True)
+
+        # A runner may have started during the capacity refresh. Check its
+        # identity again before cancelling any ungranted worker.
+        assignment_deadline = min(deadline, time.monotonic() + FIRST_POOL_ASSIGNMENT_GRACE)
+        handoff = partial(observe_handoff, assignment_deadline=assignment_deadline)
+        job, ended = read_worker(f"{pool} worker {r} handoff", handoff, r, t, pool, rev, deadline=deadline)
+        if ready_to_grant(job, pool):
             return r, nonce, pool
-        if label == capacity.LABEL:
-            break
-        if reservation == 0:
-            receipt = capacity.snapshot(capacity.capacity_configs(os.environ), placement=True, exclude=(label,))
-            replacement = capacity.recovery_label(receipt, t["parent"], label, t["group"])
-        else:
-            replacement = capacity.LABEL
-        print(f"Group {t['group']}: {label} ended without admission; requesting {replacement}", flush=True)
+        if not ended:
+            withdraw(r, t, pool, rev, deadline)
+        if replacement is not None:
+            print(f"Group {t['group']}: {label} ended without admission; requesting {replacement}", flush=True)
         label = replacement
     raise TimeoutError(f"Coverage group {t['group']} could not acquire a runner within its queue budget")
 
@@ -867,7 +878,7 @@ def choose():
     if attempt > 1:
         require_previous_grants_terminal(t)
     else:
-        label = os.environ["COVERAGE_INITIAL_LABEL"]
+        label = os.environ.get("COVERAGE_INITIAL_LABEL") or capacity.LABEL
         check(label in FIRST_CS_POOLS or label == capacity.LABEL or (label == capacity.SHANGHAI and t["group"] == 1),
               "invalid initial Coverage placement")
         captured = int(os.environ.get("COVERAGE_PLACEMENT_CAPTURED_AT", "0"))

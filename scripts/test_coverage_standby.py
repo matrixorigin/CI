@@ -1331,6 +1331,7 @@ class Queue(unittest.TestCase):
         self.assertIn('real-pr-retry-', selector)
         self.assertNotIn('scripts.coverage_standby wait', collector)
         self.assertIn('actions: read', collector)
+        self.assertLess(s.SHARED_RECHECK_SECONDS, s.SHARED_WAIT_SECONDS)
         self.assertLess(s.SHARED_WAIT_SECONDS, s.SELECTOR_RESERVATION_SECONDS)
 
 
@@ -1340,10 +1341,12 @@ class QueueRecovery(unittest.TestCase):
     primary = "cs-mty-nc-n1-pr-v1"
     alternate = "cs-ruh-nc-n0-pr-v1"
 
-    def run_case(self, case):
+    def run_case(self, initial, *, offers=(), assignments=(), snapshot_delay=0, retry_after=None,
+                 confirm_withdrawal=True, winner=52, error=None):
         now = 1000
-        assignment_deadline = now + s.POOL_WAIT_SECONDS
         events, children = [], {}
+        offers = iter(offers)
+        assignments = dict(assignments)
         parent = dict(id=42, run_attempt=1, repository={"full_name": s.REPO}, path=s.ENTRY,
                       event="pull_request_target", head_repository={"full_name": "fork/matrixone"},
                       head_sha="a" * 40, status="in_progress", conclusion=None)
@@ -1363,16 +1366,23 @@ class QueueRecovery(unittest.TestCase):
                 pool = data["inputs"]["pool"]
                 label, = s.worker_labels(pool, scale_set=ticket.get("scale_set"))
                 events.append(("dispatch", child, label))
-                children[child] = (ticket, pool, label)
+                children[child] = (ticket, pool, label, now)
                 return {"workflow_run_id": child}, now
             child = int(path.split("/")[3])
-            ticket, pool, label = children[child]
+            ticket, pool, label, dispatched_at = children[child]
             if path.endswith("/cancel"):
                 events.append(("cancel", child))
                 return {}, now
-            cancelled = ("cancel", child) in events and now > assignment_deadline and case != "unconfirmed"
-            assigned = child != 51 or (case == "assignment at deadline" and now >= assignment_deadline)
+            cancelled = ("cancel", child) in events and confirm_withdrawal
+            elapsed = now - dispatched_at
+            assigned = elapsed >= assignments.get(child, float("inf"))
             if "/jobs?" in path:
+                if retry_after is not None and child == 51:
+                    start, cooldown = retry_after
+                    if elapsed == start:
+                        events.append(("429", child))
+                        raise urllib.error.HTTPError(path, 429, "Too Many Requests", {"Retry-After": str(cooldown)}, None)
+                    self.assertFalse(start < elapsed < start + cooldown, "read during GitHub cooldown")
                 runner = label if label != s.capacity.LABEL else self.alternate
                 job = dict(id=child * 10, name=f"Coverage reservation {pool.upper()} group 1",
                            run_id=child, run_attempt=1, labels=[label], conclusion=None,
@@ -1388,15 +1398,12 @@ class QueueRecovery(unittest.TestCase):
 
         def refresh(config, **options):
             events.append(("refresh",))
-            expected_failed = s.capacity.SHANGHAI if case == "Shanghai stalled" else self.primary
-            self.assertEqual(options, {"placement": True, "exclude": (expected_failed,)})
-            return {"pools": [] if case == "unknown capacity" else [
-                {"pool": self.primary, "slots": 2, "pending": 0},
-                {"pool": self.alternate, "slots": 1, "pending": 0}]}
+            self.assertEqual(options, {"placement": True, "exclude": tuple(row[2] for row in children.values())})
+            sleep(snapshot_delay)
+            return {"pools": [{"pool": label, "slots": slots, "pending": 0} for label, slots in next(offers)]}
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            initial = s.capacity.SHANGHAI if case == "Shanghai stalled" else self.primary
             env = dict(GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="1", GROUP="1", HEAD="a" * 40,
                        SOURCE="fork/matrixone", PR="33174", COVERAGE_INITIAL_LABEL=initial,
                        COVERAGE_PLACEMENT_CAPTURED_AT="1000", RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(root / "outputs"))
@@ -1404,35 +1411,65 @@ class QueueRecovery(unittest.TestCase):
                  patch.object(s.time, "time", side_effect=lambda: now), \
                  patch.object(s.time, "monotonic", side_effect=lambda: now), patch.object(s.time, "sleep", side_effect=sleep), \
                  patch.object(s.capacity, "snapshot", side_effect=refresh):
-                if case == "unconfirmed":
-                    with self.assertRaisesRegex(ValueError, "termination not confirmed"):
+                if error is not None:
+                    with self.assertRaisesRegex(*error):
                         s.choose()
                     self.assertFalse((root / "grant.json").exists())
                     self.assertFalse((root / "outputs").exists())
                 else:
                     s.choose()
                     grant = json.loads((root / "grant.json").read_text())
-                    winner = 51 if case == "assignment at deadline" else 52
                     self.assertEqual(grant["child"], winner)
                     self.assertEqual(grant["ticket"], children[winner][0])
                     self.assertEqual(s.digest(grant["nonce"]), grant["ticket"]["key"])
         return events
 
     def test_waiting_group_moves_only_after_its_first_reservation_is_terminal(self):
-        for case, primary, replacement in (
-            ("cold capacity", self.primary, self.alternate),
-            ("unknown capacity", self.primary, s.capacity.LABEL),
-            ("Shanghai stalled", s.capacity.SHANGHAI, self.primary),
+        for primary, offers, replacement in (
+            (self.primary, [(self.primary, 2), (self.alternate, 1)], self.alternate),
+            (self.primary, [], s.capacity.LABEL),
+            (s.capacity.SHANGHAI, [(self.primary, 2), (self.alternate, 1)], self.primary),
+            ("", [(self.alternate, 1)], self.alternate),
         ):
-            with self.subTest(case=case):
-                self.assertEqual(self.run_case(case), [
-                    ("dispatch", 51, primary), ("cancel", 51), ("terminal", 51),
-                    ("refresh",), ("dispatch", 52, replacement),
+            with self.subTest(primary=primary, replacement=replacement):
+                self.assertEqual(self.run_case(primary, offers=[offers], assignments=[(52, 0)]), [
+                    ("dispatch", 51, primary or s.capacity.LABEL), ("refresh",), ("cancel", 51),
+                    ("terminal", 51), ("dispatch", 52, replacement),
                 ])
 
-    def test_assignment_at_deadline_wins_and_unconfirmed_cancellation_stops(self):
-        self.assertEqual(self.run_case("assignment at deadline"), [("dispatch", 51, self.primary)])
-        self.assertEqual(self.run_case("unconfirmed"), [("dispatch", 51, self.primary), ("cancel", 51)])
+    def test_assignment_before_withdrawal_wins(self):
+        for assigned_at, refresh in ((s.POOL_WAIT_SECONDS, []), (s.POOL_WAIT_SECONDS + 5, [("refresh",)])):
+            with self.subTest(assigned_at=assigned_at):
+                self.assertEqual(self.run_case(
+                    self.primary, offers=[[(self.alternate, 1)]], snapshot_delay=5,
+                    assignments=[(51, assigned_at)], winner=51,
+                ), [("dispatch", 51, self.primary), *refresh])
+
+    def test_unconfirmed_withdrawal_stops(self):
+        self.assertEqual(self.run_case(self.primary, offers=[[(self.alternate, 1)]],
+                                      confirm_withdrawal=False, error=(ValueError, "termination not confirmed")),
+                         [("dispatch", 51, self.primary), ("refresh",), ("cancel", 51)])
+
+    def test_shared_reservation_recovers_late_capacity_after_a_target_stalls(self):
+        self.assertEqual(self.run_case(self.primary, offers=[[], [], [(self.alternate, 1)]], assignments=[(53, 0)],
+                                      winner=53), [
+            ("dispatch", 51, self.primary), ("refresh",), ("cancel", 51), ("terminal", 51),
+            ("dispatch", 52, s.capacity.LABEL), ("refresh",),
+            ("refresh",), ("cancel", 52), ("terminal", 52), ("dispatch", 53, self.alternate),
+        ])
+
+    def test_shared_reservation_stays_queued_while_capacity_is_unknown(self):
+        shared = s.capacity.LABEL
+        self.assertEqual(self.run_case(shared, offers=[[]], assignments=[(51, s.SHARED_RECHECK_SECONDS + 30)],
+                                      winner=51), [("dispatch", 51, shared), ("refresh",)])
+        self.assertEqual(self.run_case(shared, offers=[[], []], error=(TimeoutError, "within its queue budget")),
+                         [("dispatch", 51, shared), ("refresh",), ("refresh",), ("cancel", 51), ("terminal", 51)])
+
+    def test_assignment_during_github_cooldown_uses_the_existing_reservation(self):
+        checkpoint = s.POOL_WAIT_SECONDS
+        self.assertEqual(self.run_case(self.primary, retry_after=(checkpoint - 15, 60),
+                                      assignments=[(51, checkpoint - 10)], winner=51),
+                         [("dispatch", 51, self.primary), ("429", 51)])
 
 
 class Progress(unittest.TestCase):

@@ -338,13 +338,16 @@ class Capacity(unittest.TestCase):
         other_site = "cs-ruh-nc-n1-pr-v1"
         rows = [{"pool": pool, "slots": 0, "pending": 0} for pool in cap.POOLS]
         receipt = {"pools": rows}
-        self.assertEqual(cap.recovery_label(receipt, 42, unavailable, 0), cap.LABEL)
-        self.assertEqual(cap.recovery_label(receipt, 42, unavailable, 1), cap.SHANGHAI)
-        self.assertEqual(cap.recovery_label(receipt, 42, cap.SHANGHAI, 1), cap.LABEL)
-        self.assertEqual(cap.recovery_label({"pools": rows[:-1]}, 42, unavailable, 1), cap.LABEL)
+        self.assertEqual(cap.recovery_label(receipt, 42, [unavailable], 0), cap.LABEL)
+        self.assertEqual(cap.recovery_label(receipt, 42, [unavailable], 1), cap.SHANGHAI)
+        self.assertIsNone(cap.recovery_label(receipt, 42, [cap.SHANGHAI, cap.LABEL], 1))
+        self.assertIsNone(cap.recovery_label({"pools": rows[:-1]}, 42, [cap.LABEL], 1))
         for row in rows:
             row["slots"] = {unavailable: 3, same_site: 2, other_site: 1}.get(row["pool"], 0)
-        self.assertEqual(cap.recovery_label(receipt, 42, unavailable, 1), other_site)
+        self.assertEqual(cap.recovery_label(receipt, 42, [unavailable], 1), other_site)
+        self.assertEqual(cap.recovery_label(receipt, 42, [unavailable, other_site, cap.LABEL], 1), same_site)
+        self.assertEqual([cap.recovery_label(receipt, 42, [cap.LABEL], g) for g in (0, 1)],
+                         [unavailable, other_site])
 
     def test_cli_reports_capacity_without_credentials(self):
         receipt = {"captured_at": 123, "pools": [{"pool": "cs-jed-nc-n1-pr-v1", "slots": 1, "pending": 0}]}
@@ -354,18 +357,23 @@ class Capacity(unittest.TestCase):
         out.assert_called_once()
         self.assertEqual(json.loads(out.call_args.args[0]), receipt)
 
-    def test_cli_partitions_native_and_recoverable_groups(self):
+    def test_cli_uses_native_only_for_two_verified_idle_runners(self):
         label = "cs-ruh-nc-n1-pr-v1"
-        receipt = {"captured_at": 123, "pools": [{"pool": label, "slots": 1, "pending": 0}]}
-        with tempfile.TemporaryDirectory() as root:
-            path = Path(root, "output")
-            with patch.dict(os.environ, GITHUB_OUTPUT=str(path), GITHUB_RUN_ID="42"), \
-                 patch.object(sys, "argv", ["capacity", "--placement"]), patch.object(cap, "snapshot", return_value=receipt):
-                cap.main()
-            output = dict(line.split("=", 1) for line in path.read_text().splitlines())
-        self.assertEqual(json.loads(output["native"]), [1])
-        self.assertEqual(json.loads(output["recoverable"]), [{"group": 0, "label": label}])
-        self.assertEqual(output["captured_at"], "123")
+        for offers, native, labels in (
+            ({"pools": []}, False, [cap.LABEL, cap.LABEL]),
+            ({"pools": [{"pool": label, "slots": 1, "pending": 0}]}, False, [label, cap.LABEL]),
+            ({"pools": [], "idle_pools": {label: 2}}, True, [cap.LABEL, cap.LABEL]),
+        ):
+            with self.subTest(offers=offers), tempfile.TemporaryDirectory() as root:
+                path = Path(root, "output")
+                with patch.dict(os.environ, GITHUB_OUTPUT=str(path), GITHUB_RUN_ID="42"), \
+                     patch.object(sys, "argv", ["capacity", "--placement"]), \
+                     patch.object(cap, "snapshot", return_value={"captured_at": 123, **offers}):
+                    cap.main()
+                output = dict(line.split("=", 1) for line in path.read_text().splitlines())
+                self.assertIs(json.loads(output["use_native"]), native)
+                self.assertEqual(json.loads(output["runner_labels"]), labels)
+                self.assertEqual(output["captured_at"], "123")
 
     def test_https_read_follows_pagination_but_not_redirects(self):
         config = {"server": "https://capacity.invalid", "token": "test-only"}

@@ -202,9 +202,9 @@ class EntryTest(unittest.TestCase):
             self.assertEqual(route(CALLER, self.event, self.pr, 204, self.verify_fixture), {
                 "route":"cache", "allowed":"true", "head_sha":"a"*40, "head_repository":"example/matrixone"})
         wf = (ROOT/".github/workflows/coverage-ut.yaml").read_text()
-        self.assertIn("(steps.placement.outcome == 'success' && steps.placement.outputs.native) || '[0,1]'", wf)
-        self.assertIn("(steps.placement.outcome == 'success' && steps.placement.outputs.recoverable) || '[]'", wf)
-        self.assertIn("include: ${{ fromJSON(needs.check_coverage_eligibility.outputs.recoverable_groups) }}", wf)
+        self.assertIn("steps.placement.outcome == 'success' && steps.placement.outputs.use_native == 'true'", wf)
+        self.assertIn("(steps.placement.outcome == 'success' && steps.placement.outputs.runner_labels) || '[\"\",\"\"]'", wf)
+        self.assertIn("runner_label: ${{ fromJSON(needs.check_coverage_eligibility.outputs.runner_labels)[matrix.group] }}", wf)
         self.assertIn("uses: ./.github/workflows/coverage-worker.yaml", wf)
         worker = (ROOT/".github/workflows/coverage-worker.yaml").read_text()
         self.assertIn("inputs.ticket == '' && inputs.runner_label == 'cs-node-cache-7c14g'", worker)
