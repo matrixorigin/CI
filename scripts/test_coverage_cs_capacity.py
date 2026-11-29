@@ -1,6 +1,9 @@
 import io
 import json
 import os
+from pathlib import Path
+import sys
+import tempfile
 from threading import Event
 import time
 import unittest
@@ -350,6 +353,19 @@ class Capacity(unittest.TestCase):
             cap.main()
         out.assert_called_once()
         self.assertEqual(json.loads(out.call_args.args[0]), receipt)
+
+    def test_cli_partitions_native_and_recoverable_groups(self):
+        label = "cs-ruh-nc-n1-pr-v1"
+        receipt = {"captured_at": 123, "pools": [{"pool": label, "slots": 1, "pending": 0}]}
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "output")
+            with patch.dict(os.environ, GITHUB_OUTPUT=str(path), GITHUB_RUN_ID="42"), \
+                 patch.object(sys, "argv", ["capacity", "--placement"]), patch.object(cap, "snapshot", return_value=receipt):
+                cap.main()
+            output = dict(line.split("=", 1) for line in path.read_text().splitlines())
+        self.assertEqual(json.loads(output["native"]), [1])
+        self.assertEqual(json.loads(output["recoverable"]), [{"group": 0, "label": label}])
+        self.assertEqual(output["captured_at"], "123")
 
     def test_https_read_follows_pagination_but_not_redirects(self):
         config = {"server": "https://capacity.invalid", "token": "test-only"}

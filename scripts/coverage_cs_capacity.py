@@ -586,7 +586,7 @@ def main():
         native = [group for group, label in enumerate(labels) if label == LABEL]
         recoverable = [{"group": group, "label": label} for group, label in enumerate(labels) if group not in native]
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-            for key, value in (("runner_labels", labels), ("native", native), ("recoverable", recoverable)):
+            for key, value in (("native", native), ("recoverable", recoverable)):
                 print(key + "=" + json.dumps(value, separators=(",", ":")), file=output)
             print(f"captured_at={data.get('captured_at', 0)}", file=output)
         if sum(data.get("idle_pools", {}).values()) >= 2:

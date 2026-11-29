@@ -77,8 +77,11 @@ jobs:
       allowed: ${{ steps.entry.outputs.allowed }}
       head_sha: ${{ steps.entry.outputs.head_sha }}
       head_repository: ${{ steps.entry.outputs.head_repository }}
-      native_groups: ${{ github.run_attempt == 1 && (steps.placement.outputs.native || '[0,1]') || '[]' }}
-      recoverable_groups: ${{ github.run_attempt > 1 && '[{"group":0},{"group":1}]' || steps.placement.outputs.recoverable || '[]' }}
+      native_groups: >-
+        ${{ github.run_attempt == 1 && ((steps.placement.outcome == 'success' && steps.placement.outputs.native) || '[0,1]') || '[]' }}
+      recoverable_groups: >-
+        ${{ github.run_attempt > 1 && '[{"group":0},{"group":1}]' ||
+        (steps.placement.outcome == 'success' && steps.placement.outputs.recoverable) || '[]' }}
       captured_at: ${{ steps.placement.outputs.captured_at || '0' }}
     steps:
       - name: Start the Coverage preflight budget
