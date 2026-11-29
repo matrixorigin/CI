@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import os
@@ -212,6 +213,96 @@ class Capacity(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 cap.kube_reader(dict(config, server=bad))
 
+    @staticmethod
+    def kubeconfig(identity, **cluster_options):
+        return {
+            "apiVersion": "v1", "kind": "Config", "current-context": "capacity",
+            "clusters": [{"name": "site", "cluster": {"server": "https://capacity.invalid", **cluster_options}}],
+            "users": [{"name": "reader", "user": identity}],
+            "contexts": [{"name": "capacity", "context": {"cluster": "site", "user": "reader"}}],
+        }
+
+    def test_kubeconfig_uses_static_token_and_private_local_file(self):
+        raw = json.dumps(self.kubeconfig({"token": "test-only-token"}))
+        parser_output = Mock(stdout=raw.encode())
+        opener = Mock()
+        opener.open.return_value = io.BytesIO(b'{"metadata":{},"items":[1]}')
+        config_path = None
+
+        def parse(args, **kwargs):
+            nonlocal config_path
+            self.assertEqual(args[:4], ["kubectl", "config", "view", "--kubeconfig"])
+            self.assertNotIn("--flatten", args)
+            config_path = Path(args[4])
+            self.assertEqual(config_path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(config_path.read_text(), raw)
+            self.assertNotIn("CS_COVERAGE_CAPACITY_KUBECONFIG_JED", kwargs["env"])
+            return parser_output
+
+        with patch.object(cap.subprocess, "run", side_effect=parse), \
+             patch.object(cap.urllib.request, "build_opener", return_value=opener):
+            get = cap.kube_reader({"kubeconfig": raw})
+            self.assertFalse(config_path.exists())
+            self.assertEqual(get(cap.NODES_PATH, {}), [1])
+        self.assertEqual(opener.open.call_args.args[0].get_header("Authorization"), "Bearer test-only-token")
+
+    def test_inline_client_certificate_without_authorization_header(self):
+        encode = lambda data: base64.b64encode(data).decode("ascii")
+        raw = json.dumps(self.kubeconfig(
+            {"client-certificate-data": encode(b"fake cert"), "client-key-data": encode(b"fake key")},
+            **{"certificate-authority-data": encode(b"fake ca")},
+        ))
+        ctx = Mock()
+        paths = []
+
+        def load(cert, key):
+            paths.extend(map(Path, (cert, key)))
+            self.assertEqual([p.stat().st_mode & 0o777 for p in paths], [0o600, 0o600])
+            self.assertEqual([p.read_bytes() for p in paths], [b"fake cert", b"fake key"])
+
+        ctx.load_cert_chain.side_effect = load
+        opener = Mock()
+        opener.open.return_value = io.BytesIO(b'{"metadata":{},"items":[1]}')
+        with patch.object(cap.subprocess, "run", return_value=Mock(stdout=raw.encode())), \
+             patch.object(cap.ssl, "create_default_context", return_value=ctx) as build_tls, \
+             patch.object(cap.urllib.request, "build_opener", return_value=opener):
+            get = cap.kube_reader({"kubeconfig": raw})
+            build_tls.assert_called_once_with(cadata="fake ca")
+            self.assertEqual(len(paths), 2)
+            self.assertTrue(all(not p.exists() for p in paths))
+            self.assertEqual(get(cap.NODES_PATH, {}), [1])
+        self.assertIsNone(opener.open.call_args.args[0].get_header("Authorization"))
+
+    def test_kubeconfig_rejects_plugins_file_references_and_unsafe_transport(self):
+        for identity, transport in [
+            ({"exec": {"command": "not-run"}, "token": "test-only"}, {}),
+            ({"auth-provider": {"name": "not-run"}}, {}),
+            ({"tokenFile": "/not-read"}, {}),
+            ({"client-certificate": "/not-read", "client-key": "/not-read"}, {}),
+            ({"token": "test-only"}, {"certificate-authority": "/not-read"}),
+            ({"token": "test-only"}, {"proxy-url": "https://other.invalid"}),
+            ({"token": "test-only"}, {"insecure-skip-tls-verify": True}),
+            ({"token": "test-only"}, {"server": "http://capacity.invalid"}),
+        ]:
+            raw = json.dumps(self.kubeconfig(identity, **transport))
+            with self.subTest(keys=list(identity) + list(transport)), \
+                 patch.object(cap.subprocess, "run", return_value=Mock(stdout=raw.encode())), \
+                 patch.object(cap.urllib.request, "build_opener") as opener:
+                with self.assertRaises(ValueError):
+                    cap.kube_reader({"kubeconfig": raw})
+                opener.assert_not_called()
+
+    def test_kubeconfig_secret_has_per_site_precedence(self):
+        self.assertEqual(cap.capacity_configs({
+            "CS_COVERAGE_CAPACITY_READ": '{"jed":{"token":"previous"},"mty":{"token":"legacy"}}',
+            "CS_COVERAGE_CAPACITY_KUBECONFIG_JED": "test-config",
+            "CS_COVERAGE_CAPACITY_KUBECONFIG_UNKNOWN": "ignored",
+        }), {"jed": {"kubeconfig": "test-config"}, "mty": {"token": "legacy"}})
+        self.assertEqual(cap.capacity_configs({
+            "CS_COVERAGE_CAPACITY_READ": "invalid JSON",
+            "CS_COVERAGE_CAPACITY_KUBECONFIG_JED": "test-config",
+        }), {"jed": {"kubeconfig": "test-config"}})
+
     def test_collector_selector_and_worker_allowlist_are_consistent(self):
         workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
         worker = (workflows / "coverage-worker-cs.yaml").read_text()
@@ -221,6 +312,10 @@ class Capacity(unittest.TestCase):
         selector = (workflows / "coverage-queue-handoff.yaml").read_text()
         self.assertNotIn("CS_COVERAGE_CAPACITY_READ", selector)
         self.assertNotIn("CS_COVERAGE_CAPACITY_READ", worker)
+        for site in cap.SITES:
+            name = f"CS_COVERAGE_CAPACITY_KUBECONFIG_{site.upper()}"
+            self.assertNotIn(name, selector)
+            self.assertNotIn(name, worker)
         self.assertIn("COVERAGE_CS_FIRST_POOL_SNAPSHOT: ${{ inputs.first_pool_snapshot }}", selector)
         self.assertIn("COVERAGE_CS_SITE_RETRY: ${{ inputs.enable_cs_site_retry }}", selector)
         self.assertIn("github.actor == 'github-actions[bot]'", worker)
@@ -245,6 +340,9 @@ class Capacity(unittest.TestCase):
         for unrelated_gate in ("32922", "pull_request.number", "pull_request.draft", "kind/test-ci"):
             self.assertNotIn(unrelated_gate, capacity)
         self.assertIn("CS_COVERAGE_CAPACITY_READ: ${{ secrets.CS_COVERAGE_CAPACITY_READ }}", capacity)
+        for site in cap.SITES:
+            name = f"CS_COVERAGE_CAPACITY_KUBECONFIG_{site.upper()}"
+            self.assertIn(name + ": ${{ secrets." + name + " }}", capacity)
 
 
 if __name__ == "__main__":

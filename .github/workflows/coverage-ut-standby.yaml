@@ -37,6 +37,18 @@ on:
       CS_COVERAGE_CAPACITY_READ:
         description: "Optional read-only Kubernetes capacity connections for the trusted preflight only"
         required: false
+      CS_COVERAGE_CAPACITY_KUBECONFIG_JED:
+        description: "Optional dedicated read-only JED kubeconfig for the trusted preflight only"
+        required: false
+      CS_COVERAGE_CAPACITY_KUBECONFIG_MTY:
+        description: "Optional dedicated read-only MTY kubeconfig for the trusted preflight only"
+        required: false
+      CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2:
+        description: "Optional dedicated read-only MNL2 kubeconfig for the trusted preflight only"
+        required: false
+      CS_COVERAGE_CAPACITY_KUBECONFIG_RUH:
+        description: "Optional dedicated read-only RUH kubeconfig for the trusted preflight only"
+        required: false
       CS_COVERAGE_CACHE_READ_TOKEN:
         required: false
       TEST_S3FS_ALIYUN:
@@ -171,6 +183,10 @@ jobs:
         continue-on-error: true
         env:
           CS_COVERAGE_CAPACITY_READ: ${{ secrets.CS_COVERAGE_CAPACITY_READ }}
+          CS_COVERAGE_CAPACITY_KUBECONFIG_JED: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_JED }}
+          CS_COVERAGE_CAPACITY_KUBECONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
+          CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2 }}
+          CS_COVERAGE_CAPACITY_KUBECONFIG_RUH: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
         run: python3 -I entry/scripts/coverage_cs_capacity.py
   # For PRs outside the tested trust/base scope, keep the pre-cutover CI path.
   legacy:

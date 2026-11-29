@@ -1,11 +1,14 @@
 """Read bounded, non-secret CS placement offers using a dedicated read-only identity."""
 
+import base64
 import http.client
 import json
 import multiprocessing
 import os
 import re
 import ssl
+import subprocess
+import tempfile
 import time
 import urllib.request
 from decimal import Decimal, ROUND_CEILING
@@ -19,6 +22,7 @@ WORK_CLASS = "directpv-min-io-ephemeral"
 GIB = 1024 ** 3
 MAX_BUCKET = 128  # The selector rejects out-of-range receipts.
 MAX_PAGE_BYTES = 8 * 1024 * 1024
+MAX_KUBECONFIG_BYTES = 64 * 1024
 SNAPSHOT_SECONDS = 15
 ARC_API = "actions.github.com/v1alpha1"
 ARC_NAMESPACE = "cicd"
@@ -195,14 +199,86 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # Do not send bearer credentials to a redirected host.
 
 
-def kube_reader(config):
-    base, token = config["server"], config["token"]
+def https_origin(base):
+    if not isinstance(base, str) or re.search(r"\s", base):
+        raise ValueError("invalid HTTPS capacity origin")
     origin = urlsplit(base)
     if (origin.scheme != "https" or not origin.hostname or origin.username or origin.password
-            or origin.path not in ("", "/") or origin.query or origin.fragment
-            or not isinstance(token, str) or not token or re.search(r"\s", token)):
-        raise ValueError("invalid read-only capacity connection")
-    ctx = ssl.create_default_context(cadata=config.get("ca_pem"))
+            or origin.path not in ("", "/") or origin.query or origin.fragment):
+        raise ValueError("invalid HTTPS capacity origin")
+    return base.rstrip("/")
+
+
+def bearer_token(token):
+    if not isinstance(token, str) or not token or re.search(r"\s", token):
+        raise ValueError("invalid capacity bearer credential")
+    return token
+
+
+def write_private(directory, name, contents):
+    path = os.path.join(directory, name)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        out.write(contents)
+    return path
+
+
+def kubeconfig_connection(raw):
+    """Parse the active context offline; never execute a kubeconfig auth plugin."""
+    if not isinstance(raw, str) or not raw or len(raw.encode()) > MAX_KUBECONFIG_BYTES:
+        raise ValueError("invalid capacity kubeconfig")
+    with tempfile.TemporaryDirectory(prefix="cs-capacity-") as directory:
+        path = write_private(directory, "config", raw.encode())
+        try:
+            # Do not use --flatten: it would read files referenced by the config.
+            normalized = subprocess.run(
+                ["kubectl", "config", "view", "--kubeconfig", path, "--raw", "--minify", "-o", "json"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env={"PATH": os.environ.get("PATH", os.defpath), "KUBERC": "off"},
+                cwd=directory,
+                check=True, timeout=3,
+            ).stdout
+        except subprocess.SubprocessError:
+            raise ValueError("failed to parse capacity kubeconfig") from None
+        if len(normalized) > 2 * MAX_KUBECONFIG_BYTES:
+            raise ValueError("invalid capacity kubeconfig size")
+        config = json.loads(normalized)
+        if config["apiVersion"] != "v1" or config["kind"] != "Config":
+            raise ValueError("invalid capacity kubeconfig kind")
+        cluster, = config["clusters"]
+        context, = config["contexts"]
+        user, = config["users"]
+        if (not config["current-context"] or context["name"] != config["current-context"]
+                or cluster["name"] != context["context"]["cluster"]
+                or user["name"] != context["context"]["user"]):
+            raise ValueError("invalid capacity kubeconfig context")
+        tls = cluster["cluster"]
+        identity = user["user"]
+        if set(tls) - {"server", "certificate-authority-data"}:
+            raise ValueError("unsupported kubeconfig transport settings")
+        base = https_origin(tls["server"])
+        ca = tls.get("certificate-authority-data")
+        ctx = ssl.create_default_context(cadata=base64.b64decode(ca, validate=True).decode("ascii") if ca else None)
+        if set(identity) == {"token"}:
+            return base, ctx, bearer_token(identity["token"])
+        if set(identity) != {"client-certificate-data", "client-key-data"}:
+            raise ValueError("unsupported kubeconfig authentication settings")
+        cert = write_private(directory, "client.crt", base64.b64decode(identity["client-certificate-data"], validate=True))
+        key = write_private(directory, "client.key", base64.b64decode(identity["client-key-data"], validate=True))
+        ctx.load_cert_chain(cert, key)
+        return base, ctx, None
+
+
+def kube_reader(config):
+    if "kubeconfig" in config:
+        base, ctx, token = kubeconfig_connection(config["kubeconfig"])
+    else:
+        base = https_origin(config["server"])
+        token = bearer_token(config["token"])
+        ctx = ssl.create_default_context(cadata=config.get("ca_pem"))
+    headers = {"Accept": "application/json"}
+    if token is not None:
+        headers["Authorization"] = "Bearer " + token
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
                                           urllib.request.HTTPSHandler(context=ctx), NoRedirect())
     deadline = time.monotonic() + SNAPSHOT_SECONDS
@@ -216,8 +292,7 @@ def kube_reader(config):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("capacity read budget exhausted")
-            req = urllib.request.Request(base.rstrip("/") + path + "?" + urlencode(query),
-                                         headers={"Authorization": "Bearer " + token, "Accept": "application/json"})
+            req = urllib.request.Request(base + path + "?" + urlencode(query), headers=headers)
             with opener.open(req, timeout=min(6, remaining)) as response:
                 raw = response.read(MAX_PAGE_BYTES + 1)
             if len(raw) > MAX_PAGE_BYTES:
@@ -262,15 +337,22 @@ def snapshot(configs, reader=kube_reader):
     return receipt
 
 
-def main():
-    raw = os.environ.get("CS_COVERAGE_CAPACITY_READ")
+def capacity_configs(environment):
+    raw = environment.get("CS_COVERAGE_CAPACITY_READ")
     try:
         configs = json.loads(raw) if raw else {}
         if not isinstance(configs, dict) or not configs.keys() <= set(SITES):
             raise ValueError("invalid capacity configuration")
     except ValueError:
         configs = {}
-    data = snapshot(configs)
+    for site in SITES:
+        if kubeconfig := environment.get(f"CS_COVERAGE_CAPACITY_KUBECONFIG_{site.upper()}"):
+            configs[site] = {"kubeconfig": kubeconfig}
+    return configs
+
+
+def main():
+    data = snapshot(capacity_configs(os.environ))
     if not any(row["slots"] > row["pending"] for row in data["pools"]):
         print("No verified CS capacity offer; keeping the shared queue.", flush=True)
         return

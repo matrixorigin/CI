@@ -9,12 +9,23 @@ worker pins and cross-repository contract to the same reviewed CI revision
 before enabling the caller's `CS_COVERAGE_FIRST_POOL_ENABLED` setting. Missing
 or disabled settings leave the existing routing in place.
 
-Only the GitHub-hosted trusted preflight, after PR authorization, reads the
-optional `CS_COVERAGE_CAPACITY_READ` secret.
-It is a JSON object keyed by site (`mty`, `jed`, `mnl2`, `ruh`); an entry
-has `server` (an HTTPS Kubernetes API origin), `token` (a dedicated, preferably
-short-lived read-only bearer credential) and optionally `ca_pem` (its trusted
-CA certificate). Use a platform-approved network path and restricted identity.
+Only the GitHub-hosted trusted preflight, after PR authorization, reads
+capacity credentials. For a JED-only rollout, put the dedicated read-only
+kubeconfig directly in the `ci` environment secret
+`CS_COVERAGE_CAPACITY_KUBECONFIG_JED`. MTY, MNL2, and RUH use the analogous
+site-suffixed secrets. The active context must use an HTTPS API origin and
+self-contained authentication: a static token or an inline client
+certificate/key pair, plus inline CA data when needed. The runner needs
+`kubectl` for offline parsing only. The collector rejects auth plugins,
+referenced credential files, proxies, and disabled TLS verification. It
+keeps the same bounded, non-redirecting inventory reads.
+
+The optional `CS_COVERAGE_CAPACITY_READ` JSON input remains supported for sites
+without an individual kubeconfig secret. It is keyed by site; an entry has
+`server` (an HTTPS Kubernetes API origin), `token` (a dedicated read-only
+bearer credential), and optionally `ca_pem`. A configured but invalid
+kubeconfig makes its site unavailable instead of silently trying the JSON
+credential. Use a platform-approved network path and restricted identity.
 Do not copy a personal kubeconfig or grant a CI credential access to Secrets
 or to any write API. The read-only identity needs list access to nodes, pods,
 storage classes, and DirectPV drives, plus list access to
