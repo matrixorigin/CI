@@ -6,7 +6,8 @@ on:
       source: {type: string, required: true}
       head: {type: string, required: true}
       enable_4_2_dev: {type: boolean, default: false}
-      runner_label: {type: string, required: true}
+      runner_label: {type: string, default: 'cs-node-cache-7c14g'}
+      ticket: {type: string, default: ''}
     secrets:
       TOKEN_ACTION: {required: false}
       CS_COVERAGE_CACHE_READ_TOKEN: {required: false}
@@ -21,15 +22,23 @@ on:
       S3APISECRET: {required: false}
 jobs:
   worker:
-    name: UT Coverage group ${{ inputs.group }}
+    name: >-
+      ${{ inputs.ticket != '' && format('Coverage reservation {0} group {1}',
+      inputs.runner_label == 'amd64-mo-shanghai-ut-safe' && 'IDC' || 'CS', inputs.group)
+      || format('UT Coverage group {0}', inputs.group) }}
     if: >-
-      github.repository == 'matrixorigin/matrixone' && github.event_name == 'pull_request_target' &&
+      github.repository == 'matrixorigin/matrixone' &&
       (inputs.group == 0 || inputs.group == 1) &&
+      ((github.event_name == 'pull_request_target' && inputs.ticket == '' && inputs.runner_label == 'cs-node-cache-7c14g' &&
       inputs.source == github.event.pull_request.head.repo.full_name && inputs.head == github.event.pull_request.head.sha &&
       ((github.event.pull_request.base.ref == 'main' && github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/main') ||
       (inputs.enable_4_2_dev && github.event.pull_request.base.ref == '4.2-dev' &&
-      contains(fromJSON('["matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/main","matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/4.2-dev"]'), github.workflow_ref)))
-    runs-on: ${{ github.run_attempt == 1 && inputs.runner_label || 'cs-node-cache-7c14g' }}
+      contains(fromJSON('["matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/main","matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/4.2-dev"]'), github.workflow_ref)))) ||
+      (github.event_name == 'workflow_dispatch' && github.actor == 'github-actions[bot]' && github.run_attempt == 1 && inputs.ticket != '' &&
+      github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/coverage-standby-worker.yaml@refs/heads/main'))
+    runs-on: >-
+      ${{ inputs.ticket != '' && fromJSON(inputs.ticket).site &&
+      fromJSON(format('["cs-node-cache-7c14g","cs-{0}-node-cache-all"]', fromJSON(inputs.ticket).site)) || inputs.runner_label }}
     environment: ci
     timeout-minutes: 320
     steps:
@@ -41,6 +50,8 @@ jobs:
         path: .coverage-worker
         sparse-checkout: |
           scripts/coverage_pr_entry.py
+          scripts/coverage_cs_capacity.py
+          scripts/coverage_standby.py
           scripts/idc_coverage_s3.sh
           scripts/summarize_ut_report.py
           scripts/coverage_cs_build_tools.sh
@@ -51,12 +62,12 @@ jobs:
       shell: bash
       env:
         ACTUAL_RUNNER: ${{ runner.name }}
-        REQUESTED_POOL: ${{ github.run_attempt == 1 && inputs.runner_label || 'cs-node-cache-7c14g' }}
+        REQUESTED_POOL: ${{ inputs.runner_label }}
       run: |
         set -euo pipefail
         if [[ "$ACTUAL_RUNNER" =~ ^amd64-mo-shanghai-ut-safe-[a-z0-9]+-runner-[a-z0-9]+$ ]]; then
-          [[ "$REQUESTED_POOL" == amd64-mo-shanghai-ut-safe ]]
-          [[ "$(uname -m)" == x86_64 && "$(id -u)" != 0 ]]
+          [[ "$REQUESTED_POOL" == amd64-mo-shanghai-ut-safe ]] || exit 1
+          [[ "$(uname -m)" == x86_64 && "$(id -u)" != 0 ]] || exit 1
           for path in /var/run/secrets/kubernetes.io/serviceaccount/token /var/run/docker.sock /run/containerd/containerd.sock; do
             if [[ -e "$path" || -L "$path" ]]; then
               echo "::error::Coverage runner exposes $path"
@@ -67,16 +78,28 @@ jobs:
             echo "::error::Shanghai Coverage runner allows noninteractive sudo"
             exit 1
           fi
-          [[ "$(df -Pk "$GITHUB_WORKSPACE" | awk 'END{print $4}')" -ge 62914560 ]]
+          [[ "$(df -Pk "$GITHUB_WORKSPACE" | awk 'END{print $4}')" -ge 62914560 ]] || exit 1
           site=shanghai
         else
-          [[ "$ACTUAL_RUNNER" =~ ^cs-(mty|jed|ruh|mnl2)-nc-n([012])-pr-v1-[a-z0-9]+-runner-[a-z0-9]+$ ]]
+          [[ "$ACTUAL_RUNNER" =~ ^cs-(mty|jed|ruh|mnl2)-nc-n([012])-pr-v1-[a-z0-9]+-runner-[a-z0-9]+$ ]] || exit 1
           site=${BASH_REMATCH[1]} node=${BASH_REMATCH[2]}
-          [[ "$REQUESTED_POOL" == cs-node-cache-7c14g || "$REQUESTED_POOL" == "cs-$site-nc-n$node-pr-v1" ]]
-          [[ "$site:$node" != mty:2 && "$site" == "${CS_CACHE_ENV:-}" ]]
-          [[ "mo-standard-$node" == "${CS_CACHE_NODE:-}" && "$CS_CACHE_NODE" == "${CS_CACHE_EXPECTED_NODE:-}" ]]
+          [[ "$REQUESTED_POOL" == cs-node-cache-7c14g || "$REQUESTED_POOL" == "cs-$site-nc-n$node-pr-v1" ]] || exit 1
+          [[ "$site:$node" != mty:2 && "$site" == "${CS_CACHE_ENV:-}" ]] || exit 1
+          [[ "mo-standard-$node" == "${CS_CACHE_NODE:-}" && "$CS_CACHE_NODE" == "${CS_CACHE_EXPECTED_NODE:-}" ]] || exit 1
         fi
         echo "site=$site" >> "$GITHUB_OUTPUT"
+    - name: Wait for the exact group's admission before checking out PR code
+      if: inputs.ticket != ''
+      timeout-minutes: 20
+      working-directory: .coverage-worker
+      env:
+        ACTIONS_TOKEN: ${{ github.token }}
+        TICKET: ${{ inputs.ticket }}
+        GROUP: ${{ inputs.group }}
+        HEAD: ${{ inputs.head }}
+        SOURCE: ${{ inputs.source }}
+        POOL: ${{ steps.reader.outputs.site == 'shanghai' && 'idc' || 'cs' }}
+      run: python3 -m scripts.coverage_standby admit
     - name: Preserve trusted Coverage helpers outside the PR workspace
       run: |
         set -euo pipefail
@@ -914,7 +937,7 @@ jobs:
       continue-on-error: ${{ steps.coverage_ut.outcome == 'failure' }}
       env:
         ACTUAL_RUNNER: ${{ runner.name }}
-        STORAGE_MODE: cs-s3
+        STORAGE_MODE: ${{ steps.reader.outputs.site == 'shanghai' && 'idc-s3' || 'cs-s3' }}
         COVERAGE_OUTCOME: ${{ steps.coverage_ut.outcome }}
       run: |
         set -euo pipefail

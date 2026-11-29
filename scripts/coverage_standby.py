@@ -1,0 +1,1225 @@
+"""Exclusive admission for ONE coverage group. All writes are confined to trusted hosted jobs."""
+import hashlib
+import io
+import json
+import os
+import re
+import secrets
+import sys
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from functools import partial
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit
+
+from . import coverage_cs_capacity as capacity
+
+REPO = "matrixorigin/matrixone"
+API = "https://api.github.com/repos/" + REPO
+WORKER = "coverage-standby-worker.yaml"
+WORKER_REF = "main"
+ENTRY = ".github/workflows/entrypoint.yaml"
+# 4.2-dev must come from a fresh exact-base receipt from the opted-in caller.
+# Schema 1 receipts still default to main and are not valid for 4.2-dev.
+RECEIPT_BASE_REFS = frozenset({"main", "4.2-dev"})
+POOLS = {"cs": capacity.LABEL, "idc": capacity.SHANGHAI}
+CS_SITES = capacity.SITES
+FIRST_CS_POOLS = capacity.POOLS
+FIRST_POOL_MAX_AGE = 180
+# Include cold runner provisioning. A protected-branch canary took 154 seconds.
+POOL_WAIT_SECONDS = 180
+SHARED_WAIT_SECONDS = 15 * 60
+HANDOFF_SECONDS = 60
+# Leave the rest of the hosted job for the admitted worker's execution.
+SELECTOR_RESERVATION_SECONDS = 30 * 60
+WORKER_READ_RECOVERY_SECONDS = 90
+# A running or completed worker can outlast one GitHub quota window.
+RESULT_RATE_LIMIT_RECOVERY_SECONDS = 60 * 60
+PROGRESS_INTERVAL = 300
+HANDOFF_POLLS = 60
+HANDOFF_POLL_SECONDS = 5
+DISPATCH_METADATA_POLLS = 24
+WORKER_METADATA_POLL_SECONDS = 5
+FIRST_POOL_ASSIGNMENT_GRACE = 2 * WORKER_METADATA_POLL_SECONDS
+# One deadline for both identity and grant, inside the workflow's 20-minute step.
+WORKER_ADMISSION_SECONDS = 19 * 60
+ADMISSION_ARTIFACT_POLLS = 4
+ADMISSION_ARTIFACT_WINDOW_SECONDS = 30
+GRANT_POLL_SECONDS = 10
+GRANT_SELECTOR_POLL_SECONDS = 30
+RATE_LIMIT_FALLBACK_SECONDS = 60
+ADMISSION_WINDOW = ContextVar("coverage_worker_admission", default=None)
+
+
+def check(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+
+class AdmissionDeadlineExceeded(RuntimeError):
+    pass
+
+
+class AdmissionWindow:
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.backoff = 0
+
+    def remaining(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise AdmissionDeadlineExceeded("admission deadline exceeded; no PR code executed")
+        return remaining
+
+    def rate_backoff(self, hint):
+        delay, self.backoff = rate_limit_pause(hint, self.backoff)
+        return delay
+
+
+@contextmanager
+def admission_window(deadline=None):
+    # Worker reads share one deadline through checkout authorization. The
+    # selector supplies a shorter deadline for its parent liveness check.
+    window = ADMISSION_WINDOW.get()
+    if window is not None:
+        yield window
+        return
+    if deadline is None:
+        deadline = time.monotonic() + WORKER_ADMISSION_SECONDS
+    window = AdmissionWindow(deadline)
+    token = ADMISSION_WINDOW.set(window)
+    try:
+        yield window
+    finally:
+        ADMISSION_WINDOW.reset(token)
+
+
+def admission_remaining():
+    window = ADMISSION_WINDOW.get()
+    return window.remaining() if window is not None else float("inf")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def api(path, data=None, *, cache=None):
+    check(path.startswith("/") and ".." not in path, "invalid API path")
+    check(cache is None or data is None, "conditional requests are read-only")
+    headers = {
+        "Authorization": "Bearer " + os.environ["ACTIONS_TOKEN"],
+        "Accept": "application/vnd.github+json", "Content-Type": "application/json"}
+    cached = cache.get(path) if cache is not None else None
+    if cached is not None:
+        headers["If-None-Match"] = cached[0]
+    req = urllib.request.Request(API + path, headers=headers,
+        data=None if data is None else json.dumps(data).encode())
+    try:
+        response = urllib.request.build_opener(NoRedirect()).open(req, timeout=min(30, admission_remaining()))
+    except urllib.error.HTTPError as error:
+        if error.code != 304 or cached is None:
+            raise
+        with error:
+            admission_remaining()
+            return cached[1], parsedate_to_datetime(error.headers["Date"]).timestamp()
+    with response as res:
+        admission_remaining()
+        raw = res.read()
+        admission_remaining()
+        payload = json.loads(raw) if raw else {}
+        if cache is not None:
+            etag = res.headers.get("ETag")
+            if etag:
+                cache[path] = (etag, payload)
+            else:
+                cache.pop(path, None)
+        return payload, parsedate_to_datetime(res.headers["Date"]).timestamp()
+
+
+def one(path):
+    return api(path)[0]
+
+
+def run(r):
+    return one(f"/actions/runs/{int(r)}")
+
+
+def digest(nonce):
+    return hashlib.sha256(nonce.encode("ascii")).hexdigest()
+
+
+def title(t, pool):
+    return "Coverage standby / {parent}/{attempt}/{group}/{head}/".format(**t) + pool + "/" + t["key"]
+
+
+def short_title(t):
+    return f"GROUP{t['group']}"
+
+
+IDENTITY_SUFFIX = " / Run identity"
+
+
+class WorkerIdentityPending(ValueError):
+    pass
+
+
+class WorkerReadThrottled(TimeoutError):
+    pass
+
+
+def identity_title(r, m):
+    display = m["display_title"]
+    if not re.fullmatch(r"GROUP[01]", display):
+        return display
+    data = one(f"/actions/runs/{r}/attempts/1/jobs?per_page=100")
+    check(len(data["jobs"]) == data["total_count"], "incomplete worker identity response")
+    marked = [j for j in data["jobs"] if j["name"].endswith(IDENTITY_SUFFIX)]
+    if not marked:
+        raise WorkerIdentityPending("worker identity is not indexed")
+    check(len(marked) == 1, "ambiguous worker identity")
+    marker = marked[0]
+    check(marker["run_id"] == r and marker["run_attempt"] == 1, "invalid worker identity marker")
+    canonical = marker["name"][:-len(IDENTITY_SUFFIX)]
+    check(canonical.split("/")[3:4] == [display[-1]], "worker identity group differs from title")
+    if marker["status"] in ("queued", "requested", "pending", "waiting", "in_progress") and marker["conclusion"] is None:
+        raise WorkerIdentityPending("worker identity marker has not completed")
+    check(marker["status"] == "completed" and marker["conclusion"] == "skipped",
+          "invalid worker identity marker")
+    return canonical
+
+
+PARENT_POLLS = 13
+PARENT_POLL_SECONDS = 5
+# Job step names are part of the GitHub API's selector metadata.
+GRANT_STEP = "Release exactly one worker"
+WAIT_STEP = "Wait for selected group, including its UT result"
+REVOKE_STEP = "Cancel the selected worker if the selector stops"
+
+
+def parent_identity(t, p):
+    expected = {
+        "id": t["parent"], "run_attempt": t["attempt"], "repository.full_name": REPO,
+        "path": ENTRY, "event": "pull_request_target",
+        "head_repository.full_name": t["source"], "head_sha": t["head"],
+    }
+    for field, value in expected.items():
+        actual = p
+        for key in field.split("."):
+            actual = actual.get(key) if isinstance(actual, dict) else None
+        # Do not dump the API response, credentials, or the admission ticket.
+        check(actual == value, f"parent {t['parent']} identity mismatch: {field}")
+
+
+def selector_job(t, *, include_not_granted=False):
+    """Find the exact group's selector, including an aborted grant if requested."""
+    page = 1
+    matches = []
+    while True:
+        admission_remaining()
+        data = one(f"/actions/runs/{t['parent']}/attempts/{t['attempt']}/jobs?"
+                   + urlencode(dict(per_page=100, page=page)))
+        admission_remaining()
+        jobs = data["jobs"]
+        for job in jobs:
+            # The matrix group and grant step identify the selector even if
+            # its display name changes.
+            names = job["name"].split(" / ")
+            if (len(names) >= 2 and names[-2] == f"Route Coverage group {t['group']}"
+                    and any(step["name"] == GRANT_STEP
+                            and (include_not_granted or step.get("conclusion") in (None, "success"))
+                            for step in (job.get("steps") or []))):
+                check(job["run_id"] == t["parent"] and job["run_attempt"] == t["attempt"],
+                      "selector identity mismatch")
+                matches.append(job)
+        if len(jobs) < 100:
+            break
+        page += 1
+    check(len(matches) <= 1, "ambiguous parent selector")
+    return matches[0] if matches else None
+
+
+def selector_active(t):
+    """Confirm this group's selector is still running in the parent attempt."""
+    selector = selector_job(t)
+    if selector is None:
+        return False
+    waits = [step for step in selector["steps"] if step["name"] == WAIT_STEP]
+    return (selector["status"] == "in_progress"
+            and selector["conclusion"] is None
+            and len(waits) == 1 and waits[0].get("conclusion") != "skipped"
+            and all("conclusion" in step
+                    and step["conclusion"] in (None, "success", "skipped", "neutral")
+                    for step in selector["steps"])
+            and not any(
+                step["name"] == REVOKE_STEP
+                and step.get("status") in ("in_progress", "completed")
+                and step["conclusion"] != "skipped"
+                for step in selector["steps"]))
+
+
+def retry_hint(error, headers, *, rate_limited):
+    retry_after = headers.get("Retry-After")
+    if retry_after is not None:
+        try:
+            delay = int(retry_after)
+        except (TypeError, ValueError):
+            try:
+                delay = parsedate_to_datetime(retry_after).timestamp() - time.time()
+            except (TypeError, ValueError, OverflowError):
+                raise error
+    elif rate_limited and headers.get("X-RateLimit-Remaining") == "0":
+        try:
+            delay = int(headers["X-RateLimit-Reset"]) - time.time()
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise error
+    else:
+        return None
+    return max(PARENT_POLL_SECONDS, delay)
+
+
+def throttle_headers(error, headers):
+    return error.code == 429 or (error.code == 403 and
+           (headers.get("Retry-After") is not None or headers.get("X-RateLimit-Remaining") == "0"))
+
+
+def parent_retry_delay(error):
+    """Return a safe delay for a transient parent metadata read."""
+    if not isinstance(error, urllib.error.HTTPError):
+        return PARENT_POLL_SECONDS
+    headers = error.headers or {}
+    rate_limited = throttle_headers(error, headers)
+    if not rate_limited and error.code != 408 and not 500 <= error.code <= 599:
+        raise error
+    hint = retry_hint(error, headers, rate_limited=rate_limited)
+    return hint or (RATE_LIMIT_FALLBACK_SECONDS if rate_limited else PARENT_POLL_SECONDS)
+
+
+def confirmed_rate_limit_hint(error):
+    """Return seconds from GitHub, zero for a throttle without a hint, or None."""
+    headers = error.headers or {}
+    if throttle_headers(error, headers):
+        try:
+            return retry_hint(error, headers, rate_limited=True) or 0
+        except urllib.error.HTTPError:
+            return 0
+    if error.code == 403 and error.fp is not None:
+        # The primary quota may still be positive during a secondary limit.
+        # Only use the documented error message, never log the response body.
+        admission_remaining()
+        try:
+            raw = error.read(4097)
+            payload = json.loads(raw) if len(raw) <= 4096 else None
+        except (OSError, ValueError):
+            return None
+        admission_remaining()
+        message = payload.get("message") if isinstance(payload, dict) else None
+        if isinstance(message, str):
+            reason = message.casefold()
+            if reason.startswith("api rate limit exceeded") or "secondary rate limit" in reason:
+                return 0
+    return None
+
+
+def rate_limit_pause(hint, previous):
+    if hint:
+        return hint, 0
+    backoff = max(RATE_LIMIT_FALLBACK_SECONDS, previous * 2)
+    return backoff, backoff
+
+
+def required_admission_read(read, *args, **kwargs):
+    """Retry a confirmed throttle on a required read, never a permission error."""
+    window = ADMISSION_WINDOW.get()
+    if window is None:
+        return read(*args, **kwargs)
+    while True:
+        window.remaining()
+        try:
+            result = read(*args, **kwargs)
+        except urllib.error.HTTPError as error:
+            hint = confirmed_rate_limit_hint(error)
+            if hint is None:
+                raise
+            error.close()
+            delay = window.rate_backoff(hint)
+            if delay >= window.remaining():
+                raise AdmissionDeadlineExceeded(
+                    "GitHub cooldown exceeds the remaining admission budget; no PR code executed") from error
+            print("GitHub throttled a required admission read; backing off", flush=True)
+            time.sleep(delay)
+        else:
+            window.remaining()
+            # A successful read ends the throttle streak across admission calls.
+            window.backoff = 0
+            return result
+
+
+def parent_meta(t, require_selector=False, *, deadline=None):
+    """Validate the identity and liveness of the parent attempt."""
+    # A throttle can interrupt the parent re-read after selector validation.
+    # Retry the whole check so a stale selector cannot authorize checkout.
+    if deadline is None:
+        return required_admission_read(_parent_meta, t, require_selector)
+    with admission_window(min(deadline, time.monotonic() + HANDOFF_POLLS * HANDOFF_POLL_SECONDS)):
+        return required_admission_read(_parent_meta, t, require_selector)
+
+
+def _parent_meta(t, require_selector):
+    # Polling and transient read failures share one bounded retry budget.
+    deadline = time.monotonic() + min(PARENT_POLLS * PARENT_POLL_SECONDS, admission_remaining())
+    status = None
+    for poll in range(PARENT_POLLS):
+        error = None
+        delay = PARENT_POLL_SECONDS
+        try:
+            p = run(t["parent"])
+            parent_identity(t, p)
+            status, conclusion = p.get("status"), p.get("conclusion")
+            check("conclusion" in p and conclusion is None,
+                  f"parent {t['parent']} not active: conclusion={conclusion!r}")
+            if status == "in_progress" and not require_selector:
+                return p
+            check(status in ("in_progress", "queued", "pending", "requested", "waiting"),
+                  f"parent {t['parent']} not active: status={status!r}")
+            # GitHub can report a queued run while one of its jobs is executing.
+            # The selector stays active until its worker finishes, so it proves
+            # that this group is still live without trusting another group's job.
+            if selector_active(t):
+                p = run(t["parent"])
+                parent_identity(t, p)
+                check("conclusion" in p and p["conclusion"] is None
+                      and p.get("status") in ("in_progress", "queued", "pending", "requested", "waiting"),
+                      f"parent {t['parent']} not active after selector check")
+                return p
+        except OSError as exc:
+            if (ADMISSION_WINDOW.get() is not None and isinstance(exc, urllib.error.HTTPError)
+                    and exc.code in (403, 429)):
+                raise  # The admission window owns throttle recovery.
+            error = exc
+            delay = parent_retry_delay(exc)
+        if poll == 0:
+            reason = "metadata temporarily unavailable" if error is not None else f"status={status}"
+            print(f"parent {t['parent']} {reason}; waiting for its selector", flush=True)
+        if poll + 1 == PARENT_POLLS or time.monotonic() + delay > deadline:
+            break
+        time.sleep(delay)
+    if error is not None:
+        raise error
+    raise ValueError(f"parent {t['parent']} still not active after {poll + 1} reads: status={status}")
+
+
+class DispatchRevisionChanged(ValueError):
+    def __init__(self, child, actual):
+        super().__init__("dispatch resolved a different workflow revision")
+        self.child, self.actual = child, actual
+
+
+class WorkerDisplayTitleMismatch(ValueError):
+    pass
+
+
+def is_worker_run(r, m):
+    return (m["id"] == r and m["repository"]["full_name"] == REPO and m["run_attempt"] == 1
+            and m["path"] == ".github/workflows/" + WORKER and m["event"] == "workflow_dispatch"
+            and m["head_branch"] == WORKER_REF)
+
+
+def child_meta(r, t, pool, revision):
+    """Read the exact worker and require its workflow revision when supplied."""
+    m = run(r)
+    check(is_worker_run(r, m), "dedicated worker identity mismatch")
+    display = m.get("display_title")
+    if display is None:
+        raise WorkerDisplayTitleMismatch("dedicated worker identity mismatch: display title is missing")
+    check(isinstance(display, str), "invalid worker display title")
+    canonical = identity_title(r, m)
+    expected = title(t, pool)
+    if canonical == display and canonical != expected:
+        raise WorkerDisplayTitleMismatch("dedicated worker identity mismatch: display title differs from ticket")
+    check(canonical == expected and (display == canonical
+          or (t.get("title_version") == 2 and display == short_title(t))),
+          "dedicated worker identity mismatch")
+    actual = m["head_sha"]
+    check(re.fullmatch("[a-f0-9]{40}", actual), "invalid worker revision")
+    if revision is not None and actual != revision:
+        raise DispatchRevisionChanged(r, actual)
+    return m
+
+
+def reconcile_child_meta(r, t, pool, revision, *, wait_for_display_title):
+    """Classify only retryable read failures, without accepting partial identity."""
+    try:
+        return child_meta(r, t, pool, revision)
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+        # Either the run record or its attempt-jobs metadata can index late.
+        resource = ("attempt jobs" if urlsplit(error.geturl() or "").path.endswith("/attempts/1/jobs")
+                    else "run record")
+        error.close()
+        raise WorkerIdentityPending(f"worker {resource} lookup returned HTTP 404") from error
+    except WorkerDisplayTitleMismatch as error:
+        if not wait_for_display_title:
+            raise
+        raise WorkerIdentityPending(str(error)) from error
+
+
+def runner_matches_pool(name, pool):
+    regex = (r"cs-(?:mty|mnl2|jed|ruh)-nc-n[012]-pr-v1-[a-z0-9]+-runner-[a-z0-9]+"
+             if pool == "cs" else r"amd64-mo-shanghai-ut-safe-[a-z0-9]+-runner-[a-z0-9]+")
+    return bool(re.fullmatch(regex, name) and not name.startswith("cs-mty-nc-n2-"))
+
+
+def assigned(job, pool):
+    runner_id = job.get("runner_id")
+    return (type(runner_id) is int and runner_id > 0
+            and runner_matches_pool(job.get("runner_name") or "", pool))
+
+
+def worker_labels(pool, site=None, scale_set=None):
+    if scale_set is not None:
+        check(pool == "cs" and site is None and isinstance(scale_set, str)
+              and scale_set in FIRST_CS_POOLS, "invalid exact CS pool")
+        return [scale_set]
+    labels = [POOLS[pool]]
+    if site is not None:
+        check(pool == "cs" and site in CS_SITES, "invalid CS site")
+        labels.append(f"cs-{site}-node-cache-all")
+    return labels
+
+
+def unassigned(job):
+    return job is not None and job["status"] == "queued" and not (job.get("runner_id") or job.get("runner_name"))
+
+
+def assignment_pending(job):
+    if job is None:
+        return False
+    if job["status"] == "queued":
+        return not unassigned(job)
+    return job["status"] == "in_progress" and not (job.get("runner_id") and job.get("runner_name"))
+
+
+def observe(r, t, pool, *, cache=None):
+    site, scale_set = t.get("site"), t.get("scale_set")
+    get = api if cache is None else partial(api, cache=cache)
+    try:
+        data, now = get(f"/actions/runs/{r}/attempts/1/jobs?per_page=100")
+    except urllib.error.HTTPError as error:
+        # A verified exact child can still be withdrawn without a job record.
+        if (scale_set is not None and (error.code in (404, 408) or 500 <= error.code <= 599)
+                and not (error.headers or {}).get("Retry-After")):
+            error.close()
+            return None, None
+        if error.code != 404:
+            raise
+        error.close()
+        raise WorkerIdentityPending("worker attempt jobs lookup returned HTTP 404") from error
+    except OSError:
+        if scale_set is not None:
+            return None, None
+        raise
+    check(len(data["jobs"]) == data["total_count"], "incomplete jobs response")
+    target = []
+    for j in data["jobs"]:
+        check(j["run_id"] == r and j["run_attempt"] == 1, "wrong job identity")
+        if j["name"].split(" / ")[-1] == f"Coverage reservation {pool.upper()} group {t['group']}":
+            if scale_set is not None and not j.get("labels"):
+                target.append(None)  # Job labels are not indexed yet.
+            else:
+                check(sorted(j["labels"]) == sorted(worker_labels(pool, site, scale_set)), "wrong worker label")
+                target.append(j)
+        else:
+            # The dispatcher has two mutually exclusive reusable calls. GitHub can
+            # surface the non-selected call as a skipped placeholder.
+            check(j["conclusion"] == "skipped", "not an exclusive single-group run")
+    check(len(target) <= 1, "ambiguous reservation")
+    job = target[0] if target else None
+    if job is not None and (job["status"] == "in_progress" or scale_set is not None):
+        name = job.get("runner_name")
+        if name and site is not None:
+            check(name.startswith(f"cs-{site}-"), "runner is outside requested CS site")
+        if scale_set is not None:
+            check(not name or (name.startswith(f"{scale_set}-") and runner_matches_pool(name, pool)),
+                  "runner is outside requested CS pool")
+            runner_id = job.get("runner_id")
+            check(runner_id is None or (type(runner_id) is int and runner_id >= 0), "invalid CS runner ID")
+        elif not name or not job.get("runner_id"):
+            check(not name or runner_matches_pool(name, pool), "unverified CS assignment")
+            # GitHub can expose in_progress before indexing both runner fields.
+            raise WorkerIdentityPending("runner assignment is not yet visible")
+    return job, now
+
+
+def dispatch(t, pool, revision, deadline, *, remember):
+    """Return the exact dispatched ID and its first CS observation (IDC: None)."""
+    parent_meta(t, deadline=deadline)
+    check(time.monotonic() < deadline, "selection deadline exceeded before dispatch")
+    # At most one POST. If the response is lost, fail closed; no blind retries.
+    body, dispatched_at = api(f"/actions/workflows/{WORKER}/dispatches", {
+        "ref": WORKER_REF, "return_run_details": True,
+        "inputs": {"ticket": json.dumps(t, separators=(",", ":")), "pool": pool}})
+    returned_id = r = body.get("workflow_run_id")
+    check(r is None or (type(r) is int and r > 0), "invalid dispatch run ID")
+    if r is not None:
+        remember(r)
+    # A plain GROUP0/GROUP1 is shared across PRs. The dispatch time bound is
+    # just a discovery filter; always compare the full identity below.
+    recent = datetime.fromtimestamp(dispatched_at - 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    deadline = min(deadline, time.monotonic() + DISPATCH_METADATA_POLLS * WORKER_METADATA_POLL_SECONDS)
+    check(time.monotonic() < deadline, "dispatch metadata window elapsed; no worker granted")
+    pending = None
+    reported = set()
+    for poll in range(DISPATCH_METADATA_POLLS):
+        delay = WORKER_METADATA_POLL_SECONDS
+        if not r:  # also support a legacy 204 response, correlated without guessing
+            page = one(f"/actions/workflows/{WORKER}/runs?" + urlencode(
+                dict(event="workflow_dispatch", branch=WORKER_REF, created=f">={recent}", per_page=100)))
+            ids = []
+            for candidate in page["workflow_runs"]:
+                display = candidate.get("display_title")
+                if display == title(t, pool):
+                    ids.append(candidate["id"])
+                elif t.get("title_version") == 2 and display == short_title(t):
+                    try:
+                        if identity_title(candidate["id"], candidate) == title(t, pool):
+                            ids.append(candidate["id"])
+                    except urllib.error.HTTPError as error:
+                        if error.code not in (404, 408) and not 500 <= error.code <= 599:
+                            raise
+                        # This candidate may be another parent's worker. Only
+                        # an exact ticket match can move discovery forward.
+                        error.close()
+                    except WorkerIdentityPending:
+                        # A display name cannot identify a worker. Ignore an
+                        # unindexed run on this scan; it cannot block an exact
+                        # ticket match or receive a grant by itself.
+                        continue
+            check(len(ids) <= 1, "duplicate dispatch; refusing to select")
+            r = ids[0] if ids else None
+            if r is not None:
+                remember(r)
+        if r:
+            try:
+                reconcile_child_meta(r, t, pool, revision, wait_for_display_title=(r == returned_id))
+                # Shared placement still retries incomplete assignment metadata.
+                # An exact child leaves identity reconciliation with any job observation.
+                first_observation = observe(r, t, pool)
+            except (OSError, WorkerIdentityPending) as error:
+                delay, _ = metadata_read_retry(error)
+                delay = delay or RATE_LIMIT_FALLBACK_SECONDS
+                if isinstance(error, WorkerIdentityPending):
+                    pending = str(error)
+                elif isinstance(error, urllib.error.HTTPError):
+                    pending = f"worker metadata returned HTTP {error.code}"
+                else:
+                    pending = "worker metadata transport unavailable"
+                if pending not in reported:
+                    reported.add(pending)
+                    # Do not log the ticket, raw response, or API-supplied title.
+                    print(f"worker {r} metadata not ready: {pending}; no grant yet", flush=True)
+            else:
+                check(time.monotonic() < deadline, "dispatch metadata window elapsed; no worker granted")
+                print(f"{pool} group {t['group']}: https://github.com/{REPO}/actions/runs/{r}", flush=True)
+                return r, first_observation
+        if poll + 1 == DISPATCH_METADATA_POLLS or time.monotonic() + delay >= deadline:
+            break
+        time.sleep(delay)
+        if time.monotonic() >= deadline:
+            break
+        parent_meta(t, deadline=deadline)
+        if time.monotonic() >= deadline:
+            break
+    if pending is not None:
+        raise ValueError(f"worker {r} metadata not verified after {poll + 1} reads: "
+                         f"{pending}; no worker granted")
+    raise ValueError("dispatch not reconciled; inspect Actions before retrying")
+
+
+def output(**fields):
+    with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+        for k, v in fields.items():
+            print(f"{k}={v}", file=f)
+
+
+def reserve(t, pool, deadline):
+    # Retry ONLY a positively identified, ungranted child resolved at the
+    # wrong revision. Never retry an ambiguous dispatch or a lost response.
+    for attempt in range(3):
+        check(time.monotonic() < deadline, "selection deadline exceeded before reservation")
+        branch = read_worker(f"{pool} worker ref", one, "/git/ref/heads/" + WORKER_REF, deadline=deadline)
+        rev = t["revision"] = branch["object"]["sha"]
+        check(re.fullmatch("[a-f0-9]{40}", rev), "invalid branch revision")
+        nonce = secrets.token_hex(32)
+        t["key"] = digest(nonce)
+
+        def remember(child):
+            # Keep local cleanup ownership even if selector verification times out.
+            # Only grant.json can be published to authorize a worker.
+            receipt = Path(os.environ["RUNNER_TEMP"], "reservation.json")
+            staged = receipt.with_suffix(".tmp")
+            staged.write_text(json.dumps(dict(ticket=t, child=child, pool=pool, nonce=nonce)))
+            staged.replace(receipt)
+
+        try:
+            r, first_observation = dispatch(t, pool, rev, deadline, remember=remember)
+            return r, rev, nonce, first_observation
+        except DispatchRevisionChanged as changed:
+            r = changed.child
+            parent_meta(t, deadline=deadline)
+            meta = child_meta(r, t, pool, changed.actual)
+            if meta["status"] != "completed":
+                withdraw(r, t, pool, changed.actual, deadline)
+            print(f"{pool} child {r} ended without a grant after branch movement", flush=True)
+    raise ValueError("workflow revision kept changing; no worker granted")
+
+
+def read_worker(phase, read, *args, deadline=float("inf"), retry_pending=True,
+                rate_limit_budget=HANDOFF_POLLS * HANDOFF_POLL_SECONDS):
+    """Use the handoff budget for control reads and a larger budget for results."""
+    retryable = (OSError, WorkerIdentityPending) if retry_pending else OSError
+    retry_started = None
+    ordinary_deadline = None
+    backoff = 0
+    rate_backoff = 0
+    while True:
+        if deadline != float("inf") and time.monotonic() >= deadline:
+            raise TimeoutError(f"{phase}: phase deadline exceeded")
+        try:
+            result = read(*args)
+        except retryable as error:
+            delay, rate_limited = metadata_read_retry(error)
+            now = time.monotonic()
+            if retry_started is None:
+                retry_started = now
+                if not rate_limited:
+                    print(f"{phase}: metadata temporarily unavailable; retrying read", flush=True)
+            retry_until = min(deadline, retry_started + rate_limit_budget)
+            if rate_limited:
+                ordinary_deadline = None
+                delay, rate_backoff = rate_limit_pause(delay, rate_backoff)
+            else:
+                if ordinary_deadline is None:
+                    ordinary_deadline = now + WORKER_READ_RECOVERY_SECONDS
+                retry_until = min(retry_until, ordinary_deadline)
+                # Indexing lag gets steady polls within the ordinary read budget.
+                if isinstance(error, WorkerIdentityPending) or (
+                        isinstance(error, urllib.error.HTTPError) and error.code == 404):
+                    backoff = 0
+                else:
+                    delay = max(backoff, delay)
+                    backoff = min(30, delay * 2)
+            if now + delay < retry_until:
+                if rate_limited:
+                    print(f"{phase}: GitHub API throttled; retrying in {delay:.0f}s", flush=True)
+                time.sleep(delay)
+                if time.monotonic() < retry_until:
+                    continue
+            if rate_limited:
+                raise WorkerReadThrottled(f"{phase}: GitHub cooldown ({delay:.0f}s) exceeds the remaining "
+                                          f"read budget ({max(0, retry_until - now):.0f}s)") from error
+            raise TimeoutError(f"{phase}: worker metadata did not recover within the retry budget") from error
+        if deadline != float("inf") and time.monotonic() >= deadline:
+            raise TimeoutError(f"{phase}: phase deadline exceeded")
+        return result
+
+
+def observe_handoff(r, t, pool, rev, *, assignment_deadline):
+    parent_meta(t)
+    meta = child_meta(r, t, pool, rev)
+    if meta["status"] == "completed":
+        return None, True
+    job, _ = observe(r, t, pool)
+    if assignment_pending(job) and time.monotonic() < assignment_deadline:
+        raise WorkerIdentityPending("runner assignment is not yet settled")
+    return job, False
+
+
+def request_cancellation(r, verify, deadline, *, confirming=False):
+    """Retry only after rechecking the exact child; return it if already terminal."""
+    rate_backoff = 0
+    for attempt in range(3):
+        try:
+            with admission_window(deadline):
+                api(f"/actions/runs/{r}/cancel", {})
+            return None
+        except OSError as error:
+            delay = 2
+            if isinstance(error, urllib.error.HTTPError):
+                try:
+                    # The caller will verify completion after a conflict.
+                    if error.code == 409 and confirming:
+                        return None
+                    hint = confirmed_rate_limit_hint(error)
+                    if hint is not None:
+                        delay, rate_backoff = rate_limit_pause(hint, rate_backoff)
+                    elif error.code not in (408, 409) and error.code < 500:
+                        raise
+                finally:
+                    error.close()
+            if time.monotonic() + delay >= deadline:
+                raise
+            time.sleep(delay)
+            meta = read_worker(f"rechecking worker {r} after cancellation request", verify, deadline=deadline)
+            if meta["status"] == "completed":
+                return meta
+            check(meta["status"] in ("queued", "pending", "requested", "waiting", "in_progress"),
+                  "worker has an unexpected status")
+            if attempt == 2:
+                raise
+
+
+def withdraw(r, t, pool, rev, deadline):
+    # Only used before publishing any grant. If GitHub assigns the runner
+    # between the final read and cancellation, that runner cannot run PR code.
+    deadline = min(deadline, time.monotonic() + HANDOFF_SECONDS)
+    check(time.monotonic() < deadline, "worker withdrawal deadline exceeded")
+    verify = partial(child_meta, r, t, pool, rev)
+    meta = request_cancellation(r, verify, deadline, confirming=True)
+    for poll in range(HANDOFF_POLLS):
+        if meta is None:
+            if time.monotonic() >= deadline:
+                break
+            meta = read_worker(f"confirming worker {r} cancellation", verify, deadline=deadline)
+        if meta["status"] == "completed":
+            return
+        if poll + 1 == HANDOFF_POLLS or time.monotonic() + HANDOFF_POLL_SECONDS >= deadline:
+            break
+        time.sleep(HANDOFF_POLL_SECONDS)
+        meta = None
+    raise ValueError("worker termination not confirmed; replacement not dispatched")
+
+
+def wait_for_assignment(r, t, pool, rev, first, deadline):
+    """Grant an assigned worker, or withdraw an ungranted reservation before replacement."""
+    exact = pool == "idc" or "scale_set" in t
+    candidate_deadline = min(deadline, time.monotonic() + (POOL_WAIT_SECONDS if exact else SHARED_WAIT_SECONDS))
+    job, _ = first
+    cache = {}
+    while True:
+        if job is not None and job["status"] == "in_progress" and assigned(job, pool):
+            return True
+        remaining = candidate_deadline - time.monotonic()
+        if remaining <= 0 or (job is not None and job["status"] == "completed"):
+            break
+        time.sleep(min(15 if exact else 30, remaining))
+        if time.monotonic() >= candidate_deadline:
+            break
+        try:
+            job, _ = read_worker(f"{pool} reservation {r}", partial(observe, cache=cache), r, t, pool,
+                                 deadline=candidate_deadline)
+        except WorkerReadThrottled:
+            raise
+        except TimeoutError:
+            break  # Reconcile against the exact reservation before deciding on withdrawal.
+
+    # Reconcile an assignment crossing the deadline before cancelling the run.
+    handoff_deadline = min(deadline, time.monotonic() + HANDOFF_SECONDS)
+    assignment_deadline = min(handoff_deadline, time.monotonic() + FIRST_POOL_ASSIGNMENT_GRACE)
+    handoff = partial(observe_handoff, assignment_deadline=assignment_deadline)
+    job, ended = read_worker(f"{pool} worker {r} handoff", handoff, r, t, pool, rev,
+                            deadline=handoff_deadline)
+    if not ended:
+        if job is not None and job["status"] == "in_progress" and assigned(job, pool):
+            return True
+        withdraw(r, t, pool, rev, handoff_deadline)
+    return False
+
+
+def select_worker(t, label, deadline):
+    """At most one replacement snapshot and one final shared reservation."""
+    for reservation in range(3):
+        pool = "idc" if label == capacity.SHANGHAI else "cs"
+        t.pop("scale_set", None)
+        if label in FIRST_CS_POOLS:
+            t["scale_set"] = label
+        r, rev, nonce, first = reserve(t, pool, deadline)
+        if wait_for_assignment(r, t, pool, rev, first, deadline):
+            return r, nonce, pool
+        if label == capacity.LABEL:
+            break
+        if reservation == 0:
+            receipt = capacity.snapshot(capacity.capacity_configs(os.environ), placement=True, exclude=(label,))
+            replacement = capacity.recovery_label(receipt, t["parent"], label, t["group"])
+        else:
+            replacement = capacity.LABEL
+        print(f"Group {t['group']}: {label} ended without admission; requesting {replacement}", flush=True)
+        label = replacement
+    raise TimeoutError(f"Coverage group {t['group']} could not acquire a runner within its queue budget")
+
+
+def choose():
+    deadline = time.monotonic() + SELECTOR_RESERVATION_SECONDS
+    attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+    check(0 < attempt < 1_000_000, "invalid parent attempt")
+    t = dict(parent=int(os.environ["GITHUB_RUN_ID"]), attempt=attempt, group=int(os.environ["GROUP"]),
+             head=os.environ["HEAD"], source=os.environ["SOURCE"], pr=int(os.environ["PR"]), title_version=2)
+    check(t["group"] in (0, 1) and re.fullmatch("[a-f0-9]{40}", t["head"]), "invalid input")
+    parent_meta(t, deadline=deadline)
+    label = capacity.LABEL
+    if attempt > 1:
+        require_previous_grants_terminal(t)
+    else:
+        label = os.environ["COVERAGE_INITIAL_LABEL"]
+        check(label in FIRST_CS_POOLS or label == capacity.LABEL or (label == capacity.SHANGHAI and t["group"] == 1),
+              "invalid initial Coverage placement")
+        captured = int(os.environ.get("COVERAGE_PLACEMENT_CAPTURED_AT", "0"))
+        now = time.time()
+        if label != capacity.LABEL and not now - FIRST_POOL_MAX_AGE <= captured <= now:
+            receipt = capacity.snapshot(capacity.capacity_configs(os.environ), placement=True)
+            label = capacity.placement_labels(receipt, t["parent"])[t["group"]]
+    r, nonce, pool = select_worker(t, label, deadline)
+    # Grant is immutable and costs no extra control token on the worker. Until
+    # this point neither pool has been authorized to check out or run PR code.
+    parent_meta(t, deadline=deadline)
+    check(time.monotonic() < deadline, "selection deadline exceeded before publishing a grant")
+    Path(os.environ["RUNNER_TEMP"], "grant.json").write_text(json.dumps(
+        dict(ticket=t, child=r, pool=pool, nonce=nonce)))
+    output(child=r, pool=pool, scale_set=t.get("scale_set", ""))
+
+
+def artifact(parent, name, filename):
+    data = one(f"/actions/runs/{parent}/artifacts?" + urlencode(dict(name=name, per_page=2)))
+    items = data["artifacts"]
+    if not items:
+        return None
+    check(len(items) == 1 and items[0]["name"] == name and not items[0]["expired"]
+          and items[0]["size_in_bytes"] < 65536, "ambiguous or invalid control artifact")
+    try:
+        api(f"/actions/artifacts/{int(items[0]['id'])}/zip")
+    except urllib.error.HTTPError as e:
+        if e.code != 302:
+            raise
+        url = e.headers["Location"]
+        e.close()
+    else:
+        raise ValueError("unexpected artifact response")
+    check(urlsplit(url).scheme == "https", "unsafe download")
+    # Fresh request with NO authorization header; do not print the signed URL.
+    with urllib.request.urlopen(url, timeout=min(30, admission_remaining())) as res:
+        admission_remaining()
+        raw = res.read(65537)
+        admission_remaining()
+    check(len(raw) <= 65536, "control artifact too large")
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        check(z.namelist() == [filename] and z.getinfo(filename).file_size <= 32768,
+              "invalid control artifact payload")
+        return json.loads(z.read(filename))
+
+
+def metadata_read_retry(error):
+    if isinstance(error, WorkerIdentityPending):
+        return PARENT_POLL_SECONDS, False
+    if isinstance(error, urllib.error.HTTPError):
+        try:
+            hint = confirmed_rate_limit_hint(error)
+            if hint is not None:
+                return hint, True
+            if error.code == 404:
+                return PARENT_POLL_SECONDS, False
+            return parent_retry_delay(error), False
+        finally:
+            error.close()
+    return parent_retry_delay(error), False
+
+
+def admission_artifact(t, name, filename):
+    """Allow briefly lagging artifact metadata without accepting a partial grant."""
+    deadline = time.monotonic() + min(ADMISSION_ARTIFACT_WINDOW_SECONDS, admission_remaining())
+    for poll in range(ADMISSION_ARTIFACT_POLLS):
+        try:
+            return required_admission_read(artifact, t["parent"], name, filename)
+        except OSError as error:
+            delay, _ = metadata_read_retry(error)
+            delay = delay or RATE_LIMIT_FALLBACK_SECONDS
+            if poll + 1 == ADMISSION_ARTIFACT_POLLS or time.monotonic() + delay > deadline:
+                raise ValueError("parent admission artifact read unavailable; no PR code executed") from None
+            time.sleep(delay)
+            admission_remaining()
+            parent_meta(t)
+
+
+def check_grant_selector(t):
+    """Stop only for a definitively failed selector of the exact parent attempt and group."""
+    try:
+        selector = selector_job(t, include_not_granted=True)
+    except OSError as error:
+        # A 403 on this optional lookup can be a secondary rate limit even
+        # without Retry-After or a zero remaining count. Do not let it abort
+        # admission, or keep using the same token during the cooldown. The
+        # mandatory selector check after the grant still fails closed.
+        cooldown = isinstance(error, urllib.error.HTTPError) and error.code in (403, 429)
+        try:
+            delay, _ = metadata_read_retry(error)
+        except urllib.error.HTTPError:
+            error.close()
+            delay = 0 if cooldown else GRANT_SELECTOR_POLL_SECONDS
+        return delay, cooldown
+    except (AttributeError, KeyError, TypeError, ValueError):
+        # Malformed or ambiguous metadata from a diagnostic probe is not
+        # evidence that this group failed. Required checks still reject it.
+        return GRANT_SELECTOR_POLL_SECONDS, False
+    if selector and selector.get("status") == "completed":
+        conclusion = selector.get("conclusion")
+        if conclusion in ("failure", "cancelled", "timed_out", "skipped", "action_required", "startup_failure", "stale"):
+            raise ValueError(f"parent {t['parent']} attempt {t['attempt']} group {t['group']} "
+                             f"selector completed ({conclusion}) before worker admission; no PR code executed")
+    return GRANT_SELECTOR_POLL_SECONDS, False
+
+
+def worker_attempt(r, cache=None):
+    path = f"/actions/runs/{r}/attempts/1"
+    return one(path) if cache is None else api(path, cache=cache)[0]
+
+
+def read_previous_grant(r):
+    """Read and verify the worker's first attempt, which owns the grant."""
+    m = worker_attempt(r)
+    check(is_worker_run(r, m), "unrecognized previous grant; no redispatch")
+    return m, identity_title(r, m)
+
+
+def require_previous_grants_terminal(t):
+    deadline = time.monotonic() + PARENT_POLLS * PARENT_POLL_SECONDS
+    page = 1
+    while True:
+        path = f"/actions/runs/{t['parent']}/artifacts?per_page=100&page={page}"
+        batch = read_worker("previous grant artifacts", one, path, deadline=deadline)["artifacts"]
+        for item in batch:
+            found = re.fullmatch(r"coverage-admit-([1-9][0-9]*)", item["name"])
+            if not found:
+                continue
+            r = int(found[1])
+            m, canonical = read_worker(f"previous grant worker {r}", read_previous_grant, r, deadline=deadline)
+            fields = re.fullmatch(r"Coverage standby / ([1-9][0-9]*)/([1-9][0-9]*)/([01])/"
+                                  r"([0-9a-f]{40})/(cs|idc)/[0-9a-f]{64}", canonical)
+            check(fields and fields[1] == str(t["parent"]) and fields[4] == t["head"],
+                  "unrecognized previous grant; no redispatch")
+            if fields[3] == str(t["group"]):
+                check(m["status"] == "completed", "previously granted group still active; no redispatch")
+        if len(batch) < 100:
+            return
+        page += 1
+
+
+def proof_name(t):
+    if t["attempt"] == 1:
+        return f"real-pr-snapshot-{t['parent']}-attempt-1"
+    return f"real-pr-retry-{t['parent']}-attempt-{t['attempt']}-group-{t['group']}"
+
+
+def wait_for_grant(t, r, pool):
+    """Keep the exact worker alive through reconciliation, without reading a grant early."""
+    with admission_window() as window:
+        _wait_for_grant(t, r, pool, window)
+
+
+def _wait_for_grant(t, r, pool, window):
+    # The worker can start before the selector sees the dispatch response.
+    # Spending time on identity reconciliation reduces the remaining grant wait.
+    deadline = window.deadline
+    identify = partial(reconcile_child_meta, r, t, pool, t["revision"], wait_for_display_title=True)
+    verified = False
+    next_liveness_check = 0
+    while time.monotonic() < deadline:
+        # The grant may arrive between liveness checks. Final admission
+        # revalidates the parent and selector before any PR checkout.
+        check_liveness = time.monotonic() >= next_liveness_check
+        if check_liveness:
+            parent_meta(t)
+        if time.monotonic() >= deadline:
+            break
+        if not verified:
+            try:
+                # An unindexed worker goes through the selector liveness check below.
+                read_worker(f"worker {r} identity", required_admission_read, identify,
+                            deadline=deadline, retry_pending=False)
+            except WorkerIdentityPending:
+                pass
+            else:
+                verified = True
+                parent_meta(t)
+        if verified and time.monotonic() < deadline:
+            g = admission_artifact(t, f"coverage-admit-{r}", "grant.json")
+            if g is not None and time.monotonic() < deadline:
+                check(g["child"] == r and g["ticket"] == t and g["pool"] == pool
+                      and digest(g["nonce"]) == t["key"], "grant mismatch")
+                return
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        interval = GRANT_POLL_SECONDS if verified else WORKER_METADATA_POLL_SECONDS
+        if check_liveness:
+            delay, cooldown = check_grant_selector(t)
+            if cooldown:
+                interval = delay = max(interval, window.rate_backoff(delay))
+                print(f"worker {r}: selector lookup returned 403/429; pausing admission reads", flush=True)
+            else:
+                window.backoff = 0
+            now = time.monotonic()
+            next_liveness_check = now + min(max(delay, GRANT_SELECTOR_POLL_SECONDS), deadline - now)
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(interval, remaining))
+    reason = "no grant" if verified else "worker identity is unavailable"
+    raise ValueError(f"{reason}; no PR code executed")
+
+
+def admit():
+    t = json.loads(os.environ["TICKET"])
+    group, source, head, pool = int(os.environ["GROUP"]), os.environ["SOURCE"], os.environ["HEAD"], os.environ["POOL"]
+    r = int(os.environ["GITHUB_RUN_ID"])
+    check(os.environ["GITHUB_RUN_ATTEMPT"] == "1" and group == t["group"] and group in (0, 1)
+          and head == t["head"] and source == t["source"] and pool in POOLS
+          and type(t["attempt"]) is int and 0 < t["attempt"] < 1_000_000
+          and type(t["parent"]) is int and type(t["pr"]) is int and re.fullmatch("[a-f0-9]{64}", t["key"]),
+          "invalid worker ticket")
+    site, scale_set = t.get("site"), t.get("scale_set")
+    if scale_set is not None:
+        worker_labels(pool, site, scale_set)
+        check((os.environ.get("RUNNER_NAME") or "").startswith(f"{scale_set}-"),
+              "runner is outside requested CS pool")
+    if site is not None:
+        worker_labels(pool, site)
+        check((os.environ.get("RUNNER_NAME") or "").startswith(f"cs-{site}-"), "runner is outside requested CS site")
+    check(re.fullmatch("[a-f0-9]{40}", t["revision"]), "invalid dispatch revision")
+    with admission_window():
+        wait_for_grant(t, r, pool)
+        _finish_admission(t, source, head)
+
+
+def _finish_admission(t, source, head):
+    proof = admission_artifact(t, proof_name(t), "real-pr-authorization.json")
+    pr = required_admission_read(one, f"/pulls/{int(t['pr'])}")
+    # In-flight receipts from the old entrypoint retain their original
+    # eligibility. New receipts bind the exact base and allow Draft PRs
+    # independently of type labels.
+    schema = proof.get("schema", 1) if proof else None
+    base = proof.get("base_ref", "main" if schema == 1 else None) if proof else None
+    check(proof and schema in (1, 2) and proof["allowed"] == "true" and proof["verified_membership_http_status"] == 204
+          and int(proof["pr_number"]) == pr["number"] and proof["author"] == pr["user"]["login"]
+          and proof["head_repository"] == source == pr["head"]["repo"]["full_name"]
+          and proof["head_sha"] == head == pr["head"]["sha"] and pr["state"] == "open"
+          and not pr["head"]["repo"]["archived"]
+          and pr["base"]["repo"]["full_name"] == REPO
+          and pr["base"]["ref"] == base and base in RECEIPT_BASE_REFS
+          and (base == "main" or schema == 2)
+          and (schema == 2 or (not pr["draft"] and "kind/test-ci" in {v["name"] for v in pr["labels"]})),
+          "PR no longer matches authorization")
+    # The selector can fail while the parent run remains active. Check the
+    # exact selector again before the worker loads PR code.
+    parent_meta(t, require_selector=True)
+    admission_remaining()
+
+
+def revoke():
+    """Stop this selector's worker when selection, grant, or wait fails."""
+    temp = Path(os.environ["RUNNER_TEMP"])
+    path = temp / "grant.json"
+    granted = path.exists()
+    verify = child_meta
+    if not granted:
+        path = temp / "reservation.json"
+        if not path.exists():
+            return
+        verify = partial(reconcile_child_meta, wait_for_display_title=True)
+    receipt = json.loads(path.read_text())
+    t, child, pool = receipt["ticket"], receipt["child"], receipt["pool"]
+    selected = os.environ.get("CHILD")
+    expected = dict(parent=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                    group=int(os.environ["GROUP"]), pr=int(os.environ["PR"]),
+                    head=os.environ["HEAD"], source=os.environ["SOURCE"])
+    check(all(t.get(key) == value for key, value in expected.items())
+          and type(child) is int and child > 0 and (not selected or selected == str(child))
+          and isinstance(t.get("revision"), str) and re.fullmatch("[a-f0-9]{40}", t["revision"])
+          and pool in POOLS and digest(receipt["nonce"]) == t["key"], "invalid selector receipt")
+    # The exact dispatch ticket owns an ungranted reservation even if main moved.
+    revision = t["revision"] if granted else None
+    deadline = time.monotonic() + WORKER_READ_RECOVERY_SECONDS
+    verify = partial(verify, child, t, pool, revision)
+    meta = read_worker(f"revoking worker {child}", verify, deadline=deadline)
+    if meta["status"] != "completed":
+        check(meta["status"] in ("queued", "pending", "requested", "waiting", "in_progress"),
+              "worker has an unexpected status")
+        meta = request_cancellation(child, verify, deadline)
+    if meta is None:
+        print(f"cancellation requested for coverage worker {child}", flush=True)
+    else:
+        print(f"coverage worker {child} is already complete", flush=True)
+
+
+def run_url(r):
+    return f"https://github.com/{REPO}/actions/runs/{r}"
+
+
+def worker_progress(r, group, pool, *, cache=None):
+    t = {"group": group}
+    if scale_set := os.environ.get("COVERAGE_CS_SCALE_SET"):
+        t["scale_set"] = scale_set
+    target, _ = observe(r, t, pool, cache=cache)
+    if not target:
+        return "waiting for the worker job", run_url(r)
+    # Print only known phase text and canonical numeric URLs. Never relay output
+    # from PR code into the trusted hosted dispatcher.
+    url = f"{run_url(r)}/job/{int(target['id'])}"
+    runner = target.get("runner_name") or ""
+    site = None
+    if assigned(target, "cs"):
+        site = runner.split("-")[1].upper()
+    elif assigned(target, "idc"):
+        site = "Shanghai IDC"
+    ut_step = {
+        "cs": "Run coverage unit tests",
+        "idc": "Run the reviewed Coverage UT group, cold build allowed",
+    }[pool]
+    ut = next((s.get("status") for s in (target.get("steps") or []) if s.get("name") == ut_step), None)
+    if target.get("status") == "completed":
+        phase = "worker job finished"
+    elif ut == "completed":
+        phase = "UT step finished; collecting results"
+    elif ut == "in_progress":
+        phase = "Coverage UT running (setup and tests)"
+    elif site:
+        phase = "runner assigned; preparing Coverage UT"
+    else:
+        phase = "waiting for a runner"
+    return (f"{site}: {phase}" if site else phase), url
+
+
+def wait():
+    r = int(os.environ["CHILD"])
+    pool = os.environ["POOL"]
+    group = int(os.environ["GROUP"])
+    print(f"Group {group}: open worker for live UT logs — {run_url(r)}", flush=True)
+    next_progress_at = None
+    # Poll cheaply. Dispatch, authorization and handoff use separate reads.
+    cache = {}
+    while True:
+        m = read_worker(f"{pool} worker {r} result", worker_attempt, r, cache,
+                        rate_limit_budget=RESULT_RATE_LIMIT_RECOVERY_SECONDS)
+        check(m["id"] == r and m["run_attempt"] == 1, "selected worker attempt identity mismatch")
+        if m["status"] == "completed":
+            check(m["conclusion"] == "success", "selected coverage group did not pass")
+            print(f"Group {group}: Coverage UT passed — {run_url(r)}", flush=True)
+            return
+        now = time.monotonic()
+        if next_progress_at is None or now >= next_progress_at:
+            next_progress_at = now + PROGRESS_INTERVAL
+            try:
+                phase, url = worker_progress(r, group, pool, cache=cache)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                phase, url = "worker details temporarily unavailable; still waiting", run_url(r)
+            print(f"Group {group}: {phase} — {url}", flush=True)
+        time.sleep(30)
+
+
+if __name__ == "__main__":
+    check(os.environ["GITHUB_REPOSITORY"] == REPO, "unexpected caller repository")
+    {"choose": choose, "admit": admit, "wait": wait, "revoke": revoke}[sys.argv[1]]()

@@ -77,7 +77,9 @@ jobs:
       allowed: ${{ steps.entry.outputs.allowed }}
       head_sha: ${{ steps.entry.outputs.head_sha }}
       head_repository: ${{ steps.entry.outputs.head_repository }}
-      runner_labels: ${{ steps.placement.outputs.runner_labels }}
+      native_groups: ${{ github.run_attempt == 1 && (steps.placement.outputs.native || '[0,1]') || '[]' }}
+      recoverable_groups: ${{ github.run_attempt > 1 && '[{"group":0},{"group":1}]' || steps.placement.outputs.recoverable || '[]' }}
+      captured_at: ${{ steps.placement.outputs.captured_at || '0' }}
     steps:
       - name: Start the Coverage preflight budget
         run: echo "COVERAGE_PREFLIGHT_STARTED=$(date +%s)" >> "$GITHUB_ENV"
@@ -152,26 +154,49 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        group:
-        - 0
-        - 1
+        group: ${{ fromJSON(needs.check_coverage_eligibility.outputs.native_groups) }}
     needs: check_coverage_eligibility
-    if: needs.check_coverage_eligibility.outputs.allowed == 'true'
+    if: needs.check_coverage_eligibility.outputs.allowed == 'true' && needs.check_coverage_eligibility.outputs.native_groups != '[]'
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/coverage-worker.yaml
     with:
       group: ${{ matrix.group }}
       source: ${{ needs.check_coverage_eligibility.outputs.head_repository }}
       head: ${{ needs.check_coverage_eligibility.outputs.head_sha }}
       enable_4_2_dev: ${{ inputs.enable_4_2_dev }}
-      runner_label: >-
-        ${{ fromJSON(needs.check_coverage_eligibility.outputs.runner_labels ||
-        '["cs-node-cache-7c14g","cs-node-cache-7c14g"]')[matrix.group] }}
+    secrets: inherit
+  recoverable-coverage:
+    name: Route Coverage group ${{ matrix.group }}
+    needs: check_coverage_eligibility
+    if: needs.check_coverage_eligibility.outputs.allowed == 'true' && needs.check_coverage_eligibility.outputs.recoverable_groups != '[]'
+    permissions:
+      contents: read
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.check_coverage_eligibility.outputs.recoverable_groups) }}
+    uses: ./.github/workflows/coverage-queue-handoff.yaml
+    with:
+      group: ${{ matrix.group }}
+      source: ${{ needs.check_coverage_eligibility.outputs.head_repository }}
+      head: ${{ needs.check_coverage_eligibility.outputs.head_sha }}
+      enable_4_2_dev: ${{ inputs.enable_4_2_dev }}
+      runner_label: ${{ matrix.label || '' }}
+      captured_at: ${{ needs.check_coverage_eligibility.outputs.captured_at }}
     secrets: inherit
   merge-coverage-groups:
     needs:
     - check_coverage_eligibility
     - ut-coverage-linux-x86
-    if: ${{ needs.ut-coverage-linux-x86.result == 'success' }}
+    - recoverable-coverage
+    if: >-
+      !cancelled() && needs.check_coverage_eligibility.outputs.allowed == 'true' &&
+      (needs.ut-coverage-linux-x86.result == 'success' || needs.recoverable-coverage.result == 'success') &&
+      contains(fromJSON('["success","skipped"]'), needs.ut-coverage-linux-x86.result) &&
+      contains(fromJSON('["success","skipped"]'), needs.recoverable-coverage.result)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -234,7 +259,6 @@ jobs:
   coverage-final-status:
     needs:
     - check_coverage_eligibility
-    - ut-coverage-linux-x86
     - merge-coverage-groups
     if: ${{ always() && !cancelled() && needs.check_coverage_eligibility.outputs.allowed == 'true' }}
     runs-on: ubuntu-latest
@@ -243,10 +267,9 @@ jobs:
     steps:
     - id: result
       env:
-        GROUP_RESULT: ${{ needs.ut-coverage-linux-x86.result }}
         MERGE_RESULT: ${{ needs.merge-coverage-groups.result }}
       run: |
-        if [ "$GROUP_RESULT" = success ] && [ "$MERGE_RESULT" = success ]; then
+        if [ "$MERGE_RESULT" = success ]; then
           echo 'status=passed' >> "$GITHUB_OUTPUT"
         else
           echo 'status=failed' >> "$GITHUB_OUTPUT"

@@ -41,8 +41,8 @@ class CSS3CoverageTest(unittest.TestCase):
 
     def test_native_placement_and_pr_source_without_experiment_inputs(self):
         self.assertIn("steps.entry.outputs.allowed == 'true' && github.run_attempt == 1", ENTRY)
-        self.assertIn("\"cs-node-cache-7c14g\",\"cs-node-cache-7c14g\"", ENTRY)
-        self.assertIn("fromJSON(needs.check_coverage_eligibility.outputs.runner_labels ||", ENTRY)
+        self.assertIn("steps.placement.outputs.native || '[0,1]'", ENTRY)
+        self.assertIn("runner_label: {type: string, default: 'cs-node-cache-7c14g'}", WORKFLOW)
         self.assertNotIn("CS_COVERAGE_CAPACITY_KUBECONFIG", WORKFLOW)
         self.assertIn("source: ${{ needs.check_coverage_eligibility.outputs.head_repository }}", ENTRY)
         self.assertIn("repository: ${{ inputs.source }}", WORKFLOW)

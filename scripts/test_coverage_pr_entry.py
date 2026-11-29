@@ -202,12 +202,12 @@ class EntryTest(unittest.TestCase):
             self.assertEqual(route(CALLER, self.event, self.pr, 204, self.verify_fixture), {
                 "route":"cache", "allowed":"true", "head_sha":"a"*40, "head_repository":"example/matrixone"})
         wf = (ROOT/".github/workflows/coverage-ut.yaml").read_text()
-        self.assertIn("      max-parallel: 2\n      matrix:\n        group:\n        - 0\n        - 1\n", wf)
+        self.assertIn("steps.placement.outputs.native || '[0,1]'", wf)
+        self.assertIn("include: ${{ fromJSON(needs.check_coverage_eligibility.outputs.recoverable_groups) }}", wf)
         self.assertIn("uses: ./.github/workflows/coverage-worker.yaml", wf)
         worker = (ROOT/".github/workflows/coverage-worker.yaml").read_text()
-        self.assertIn("runs-on: ${{ github.run_attempt == 1 && inputs.runner_label || 'cs-node-cache-7c14g' }}", worker)
-        self.assertNotIn("inputs.ticket", worker)
-        self.assertNotIn("workflow_dispatch", worker)
+        self.assertIn("inputs.ticket == '' && inputs.runner_label == 'cs-node-cache-7c14g'", worker)
+        self.assertLess(worker.index("scripts.coverage_standby admit"), worker.index("Checkout MatrixOne source"))
 
     def test_actual_placement_guard(self):
         wf = (ROOT/".github/workflows/coverage-worker.yaml").read_text()

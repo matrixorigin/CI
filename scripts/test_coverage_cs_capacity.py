@@ -9,20 +9,20 @@ from unittest.mock import Mock, patch
 from scripts import coverage_cs_capacity as cap
 
 
-HOST = "mo-standard-1"
 PROFILE = "matrixone.cloud/profile"
 
 
 def site_reader(site, free, *, replicas=0, limit=None, minimum=0, runner_states=(),
-                runner_bound=0, pod_cpu="0", pod_mem="0", ready=True, cordoned=False, taints=()):
-    name = f"cs-{site}-nc-n1-pr-v1"
-    node = {"metadata": {"name": HOST, "labels": {"kubernetes.io/hostname": HOST, PROFILE: "cn.cloudsigma"}},
+                runner_bound=0, pod_cpu="0", pod_mem="0", ready=True, cordoned=False, taints=(), node_id=1):
+    name = f"cs-{site}-nc-n{node_id}-pr-v1"
+    host = f"mo-standard-{node_id}"
+    node = {"metadata": {"name": host, "labels": {"kubernetes.io/hostname": host, PROFILE: "cn.cloudsigma"}},
             "spec": {"taints": list(taints), "unschedulable": cordoned},
             "status": {"conditions": [{"type": k, "status": v} for k, v in
                                       {"Ready": "Unknown" if ready is None else str(ready), "DiskPressure": "False",
                                        "MemoryPressure": "False", "PIDPressure": "False"}.items()],
                        "allocatable": {"cpu": "16", "memory": "28Gi"}}}
-    template = {"nodeSelector": {"kubernetes.io/hostname": HOST, PROFILE: "cn.cloudsigma"},
+    template = {"nodeSelector": {"kubernetes.io/hostname": host, PROFILE: "cn.cloudsigma"},
                 "containers": [{"name": "runner", "resources": {"requests": {"cpu": "7", "memory": "12Gi"}}}],
                 "volumes": [{"name": "work", "ephemeral": {"volumeClaimTemplate": {
                     "spec": {"storageClassName": cap.WORK_CLASS, "resources": {"requests": {"storage": "80Gi"}}}}}}]}
@@ -42,7 +42,7 @@ def site_reader(site, free, *, replicas=0, limit=None, minimum=0, runner_states=
              "uid": runner_set["metadata"]["uid"], "controller": True}]},
          "status": state} for i, state in enumerate(runner_states)
     ]
-    drives = [{"metadata": {"labels": {"directpv.min.io/node": HOST, "directpv.min.io/tier": "ephemeral"}},
+    drives = [{"metadata": {"labels": {"directpv.min.io/node": host, "directpv.min.io/tier": "ephemeral"}},
                "status": {"status": "Ready", "freeCapacity": value * cap.GIB,
                           "topology": {"directpv.min.io/identity": "allowed"}}} for value in free]
     storage_class = {"metadata": {"name": cap.WORK_CLASS}, "provisioner": "directpv-min-io",
@@ -50,17 +50,17 @@ def site_reader(site, free, *, replicas=0, limit=None, minimum=0, runner_states=
                      "allowedTopologies": [{"matchLabelExpressions": [
                          {"key": "directpv.min.io/identity", "values": ["allowed"]}]}]}
     pods = [{"metadata": {"name": "unrelated", "namespace": "other"},
-           "spec": {"nodeName": HOST, "containers": [{"resources": {"requests": {"cpu": pod_cpu, "memory": pod_mem}}}]},
+           "spec": {"nodeName": host, "containers": [{"resources": {"requests": {"cpu": pod_cpu, "memory": pod_mem}}}]},
            "status": {"phase": "Running"}}]
     if runner_bound:
         pods = [{"metadata": {"name": f"{name}-runner-{i}", "namespace": "cicd",
                               "labels": {"actions-ephemeral-runner": "True"}},
-                 "spec": {"nodeName": HOST, "containers": template["containers"]},
+                 "spec": {"nodeName": host, "containers": template["containers"]},
                  "status": {"phase": "Running"}} for i in range(runner_bound)]
 
     def get(path, filters):
         if path == cap.PODS_PATH:
-            if filters.get("fieldSelector") != f"spec.nodeName={HOST},status.phase!=Succeeded,status.phase!=Failed":
+            if filters.get("fieldSelector") != f"spec.nodeName={host},status.phase!=Succeeded,status.phase!=Failed":
                 raise AssertionError("capacity read must be limited to a candidate node")
             return pods
         return {cap.NODES_PATH: [node], cap.ARS_PATH: [scale], cap.CLASSES_PATH: [storage_class],
@@ -93,7 +93,9 @@ class Capacity(unittest.TestCase):
     def test_online_capacity_can_skip_cold_inventory(self):
         ready = {"ready": True, "phase": "Running"}
         for name, minimum, states, available in (
-                ("two idle", 2, [ready, ready], 2),
+                ("two idle with ARC 0.14", 2, [ready, ready], 2),
+                ("two idle with ARC 0.15", 2, [{**ready, "phase": "Pending"}] * 2, 2),
+                ("not registered", 2, [{"ready": False, "phase": "Pending"}] * 2, 0),
                 ("reserved for existing jobs", 0, [ready, ready], 0),
                 ("job request without workflow job ID", 2, [ready, {**ready, "jobRequestId": 3}], 1)):
             with self.subTest(name=name):
@@ -243,11 +245,11 @@ class Capacity(unittest.TestCase):
         ruh = "cs-ruh-nc-n2-pr-v1"
         empty = {p: {"pool": p, "slots": 0, "pending": 0} for p in cap.POOLS}
         for name, pool, fields, other, expected in (
-                ("all exhausted", ruh, {}, None, [cap.SHANGHAI, cap.LABEL]),
+                ("all exhausted", ruh, {}, None, [cap.LABEL, cap.SHANGHAI]),
                 ("one CS slot", ruh, {"slots": 1}, None, [ruh, cap.SHANGHAI]),
                 ("one CS pool can cover both", ruh, {"slots": 2}, None, [ruh, ruh]),
                 ("pending job consumes slot", ruh, {"slots": 1, "pending": 1}, None,
-                 [cap.SHANGHAI, cap.LABEL]),
+                 [cap.LABEL, cap.SHANGHAI]),
                 ("missing pool", ruh, {"slots": 1}, "cs-jed-nc-n0-pr-v1", [ruh, cap.LABEL]),
                 ("unknown runner status", ruh, {"unverified": True}, None, [cap.LABEL, cap.LABEL])):
             with self.subTest(name=name):
@@ -304,6 +306,42 @@ class Capacity(unittest.TestCase):
         finally:
             release_idle.set()
             idle_finished.wait(1)
+
+    def test_failed_node_does_not_discard_a_peer_offer(self):
+        first = site_reader("jed", [160], node_id=1)
+        second = site_reader("jed", [0], node_id=2)
+        pod_reads = {node: Event() for node in (1, 2)}
+
+        def get(path, filters):
+            if path == cap.PODS_PATH:
+                node = 1 if "mo-standard-1" in filters["fieldSelector"] else 2
+                pod_reads[node].set()
+                if node == 2:
+                    raise OSError("pod inventory unavailable")
+                self.assertTrue(pod_reads[2].wait(1))
+                return first(path, filters)
+            rows = first(path, filters)
+            if path in (cap.NODES_PATH, cap.ARS_PATH, cap.ERS_PATH, cap.DRIVES_PATH):
+                return rows + second(path, filters)
+            return rows
+
+        row, = cap.collect_site("jed", get)
+        self.assertTrue(all(read.is_set() for read in pod_reads.values()))
+        self.assertEqual(cap.placement_labels({"pools": [row]}, 42), [row["pool"]] * 2)
+
+    def test_recovery_prefers_a_different_site_and_limits_shanghai(self):
+        unavailable = "cs-mty-nc-n1-pr-v1"
+        same_site = "cs-mty-nc-n0-pr-v1"
+        other_site = "cs-ruh-nc-n1-pr-v1"
+        rows = [{"pool": pool, "slots": 0, "pending": 0} for pool in cap.POOLS]
+        receipt = {"pools": rows}
+        self.assertEqual(cap.recovery_label(receipt, 42, unavailable, 0), cap.LABEL)
+        self.assertEqual(cap.recovery_label(receipt, 42, unavailable, 1), cap.SHANGHAI)
+        self.assertEqual(cap.recovery_label(receipt, 42, cap.SHANGHAI, 1), cap.LABEL)
+        self.assertEqual(cap.recovery_label({"pools": rows[:-1]}, 42, unavailable, 1), cap.LABEL)
+        for row in rows:
+            row["slots"] = {unavailable: 3, same_site: 2, other_site: 1}.get(row["pool"], 0)
+        self.assertEqual(cap.recovery_label(receipt, 42, unavailable, 1), other_site)
 
     def test_cli_reports_capacity_without_credentials(self):
         receipt = {"captured_at": 123, "pools": [{"pool": "cs-jed-nc-n1-pr-v1", "slots": 1, "pending": 0}]}

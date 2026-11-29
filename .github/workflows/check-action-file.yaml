@@ -24,6 +24,8 @@ on:
       - 'scripts/test_cs_s3_coverage.py'
       - 'scripts/coverage_cs_build_tools.sh'
       - 'scripts/test_coverage_cs_build_tools.py'
+      - 'scripts/coverage_standby.py'
+      - 'scripts/test_coverage_standby.py'
       - 'scripts/coverage_cs_capacity.py'
       - 'scripts/test_coverage_cs_capacity.py'
       - 'scripts/coverage_pr_entry.py'
@@ -135,7 +137,7 @@ jobs:
                    {key: .name, value: .sha}) | from_entries) == $expected'
       - name: Test Coverage worker placement and PR admission
         timeout-minutes: 3
-        run: python3 -m unittest scripts.test_cs_s3_coverage scripts.test_coverage_cs_build_tools scripts.test_coverage_pr_entry scripts.test_coverage_cs_capacity -v
+        run: python3 -m unittest scripts.test_cs_s3_coverage scripts.test_coverage_cs_build_tools scripts.test_coverage_pr_entry scripts.test_coverage_cs_capacity scripts.test_coverage_standby -v
       - name: Test Coverage UT failure display
         run: python3 -m unittest scripts.test_coverage_failure_display -v
       - name: Test TKE merge subject identity contract
