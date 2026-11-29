@@ -39,13 +39,16 @@ class CSS3CoverageTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0)
                 self.assertEqual(output.read_text(), f"allowed={str(allowed).lower()}\n")
 
-    def test_shared_pool_and_pr_source_without_experiment_inputs(self):
-        self.assertIn("runs-on: [matrixone-ut-coverage]", WORKFLOW)
+    def test_native_placement_and_pr_source_without_experiment_inputs(self):
+        self.assertIn("steps.entry.outputs.allowed == 'true' && github.run_attempt == 1", ENTRY)
+        self.assertIn("\"cs-node-cache-7c14g\",\"cs-node-cache-7c14g\"", ENTRY)
+        self.assertIn("fromJSON(needs.check_coverage_eligibility.outputs.runner_labels ||", ENTRY)
+        self.assertNotIn("CS_COVERAGE_CAPACITY_KUBECONFIG", WORKFLOW)
         self.assertIn("source: ${{ needs.check_coverage_eligibility.outputs.head_repository }}", ENTRY)
         self.assertIn("repository: ${{ inputs.source }}", WORKFLOW)
         self.assertIn("head: ${{ needs.check_coverage_eligibility.outputs.head_sha }}", ENTRY)
         self.assertIn("ref: ${{ inputs.head }}", WORKFLOW)
-        self.assertNotRegex(WORKFLOW, r"inputs\.(canary_\w+|runner_label)|weilu-runner-test|pulls/325\d+|minio-source")
+        self.assertNotRegex(WORKFLOW, r"inputs\.canary_\w+|weilu-runner-test|pulls/325\d+|minio-source")
         consumer = WORKFLOW
         self.assertNotRegex(consumer, r"secrets\.TEST_S3FS_(ALIYUN|QCLOUD)")
         self.assertIn("COVERAGE_UT_PACKAGE_PARALLELISM: '7'", WORKFLOW)

@@ -6,6 +6,7 @@ on:
       source: {type: string, required: true}
       head: {type: string, required: true}
       enable_4_2_dev: {type: boolean, default: false}
+      runner_label: {type: string, required: true}
     secrets:
       TOKEN_ACTION: {required: false}
       CS_COVERAGE_CACHE_READ_TOKEN: {required: false}
@@ -28,7 +29,7 @@ jobs:
       ((github.event.pull_request.base.ref == 'main' && github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/main') ||
       (inputs.enable_4_2_dev && github.event.pull_request.base.ref == '4.2-dev' &&
       contains(fromJSON('["matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/main","matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/4.2-dev"]'), github.workflow_ref)))
-    runs-on: [matrixone-ut-coverage]
+    runs-on: ${{ github.run_attempt == 1 && inputs.runner_label || 'cs-node-cache-7c14g' }}
     environment: ci
     timeout-minutes: 320
     steps:
@@ -50,9 +51,11 @@ jobs:
       shell: bash
       env:
         ACTUAL_RUNNER: ${{ runner.name }}
+        REQUESTED_POOL: ${{ github.run_attempt == 1 && inputs.runner_label || 'cs-node-cache-7c14g' }}
       run: |
         set -euo pipefail
         if [[ "$ACTUAL_RUNNER" =~ ^amd64-mo-shanghai-ut-safe-[a-z0-9]+-runner-[a-z0-9]+$ ]]; then
+          [[ "$REQUESTED_POOL" == amd64-mo-shanghai-ut-safe ]]
           [[ "$(uname -m)" == x86_64 && "$(id -u)" != 0 ]]
           for path in /var/run/secrets/kubernetes.io/serviceaccount/token /var/run/docker.sock /run/containerd/containerd.sock; do
             if [[ -e "$path" || -L "$path" ]]; then
@@ -69,6 +72,7 @@ jobs:
         else
           [[ "$ACTUAL_RUNNER" =~ ^cs-(mty|jed|ruh|mnl2)-nc-n([012])-pr-v1-[a-z0-9]+-runner-[a-z0-9]+$ ]]
           site=${BASH_REMATCH[1]} node=${BASH_REMATCH[2]}
+          [[ "$REQUESTED_POOL" == cs-node-cache-7c14g || "$REQUESTED_POOL" == "cs-$site-nc-n$node-pr-v1" ]]
           [[ "$site:$node" != mty:2 && "$site" == "${CS_CACHE_ENV:-}" ]]
           [[ "mo-standard-$node" == "${CS_CACHE_NODE:-}" && "$CS_CACHE_NODE" == "${CS_CACHE_EXPECTED_NODE:-}" ]]
         fi

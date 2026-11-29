@@ -78,6 +78,8 @@ class Capacity(unittest.TestCase):
             {"pool": "cs-mnl2-nc-n1-pr-v1", "slots": 1, "pending": 0},
             {"pool": "cs-ruh-nc-n1-pr-v1", "slots": 1, "pending": 0},
         ])
+        self.assertCountEqual(cap.placement_labels(receipt, 42),
+                              ["cs-mnl2-nc-n1-pr-v1", "cs-ruh-nc-n1-pr-v1"])
         row, = cap.collect_site("jed", site_reader("jed", [63, 73]))
         self.assertEqual(row["slots"], 0)
 
@@ -176,6 +178,45 @@ class Capacity(unittest.TestCase):
             receipt = cap.snapshot(inventory, reader=fixture_reader)
         self.assertLess(time.monotonic() - start, 12)
         self.assertEqual(receipt["pools"], [{"pool": "cs-jed-nc-n1-pr-v1", "slots": 1, "pending": 0}])
+        self.assertEqual(cap.placement_labels(receipt, 42), ["cs-jed-nc-n1-pr-v1", cap.LABEL])
+
+    def test_overflow_requires_capacity_evidence_for_each_pool(self):
+        ruh = "cs-ruh-nc-n2-pr-v1"
+        empty = {p: {"pool": p, "slots": 0, "pending": 0} for p in cap.POOLS}
+        for name, pool, fields, other, expected in (
+                ("all exhausted", ruh, {}, None, [cap.SHANGHAI, cap.LABEL]),
+                ("one CS slot", ruh, {"slots": 1}, None, [ruh, cap.SHANGHAI]),
+                ("one CS pool can cover both", ruh, {"slots": 2}, None, [ruh, ruh]),
+                ("pending job consumes slot", ruh, {"slots": 1, "pending": 1}, None,
+                 [cap.SHANGHAI, cap.LABEL]),
+                ("missing pool", ruh, {"slots": 1}, "cs-jed-nc-n0-pr-v1", [ruh, cap.LABEL]),
+                ("unknown runner status", ruh, {"unverified": True}, None, [cap.LABEL, cap.LABEL])):
+            with self.subTest(name=name):
+                rows = list(({**row, **fields} if p == pool else row) for p, row in empty.items() if p != other)
+                self.assertEqual(cap.placement_labels({"pools": rows}, 42), expected)
+
+    def test_bound_runner_slot_is_available_only_with_idle_arc_status(self):
+        base = site_reader("jed", [0], limit=1, runner_bound=True)
+        for name, state, expected, uncertain in (
+                ("registered idle", {"ready": True, "phase": "Running"}, 1, False),
+                ("running a job", {"ready": True, "phase": "Running", "jobId": "assigned"}, 0, False),
+                ("not registered", {"ready": False, "phase": "Pending"}, 0, True),
+                ("missing runner read", None, 0, True)):
+            with self.subTest(name=name):
+                def get(path, filters):
+                    if path == cap.RUNNERS_PATH:
+                        if state is None:
+                            raise OSError("unavailable")
+                        return [{"metadata": {"uid": "runner-id"}, "status": state}]
+                    rows = base(path, filters)
+                    if path == cap.PODS_PATH:
+                        rows[0]["metadata"]["ownerReferences"] = [
+                            {"kind": "EphemeralRunner", "uid": "runner-id", "controller": True}]
+                    return rows
+
+                row, = cap.collect_site("jed", get)
+                self.assertEqual(cap.net_slots(row), expected)
+                self.assertEqual(row.get("unverified", False), uncertain)
 
     def test_cli_reports_capacity_without_credentials(self):
         receipt = {"captured_at": 123, "pools": [{"pool": "cs-jed-nc-n1-pr-v1", "slots": 1, "pending": 0}]}

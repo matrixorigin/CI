@@ -25,6 +25,11 @@ on:
         description: "Terminal UT coverage producer status"
         value: ${{ jobs['coverage-final-status'].outputs.status || jobs.legacy.outputs.coverage_status }}
     secrets:
+      CS_COVERAGE_CAPACITY_READ: {required: false}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_JED: {required: false}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2: {required: false}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_MTY: {required: false}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_RUH: {required: false}
       CS_COVERAGE_CACHE_READ_TOKEN:
         required: false
       TEST_S3FS_ALIYUN:
@@ -72,13 +77,18 @@ jobs:
       allowed: ${{ steps.entry.outputs.allowed }}
       head_sha: ${{ steps.entry.outputs.head_sha }}
       head_repository: ${{ steps.entry.outputs.head_repository }}
+      runner_labels: ${{ steps.placement.outputs.runner_labels }}
     steps:
+      - name: Start the Coverage preflight budget
+        run: echo "COVERAGE_PREFLIGHT_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           repository: matrixorigin/CI
           ref: ${{ job.workflow_sha }}
           path: entry
-          sparse-checkout: scripts/coverage_pr_entry.py
+          sparse-checkout: |
+            scripts/coverage_pr_entry.py
+            scripts/coverage_cs_capacity.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
@@ -104,6 +114,21 @@ jobs:
           name: real-pr-snapshot-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/real-pr-authorization.json
           if-no-files-found: error
+      - id: placement
+        name: Select Coverage runners using verified CS capacity
+        if: steps.entry.outputs.allowed == 'true' && github.run_attempt == 1
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CS_COVERAGE_CAPACITY_READ: ${{ secrets.CS_COVERAGE_CAPACITY_READ }}
+          CS_COVERAGE_CAPACITY_KUBECONFIG_JED: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_JED }}
+          CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2 }}
+          CS_COVERAGE_CAPACITY_KUBECONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
+          CS_COVERAGE_CAPACITY_KUBECONFIG_RUH: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
+        run: |
+          if (( $(date +%s) - COVERAGE_PREFLIGHT_STARTED < 240 )); then
+            python3 -I entry/scripts/coverage_cs_capacity.py --placement
+          fi
   # For PRs outside the tested trust/base scope, keep the pre-cutover CI path.
   legacy:
     needs: check_coverage_eligibility
@@ -138,6 +163,9 @@ jobs:
       source: ${{ needs.check_coverage_eligibility.outputs.head_repository }}
       head: ${{ needs.check_coverage_eligibility.outputs.head_sha }}
       enable_4_2_dev: ${{ inputs.enable_4_2_dev }}
+      runner_label: >-
+        ${{ fromJSON(needs.check_coverage_eligibility.outputs.runner_labels ||
+        '["cs-node-cache-7c14g","cs-node-cache-7c14g"]')[matrix.group] }}
     secrets: inherit
   merge-coverage-groups:
     needs:

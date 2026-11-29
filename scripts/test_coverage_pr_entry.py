@@ -205,7 +205,7 @@ class EntryTest(unittest.TestCase):
         self.assertIn("      max-parallel: 2\n      matrix:\n        group:\n        - 0\n        - 1\n", wf)
         self.assertIn("uses: ./.github/workflows/coverage-worker.yaml", wf)
         worker = (ROOT/".github/workflows/coverage-worker.yaml").read_text()
-        self.assertIn("runs-on: [matrixone-ut-coverage]", worker)
+        self.assertIn("runs-on: ${{ github.run_attempt == 1 && inputs.runner_label || 'cs-node-cache-7c14g' }}", worker)
         self.assertNotIn("inputs.ticket", worker)
         self.assertNotIn("workflow_dispatch", worker)
 
@@ -213,17 +213,20 @@ class EntryTest(unittest.TestCase):
         wf = (ROOT/".github/workflows/coverage-worker.yaml").read_text()
         block = wf.split("    - id: reader\n",1)[1].split("\n    - ",1)[0]
         script = textwrap.dedent(block.split("      run: |\n",1)[1])
-        for site, n, actual, expected, pool, ok in (
-                ("mty",0,0,0,"mty",True), ("ruh",2,2,2,"ruh",True),
-                ("mnl2",1,1,1,"mnl2",True), ("jed",0,0,0,"jed",True),
-                ("mty",2,2,2,"mty",False), ("jed",0,0,0,"ruh",False),
-                ("jed",0,1,1,"jed",False), ("jed",0,0,1,"jed",False),
-                ("other",1,1,1,"other",False)):
+        shared = "cs-node-cache-7c14g"
+        for site, n, actual, expected, pool, label, ok in (
+                ("mty",0,0,0,"mty",shared,True), ("ruh",2,2,2,"ruh","cs-ruh-nc-n2-pr-v1",True),
+                ("mnl2",1,1,1,"mnl2",shared,True), ("jed",0,0,0,"jed","cs-jed-nc-n0-pr-v1",True),
+                ("ruh",2,2,2,"ruh","cs-jed-nc-n0-pr-v1",False),
+                ("mty",2,2,2,"mty",shared,False), ("jed",0,0,0,"ruh",shared,False),
+                ("jed",0,1,1,"jed",shared,False), ("jed",0,0,1,"jed",shared,False),
+                ("other",1,1,1,"other",shared,False)):
             with self.subTest(site=site, n=n, actual=actual, expected=expected, pool=pool), tempfile.TemporaryDirectory() as tmp:
                 out = Path(tmp)/"output"
                 env = dict(PATH=os.environ["PATH"], ACTUAL_RUNNER=f"cs-{pool}-nc-n{n}-pr-v1-abc-runner-def",
                            CS_CACHE_ENV=site, CS_CACHE_NODE=f"mo-standard-{actual}",
-                           CS_CACHE_EXPECTED_NODE=f"mo-standard-{expected}", GITHUB_OUTPUT=str(out))
+                           CS_CACHE_EXPECTED_NODE=f"mo-standard-{expected}", GITHUB_OUTPUT=str(out),
+                           REQUESTED_POOL=label)
                 self.assertEqual(subprocess.run(["bash","-c",script],env=env).returncode == 0, ok)
                 self.assertEqual(out.read_text() if out.exists() else "", f"site={site}\n" if ok else "")
 
@@ -255,11 +258,13 @@ class EntryTest(unittest.TestCase):
                 "GITHUB_OUTPUT": str(output),
                 "GITHUB_WORKSPACE": str(directory),
                 "ACTUAL_RUNNER": "amd64-mo-shanghai-ut-safe-abc-runner-def",
+                "REQUESTED_POOL": "amd64-mo-shanghai-ut-safe",
                 "TEST_ARCH": "x86_64", "TEST_UID": "1001",
                 "TEST_FREE_KB": "62914560", "TEST_SUDO_EXIT": "1",
             }
             for label, extra, allowed in (
                     ("isolated", {}, True),
+                    ("CS queue", {"REQUESTED_POOL": "cs-node-cache-7c14g"}, False),
                     ("different Shanghai pool", {"ACTUAL_RUNNER": "amd64-mo-shanghai-8c16g-abc-runner-def"}, False),
                     ("root", {"TEST_UID": "0"}, False),
                     ("wrong architecture", {"TEST_ARCH": "aarch64"}, False),

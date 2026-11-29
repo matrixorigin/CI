@@ -1,31 +1,43 @@
 """Read bounded, non-secret CS placement offers using a dedicated read-only identity."""
 
+import base64
+from contextlib import ExitStack, suppress
+import hashlib
 import http.client
 import json
 import multiprocessing
+from multiprocessing.connection import wait
 import os
 import re
+import signal
 import ssl
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from decimal import Decimal, ROUND_CEILING
+from functools import cache
 from urllib.parse import urlencode, urlsplit
 
 SITES = ("mty", "jed", "mnl2", "ruh")
 POOLS = frozenset(f"cs-{site}-nc-n{node}-pr-v1" for site in SITES
                   for node in range(3) if (site, node) != ("mty", 2))
 LABEL = "cs-node-cache-7c14g"
+SHANGHAI = "amd64-mo-shanghai-ut-safe"
 WORK_CLASS = "directpv-min-io-ephemeral"
 GIB = 1024 ** 3
 MAX_BUCKET = 128
 MAX_PAGE_BYTES = 8 * 1024 * 1024
 SNAPSHOT_SECONDS = 15
+MAX_KUBECONFIG_BYTES = 64 * 1024
+KUBECONFIG_PARSE_SECONDS = 5
 ARC_API = "actions.github.com/v1alpha1"
 ARC_NAMESPACE = "cicd"
 ARC_PATH = f"/apis/{ARC_API}/namespaces/{ARC_NAMESPACE}"
 ARS_PATH = f"{ARC_PATH}/autoscalingrunnersets"
 ERS_PATH = f"{ARC_PATH}/ephemeralrunnersets"
+RUNNERS_PATH = f"{ARC_PATH}/ephemeralrunners"
 DRIVES_PATH = "/apis/directpv.min.io/v1beta1/directpvdrives"
 CLASSES_PATH = "/apis/storage.k8s.io/v1/storageclasses"
 NODES_PATH = "/api/v1/nodes"
@@ -104,7 +116,7 @@ def runner_set(ars, ephemeral_sets):
     return None
 
 
-def pool_offer(ars, node, drives, active_pods, ephemeral_sets):
+def pool_offer(ars, node, drives, active_pods, ephemeral_sets, runners):
     metadata, spec, status = ars["metadata"], ars["spec"], ars["status"]
     pool = metadata["name"]
     host = node["metadata"]["name"]
@@ -148,14 +160,29 @@ def pool_offer(ars, node, drives, active_pods, ephemeral_sets):
     # ARC derives pod names from the owned set. Bound pods already consume the
     # node's resources, so only the remaining desired replicas claim new slots.
     prefix = active_set["metadata"]["name"] + "-runner-"
-    bound = sum(p["namespace"] == ARC_NAMESPACE and p["name"].startswith(prefix)
-                and p.get("labels", {}).get("actions-ephemeral-runner") == "True"
-                for p in (pod["metadata"] for pod in active_pods))
-    pending = max(0, replicas - bound)
+    bound = [p for p in (pod["metadata"] for pod in active_pods)
+             if p["namespace"] == ARC_NAMESPACE and p["name"].startswith(prefix)
+             and p.get("labels", {}).get("actions-ephemeral-runner") == "True"]
+    pending = max(0, replicas - len(bound))
     slots = max(0, min(free_cpu // cpu, free_mem // mem, disk_slots, MAX_BUCKET))
     if limit is not None:
-        slots = min(slots, max(0, limit - bound))
-    return {"pool": pool, "slots": slots, "pending": min(MAX_BUCKET, pending)}
+        slots = min(slots, max(0, limit - len(bound)))
+    row = {"pool": pool, "slots": slots, "pending": min(MAX_BUCKET, pending)}
+    known_runners = runners() if bound else {}
+    for pod in bound:
+        # The ARC runner owns its pod and records the job it has accepted.
+        # A Pod phase alone cannot distinguish a busy runner from an idle one.
+        owner = next((r for r in pod.get("ownerReferences", [])
+                      if r.get("controller") and r.get("kind") == "EphemeralRunner"), {})
+        runner = known_runners.get(owner.get("uid"), {})
+        state = runner.get("status", {})
+        if state.get("jobId"):
+            continue
+        if state.get("ready") is True and state.get("phase") == "Running":
+            row["idle"] = row.get("idle", 0) + 1
+        else:
+            row["unverified"] = True
+    return row
 
 
 def collect_site(site, get_items):
@@ -175,6 +202,14 @@ def collect_site(site, get_items):
                 for req in term["matchLabelExpressions"])
             for term in terms)]
     ephemeral_sets = get_items(ERS_PATH, {})
+    @cache
+    def runners():
+        try:
+            return {r["metadata"]["uid"]: r for r in get_items(RUNNERS_PATH, {})
+                    if not r["metadata"].get("deletionTimestamp")}
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+            # A denied runner-status read does not discard cold capacity.
+            return {}
     rows = []
     for ars in scales:
         pool = ars["metadata"]["name"]
@@ -186,7 +221,7 @@ def collect_site(site, get_items):
         pods = get_items(PODS_PATH, {"fieldSelector": f"spec.nodeName={host},status.phase!=Succeeded,status.phase!=Failed"})
         active = [p for p in pods if p["spec"].get("nodeName") == host
                   and p["status"]["phase"] not in ("Succeeded", "Failed")]
-        if row := pool_offer(ars, nodes[host], drives, active, ephemeral_sets):
+        if row := pool_offer(ars, nodes[host], drives, active, ephemeral_sets, runners):
             rows.append(row)
     return rows
 
@@ -196,17 +231,71 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # Do not send bearer credentials to a redirected host.
 
 
-def kube_reader(config):
-    base, token = config["server"], config["token"]
+def https_origin(base):
     origin = urlsplit(base)
     if (origin.scheme != "https" or not origin.hostname or origin.username or origin.password
-            or origin.path not in ("", "/") or origin.query or origin.fragment
-            or not isinstance(token, str) or not token or re.search(r"\s", token)):
+            or origin.path not in ("", "/") or origin.query or origin.fragment or re.search(r"\s", base)):
         raise ValueError("invalid read-only capacity connection")
-    ctx = ssl.create_default_context(cadata=config.get("ca_pem"))
+    return base.rstrip("/")
+
+
+def bearer_token(token):
+    if not isinstance(token, str) or not token or re.search(r"\s", token):
+        raise ValueError("invalid capacity bearer token")
+    return token
+
+
+def kubeconfig_connection(raw, directory):
+    if not isinstance(raw, str) or not raw or len(raw.encode()) > MAX_KUBECONFIG_BYTES:
+        raise ValueError("invalid capacity kubeconfig")
+    try:
+        normalized = subprocess.run(
+            ["kubectl", "config", "view", "--kubeconfig", "/dev/stdin", "--raw", "--minify", "-o", "json"],
+            input=raw.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+            cwd=directory, env={"PATH": os.environ.get("PATH", os.defpath), "KUBERC": "off"},
+            timeout=KUBECONFIG_PARSE_SECONDS,
+        ).stdout
+    except subprocess.SubprocessError:
+        raise ValueError("capacity kubeconfig parsing failed") from None
+    config = json.loads(normalized)
+    cluster, = config["clusters"]
+    context, = config["contexts"]
+    user, = config["users"]
+    if (config.get("apiVersion") != "v1" or config.get("kind") != "Config"
+            or config["current-context"] != context["name"]
+            or context["context"]["cluster"] != cluster["name"]
+            or context["context"]["user"] != user["name"]):
+        raise ValueError("invalid capacity kubeconfig context")
+    tls, identity = cluster["cluster"], user["user"]
+    if set(tls) - {"server", "certificate-authority-data"}:
+        raise ValueError("unsupported capacity transport options")
+    base = https_origin(tls["server"])
+    ca = tls.get("certificate-authority-data")
+    ctx = ssl.create_default_context(cadata=base64.b64decode(ca, validate=True).decode("ascii") if ca else None)
+    if set(identity) == {"token"}:
+        return base, ctx, bearer_token(identity["token"])
+    if set(identity) != {"client-certificate-data", "client-key-data"}:
+        raise ValueError("unsupported capacity authentication")
+    with tempfile.NamedTemporaryFile(dir=directory) as cert, tempfile.NamedTemporaryFile(dir=directory) as key:
+        for target, name in ((cert, "client-certificate-data"), (key, "client-key-data")):
+            target.write(base64.b64decode(identity[name], validate=True))
+            target.flush()
+        ctx.load_cert_chain(cert.name, key.name)
+    return base, ctx, None
+
+
+def kube_reader(config):
+    deadline = time.monotonic() + SNAPSHOT_SECONDS
+    if "kubeconfig" in config:
+        base, ctx, token = kubeconfig_connection(config["kubeconfig"], config["directory"])
+    else:
+        base, token = https_origin(config["server"]), bearer_token(config["token"])
+        ctx = ssl.create_default_context(cadata=config.get("ca_pem"))
+    headers = {"Accept": "application/json"}
+    if token is not None:
+        headers["Authorization"] = "Bearer " + token
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
                                           urllib.request.HTTPSHandler(context=ctx), NoRedirect())
-    deadline = time.monotonic() + SNAPSHOT_SECONDS
 
     def get_items(path, filters):
         items, cursor = [], None
@@ -217,8 +306,7 @@ def kube_reader(config):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("capacity read budget exhausted")
-            req = urllib.request.Request(base.rstrip("/") + path + "?" + urlencode(query),
-                                         headers={"Authorization": "Bearer " + token, "Accept": "application/json"})
+            req = urllib.request.Request(base + path + "?" + urlencode(query), headers=headers)
             with opener.open(req, timeout=min(6, remaining)) as response:
                 raw = response.read(MAX_PAGE_BYTES + 1)
             if len(raw) > MAX_PAGE_BYTES:
@@ -241,38 +329,126 @@ def site_offer(site, config, reader):
         return None
 
 
-def snapshot(configs, reader=kube_reader):
+def send_site_offer(site, config, reader, directory, result):
+    os.setsid()
+    if "kubeconfig" in config:
+        config = {**config, "directory": directory}
+    with result:
+        result.send(site_offer(site, config, reader))
+
+
+def stop_site(process):
+    if process.is_alive():
+        # The parser inherits the worker's session. If the worker has barely
+        # started, kill it directly and check once more for a new session.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            process.kill()
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+    process.join()
+    process.close()
+
+
+def net_slots(row):
+    return max(0, row["slots"] + row.get("idle", 0) - row["pending"])
+
+
+def snapshot(configs, reader=kube_reader, *, placement=False):
     receipt = {"captured_at": int(time.time()), "pools": []}
     sites = [site for site in SITES if site in configs]
     if not sites:
         return receipt
     deadline = time.monotonic() + SNAPSHOT_SECONDS
-    # The hosted step is on the critical path for both groups. Terminate any
-    # unfinished site reads at exit, even if DNS or a streaming body is stuck.
-    with multiprocessing.get_context("spawn").Pool(len(sites)) as pool:
-        reads = [(site, pool.apply_async(site_offer, (site, configs[site], reader))) for site in sites]
-        for site, result in reads:
-            try:
-                rows = result.get(timeout=max(0, deadline - time.monotonic()))
-            except multiprocessing.TimeoutError:
-                rows = None
-            if rows is None:
-                print(f"Capacity unavailable for {site.upper()}.", file=sys.stderr, flush=True)
-            else:
-                receipt["pools"].extend(rows)
+    ctx = multiprocessing.get_context("spawn")
+    completed = {}
+    with tempfile.TemporaryDirectory(prefix="cs-capacity-") as directory, ExitStack() as cleanup:
+        pending = {}
+        for site in sites:
+            receiver, sender = ctx.Pipe(duplex=False)
+            cleanup.enter_context(receiver)
+            with sender:
+                process = ctx.Process(target=send_site_offer, args=(site, configs[site], reader, directory, sender))
+                process.start()
+            cleanup.callback(stop_site, process)
+            pending[receiver] = site
+        while pending:
+            ready = wait(pending, timeout=max(0, deadline - time.monotonic()))
+            if not ready:
+                break
+            for receiver in ready:
+                site = pending.pop(receiver)
+                try:
+                    rows = receiver.recv()
+                except EOFError:
+                    continue
+                if rows is not None:
+                    completed[site] = rows
+            # When another site is still responding, prefer spreading the two
+            # groups across sites within the existing collection deadline.
+            if placement and sum(any(net_slots(row) for row in rows) for rows in completed.values()) >= 2:
+                break
+    for site in sites:
+        if site in completed:
+            receipt["pools"].extend(completed[site])
+        elif site not in pending.values():
+            print(f"Capacity unavailable for {site.upper()}.", file=sys.stderr, flush=True)
+    if pending and time.monotonic() >= deadline:
+        print("Capacity collection reached its shared budget.", file=sys.stderr, flush=True)
     return receipt
 
 
-def main():
-    raw = os.environ.get("CS_COVERAGE_CAPACITY_READ")
+def placement_labels(receipt, run_id):
+    rows = {row["pool"]: row for row in receipt["pools"]}
+    available = {pool: net_slots(row) for pool, row in rows.items() if pool in POOLS}
+    ranked = sorted((p for p, count in available.items() if count),
+                    key=lambda p: (-available[p], hashlib.sha256(f"{run_id}:{p}".encode()).digest()))
+    plan = ranked[:1]
+    if ranked:
+        first = ranked[0]
+        other = next((p for p in ranked[1:] if p.split("-")[1] != first.split("-")[1]), None)
+        if other or len(ranked) > 1:
+            plan.append(other or ranked[1])
+        elif available[first] >= 2:
+            plan.append(first)
+    if len(plan) < 2 and rows.keys() == POOLS and not any(row.get("unverified") for row in rows.values()):
+        # Shanghai is the overflow pool. Keep one group eligible for any CS
+        # capacity that returns when both groups lack a verified CS slot.
+        plan.append(SHANGHAI)
+    return plan + [LABEL] * (2 - len(plan))
+
+
+def capacity_configs(environment):
+    raw = environment.get("CS_COVERAGE_CAPACITY_READ")
     try:
         configs = json.loads(raw) if raw else {}
         if not isinstance(configs, dict) or not configs.keys() <= set(SITES):
             raise ValueError("invalid capacity configuration")
     except ValueError:
         configs = {}
-    print(json.dumps(snapshot(configs), separators=(",", ":")))
+    for site in SITES:
+        if raw_config := environment.get(f"CS_COVERAGE_CAPACITY_KUBECONFIG_{site.upper()}"):
+            configs[site] = {"kubeconfig": raw_config}
+    return {site: config for site, config in configs.items() if isinstance(config, dict)}
+
+
+def main():
+    choose = sys.argv[1:] == ["--placement"]
+    data = snapshot(capacity_configs(os.environ), placement=choose)
+    if choose:
+        labels = placement_labels(data, os.environ["GITHUB_RUN_ID"])
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print("runner_labels=" + json.dumps(labels, separators=(",", ":")), file=output)
+        print("Coverage runner labels: " + ", ".join(labels))
+    else:
+        print(json.dumps(data, separators=(",", ":")))
+
+
+def terminate(signum, _frame):
+    raise SystemExit(128 + signum)
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
     main()
