@@ -196,7 +196,7 @@ class Capacity(unittest.TestCase):
                 self.assertEqual(cap.placement_labels({"pools": rows}, 42), expected)
 
     def test_bound_runner_slot_is_available_only_with_idle_arc_status(self):
-        base = site_reader("jed", [0], limit=1, runner_bound=True)
+        base = site_reader("jed", [0], replicas=2, limit=2, runner_bound=True)
         for name, state, expected, uncertain in (
                 ("registered idle", {"ready": True, "phase": "Running"}, 1, False),
                 ("running a job", {"ready": True, "phase": "Running", "jobId": "assigned"}, 0, False),

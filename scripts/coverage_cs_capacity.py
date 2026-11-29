@@ -352,7 +352,7 @@ def stop_site(process):
 
 
 def net_slots(row):
-    return max(0, row["slots"] + row.get("idle", 0) - row["pending"])
+    return max(0, row["slots"] - row["pending"]) + row.get("idle", 0)
 
 
 def snapshot(configs, reader=kube_reader, *, placement=False):
@@ -440,6 +440,7 @@ def main():
         labels = placement_labels(data, os.environ["GITHUB_RUN_ID"])
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             print("runner_labels=" + json.dumps(labels, separators=(",", ":")), file=output)
+        print(f"Observed {len(data['pools'])} of {len(POOLS)} approved CS pools.")
         print("Coverage runner labels: " + ", ".join(labels))
     else:
         print(json.dumps(data, separators=(",", ":")))
