@@ -1,5 +1,6 @@
 import io
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import sys
@@ -16,7 +17,7 @@ PROFILE = "matrixone.cloud/profile"
 
 
 def site_reader(site, free, *, replicas=0, limit=None, minimum=0, runner_states=(),
-                runner_bound=0, pod_cpu="0", pod_mem="0", ready=True, cordoned=False, taints=(), node_id=1):
+                runner_bound=0, pod_statuses=(), pod_cpu="0", pod_mem="0", ready=True, cordoned=False, taints=(), node_id=1):
     name = f"cs-{site}-nc-n{node_id}-pr-v1"
     host = f"mo-standard-{node_id}"
     node = {"metadata": {"name": host, "labels": {"kubernetes.io/hostname": host, PROFILE: "cn.cloudsigma"}},
@@ -55,11 +56,11 @@ def site_reader(site, free, *, replicas=0, limit=None, minimum=0, runner_states=
     pods = [{"metadata": {"name": "unrelated", "namespace": "other"},
            "spec": {"nodeName": host, "containers": [{"resources": {"requests": {"cpu": pod_cpu, "memory": pod_mem}}}]},
            "status": {"phase": "Running"}}]
-    if runner_bound:
+    if runner_bound or pod_statuses:
         pods = [{"metadata": {"name": f"{name}-runner-{i}", "namespace": "cicd",
                               "labels": {"actions-ephemeral-runner": "True"}},
                  "spec": {"nodeName": host, "containers": template["containers"]},
-                 "status": {"phase": "Running"}} for i in range(runner_bound)]
+                 "status": status} for i, status in enumerate(pod_statuses or [{"phase": "Running"}] * runner_bound)]
 
     def get(path, filters):
         if path == cap.PODS_PATH:
@@ -87,10 +88,13 @@ def fixture_reader(config):
                 return next(iter(nodes.values()))(path, filters)
             return [row for read in nodes.values() for row in read(path, filters)]
         return get
-    reader = site_reader(**{k: v for k, v in config.items() if k != "cold_error"})
+    reader = site_reader(**{k: v for k, v in config.items() if k not in ("cold_error", "release_idle")})
     cold_failed = Event()
 
     def get(path, filters):
+        if path == cap.RUNNERS_PATH and "release_idle" in config:
+            if not config["release_idle"].wait(cap.SNAPSHOT_SECONDS):
+                raise TimeoutError("cold offers never reached the collector")
         if config.get("cold_error"):
             if path == cap.NODES_PATH:
                 cold_failed.set()
@@ -154,6 +158,23 @@ class Capacity(unittest.TestCase):
         receipt = cap.snapshot(inventory, reader=fixture_reader, placement=True, exclude=attempted)
         self.assertEqual(receipt["idle_pools"], {warm: 2})
         self.assertEqual(cap.recovery_label(receipt, 42, attempted, 0), cold)
+
+    def test_two_cold_sites_allow_an_outstanding_online_read_to_finish(self):
+        release = multiprocessing.get_context("spawn").Event()
+        inventory = {site: dict(site=site, free=[80]) for site in ("jed", "mty")}
+        inventory["ruh"] = dict(site="ruh", free=[0], minimum=1, replicas=1, runner_bound=1,
+                                runner_states=[{"phase": "Pending", "ready": True}], release_idle=release)
+        wait = cap.wait
+
+        def after_cold_offers(pending, timeout):
+            if list(pending.values()) == ["ruh"]:
+                self.assertLessEqual(timeout, cap.KUBE_READ_SECONDS)
+                release.set()
+            return wait(pending, timeout)
+
+        with patch.object(cap, "wait", after_cold_offers):
+            receipt = cap.snapshot(inventory, reader=fixture_reader, placement=True)
+        self.assertEqual(cap.recovery_label(receipt, 42, [cap.LABEL], 1), "cs-ruh-nc-n1-pr-v1")
 
     def test_disk_must_fit_whole_claim_and_not_block_other_sites(self):
         inventory = {site: dict(site=site, free=space)
@@ -311,6 +332,22 @@ class Capacity(unittest.TestCase):
                 self.assertEqual(cap.net_slots(row), expected)
                 self.assertEqual(row.get("unverified", False), uncertain)
 
+    def test_failed_pods_still_consume_capacity_but_only_healthy_starts_get_time(self):
+        failed = {"phase": "Pending", "initContainerStatuses": [{"state": {"waiting": {"reason": "ImagePullBackOff"}}}]}
+        starting = {"phase": "Pending", "initContainerStatuses": [{"state": {"terminated": {"exitCode": 0}}}],
+                    "containerStatuses": [{"state": {"waiting": {"reason": "ContainerCreating"}}}]}
+        stopped = {"phase": "Running", "containerStatuses": [{"name": "runner", "state": {"terminated": {"exitCode": 0}}}]}
+        for pods, desired, registered, slots, provisioning in (
+                ([failed], 2, 0, 1, False), ([failed, starting], 2, 0, 0, True),
+                ([failed, starting], 2, 1, 0, False), ([starting], 2, 0, 1, True), ([starting], 3, 0, 1, False),
+                ([stopped], 2, 0, 1, False), ([{"phase": "Unknown"}], 2, 0, 1, False)):
+            with self.subTest(pods=pods, desired=desired, registered=registered):
+                reader = site_reader("mty", [160], replicas=desired, pod_statuses=pods,
+                                     runner_states=[{"phase": "Running", "ready": True}] * registered)
+                row, = cap.collect_site("mty", reader)
+                self.assertEqual(row["slots"], slots)
+                self.assertEqual(bool(row.get("provisioning")), provisioning)
+
     def test_stalled_idle_read_cannot_hide_cold_capacity(self):
         reader = site_reader("mty", [160], replicas=1, limit=4)
         idle_started, release_idle, idle_finished = Event(), Event(), Event()
@@ -325,32 +362,38 @@ class Capacity(unittest.TestCase):
             return reader(path, filters)
 
         try:
-            row, = cap.collect_site("mty", get, lambda _: None)
+            with patch.object(cap, "KUBE_READ_SECONDS", 0.3):
+                row, = cap.collect_site("mty", get, lambda _: None)
             self.assertFalse(idle_finished.is_set())
             self.assertEqual(cap.placement_labels({"pools": [row]}, 42), [row["pool"], cap.LABEL])
         finally:
             release_idle.set()
             idle_finished.wait(1)
 
-    def test_zero_cold_slots_preserve_a_later_online_offer(self):
+    def test_online_offer_can_arrive_after_its_own_cold_inventory(self):
         ready = {"ready": True, "phase": "Pending"}
-        cold_finished = Event()
-        reader = site_reader("ruh", [0], replicas=2, minimum=2, runner_bound=2, runner_states=[ready, ready])
+        pool = "cs-ruh-nc-n1-pr-v1"
+        for count, free, placement in ((2, 0, [cap.LABEL, cap.LABEL]), (1, 160, [pool, pool])):
+            with self.subTest(count=count):
+                cold_finished = Event()
+                reader = site_reader("ruh", [free], replicas=count, minimum=count, runner_bound=count,
+                                     runner_states=[ready] * count)
 
-        def get(path, filters):
-            if path == cap.RUNNERS_PATH:
-                self.assertTrue(cold_finished.wait(2))
-                time.sleep(0.05)
-            elif path == cap.PODS_PATH:
-                cold_finished.set()
-            return reader(path, filters)
+                def get(path, filters):
+                    if path == cap.RUNNERS_PATH:
+                        self.assertTrue(cold_finished.wait(2))
+                        time.sleep(0.05)
+                    elif path == cap.PODS_PATH:
+                        cold_finished.set()
+                    return reader(path, filters)
 
-        idle = []
-        with patch.object(cap, "IDLE_HEAD_START_SECONDS", 0):
-            rows = cap.collect_site("ruh", get, idle.append)
-        receipt = {"idle_pools": idle[0] if idle else {}, "pools": rows}
-        self.assertEqual(cap.placement_labels(receipt, 42), [cap.LABEL, cap.LABEL])
-        self.assertEqual(cap.recovery_label(receipt, 42, ["cs-jed-nc-n1-pr-v1"], 0), "cs-ruh-nc-n1-pr-v1")
+                idle = []
+                with patch.object(cap, "IDLE_HEAD_START_SECONDS", 0):
+                    rows = cap.collect_site("ruh", get, idle.append)
+                self.assertEqual(idle, [{pool: count}])
+                receipt = {"idle_pools": idle[0], "pools": rows}
+                self.assertEqual(cap.placement_labels(receipt, 42), placement)
+                self.assertEqual(cap.recovery_label(receipt, 42, ["cs-jed-nc-n1-pr-v1"], 0), pool)
 
     def test_failed_node_does_not_discard_a_peer_offer(self):
         first = site_reader("jed", [160], node_id=1)

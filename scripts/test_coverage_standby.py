@@ -5,7 +5,7 @@ import tempfile
 import urllib.error
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 from scripts import coverage_standby as s
 from scripts.coverage_pr_entry import RELEASE_BASE
 
@@ -271,7 +271,7 @@ class ParentAdmission(unittest.TestCase):
             with self.subTest(active=active), tempfile.TemporaryDirectory() as tmp, \
                  patch.dict(os.environ,{**env,'RUNNER_TEMP':tmp,'COVERAGE_INITIAL_LABEL':s.capacity.LABEL}), \
                  patch.object(s,'run',return_value=dict(self.p,status='queued')), \
-                 patch.object(s,'one',side_effect=metadata), patch.object(s,'dispatch',return_value=(51,(assigned,1))) as dispatch, \
+                 patch.object(s,'one',side_effect=metadata), patch.object(s,'dispatch',return_value=(51, assigned, 1)) as dispatch, \
                  patch.object(s,'output'), \
                  patch.object(s,'PARENT_POLLS',2), patch.object(s.time,'sleep'):
                 if active:
@@ -1125,13 +1125,13 @@ class Queue(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'RUNNER_TEMP': tmp}), \
                  patch.object(s,'parent_meta'), patch.object(s,'api',side_effect=post), \
                  patch.object(s,'one',side_effect=[{'object':{'sha':x}} for x in (rev1,rev2)]), \
-                 patch.object(s,'run',side_effect=metadata), patch.object(s,'observe',return_value=(None, 0)) as observe:
-                r, rev, nonce, first = s.reserve(t, pool, float("inf"))
+                 patch.object(s,'run',side_effect=metadata), patch.object(s,'observe',return_value=None) as observe:
+                r, rev, nonce, job, _ = s.reserve(t, pool, float("inf"))
             self.assertEqual(events, ['dispatch','cancel','confirmed','dispatch'])
             self.assertEqual((r,rev,s.digest(nonce)),(102,rev2,dispatched[1]['key']))
             self.assertNotEqual(dispatched[0]['key'],dispatched[1]['key'])
             observe.assert_called_once_with(102, t, pool)
-            self.assertEqual(first, (None, 0))
+            self.assertIsNone(job)
 
     def test_revision_retry_fails_closed(self):
         t = dict(parent=1, attempt=1, group=0, head='a'*40)
@@ -1154,7 +1154,7 @@ class Queue(unittest.TestCase):
         row = dict(self.active, labels=[pool], runner_name=pool + "-abc-runner-def",
                    name=name, run_id=12, run_attempt=1)
         with patch.object(s, "api", return_value=({"total_count": 1, "jobs": [row]}, 2)):
-            self.assertEqual(s.observe(12, ticket, "cs"), (row, 2))
+            self.assertEqual(s.observe(12, ticket, "cs"), row)
         for wrong in (dict(row, labels=[s.POOLS["cs"]]),
                       dict(row, status="queued", runner_name="cs-mnl2-nc-n0-pr-v1-abc-runner-def"),
                       dict(row, runner_id=True), dict(row, run_attempt=2)):
@@ -1174,7 +1174,7 @@ class Queue(unittest.TestCase):
             with self.subTest(change=change):
                 observed = dict(row, **change)
                 with patch.object(s, "api", return_value=({"total_count": 1, "jobs": [observed]}, 2)):
-                    job, now = s.observe(12, ticket, "cs")
+                    job = s.observe(12, ticket, "cs")
                 self.assertEqual(job, observed if observed["labels"] else None)
                 self.assertFalse(job and s.assigned(job, "cs"))
 
@@ -1186,7 +1186,7 @@ class Queue(unittest.TestCase):
             error = urllib.error.HTTPError(path, code, "injected", headers, None)
             with self.subTest(code=code, headers=headers), patch.object(s, "api", side_effect=error):
                 if can_defer:
-                    self.assertEqual(s.observe(12, ticket, "cs"), (None, None))
+                    self.assertIsNone(s.observe(12, ticket, "cs"))
                 else:
                     with self.assertRaises(urllib.error.HTTPError):
                         s.observe(12, ticket, "cs")
@@ -1214,7 +1214,7 @@ class Queue(unittest.TestCase):
             with self.subTest(changes=changes), patch.object(s, "api", return_value=(
                     {"total_count": 1, "jobs": [worker]}, 2)):
                 if match:
-                    self.assertEqual(s.observe(12, ticket, "cs"), (worker, 2))
+                    self.assertEqual(s.observe(12, ticket, "cs"), worker)
                 else:
                     with self.assertRaisesRegex(ValueError, "outside requested CS site|wrong worker label"):
                         s.observe(12, ticket, "cs")
@@ -1226,9 +1226,9 @@ class Queue(unittest.TestCase):
         remember = Mock()
         with patch.object(s, 'WORKER_REF', 'staging'), patch.object(s, 'parent_meta'), \
              patch.object(s, 'child_meta'), patch.object(s, 'api', return_value=({},0)) as post, \
-             patch.object(s, 'observe', return_value=(None, 0)), \
+             patch.object(s, 'observe', return_value=None), \
              patch.object(s, 'one', return_value={'workflow_runs':[{'id':123,'display_title':s.title(t,'cs')}]}) as get:
-            self.assertEqual(s.dispatch(t,'cs','c'*40,float('inf'), remember=remember),(123,(None,0)))
+            self.assertEqual(s.dispatch(t,'cs','c'*40,float('inf'), remember=remember),(123, None, ANY))
             remember.assert_called_once_with(123)
             self.assertEqual(post.call_count,1)
             self.assertEqual(post.call_args.args[1]['ref'],'staging')
@@ -1590,6 +1590,15 @@ class QueueRecovery(unittest.TestCase):
                                                   assignments=[(51, start + 5)], winner=51),
                                      [("dispatch", 51, self.primary), ("429", 51)])
 
+    def test_unassigned_worker_can_move_after_a_late_first_observation(self):
+        # Less than one checkpoint remains when GitHub lets us observe the accepted dispatch.
+        cooldown = s.SELECTOR_RESERVATION_SECONDS - 90
+        self.assertEqual(self.run_case(self.primary, retry_after=(0, cooldown),
+                                      offers=[[(self.alternate, {"idle": 1})]], assignments=[(52, 0)]), [
+            ("dispatch", 51, self.primary), ("429", 51), ("refresh",), ("cancel", 51),
+            ("terminal", 51), ("dispatch", 52, self.alternate),
+        ])
+
     def test_replacement_dispatch_retries_only_confirmed_throttles(self):
         first = [("dispatch", 51, self.primary), ("refresh",), ("cancel", 51),
                  ("terminal", 51), ("dispatch error", 52)]
@@ -1711,7 +1720,7 @@ class Progress(unittest.TestCase):
                                   ("completed", "UT step finished; collecting results")):
                 target = dict(id=312, runner_id=7, runner_name=runner, status="in_progress",
                               steps=[dict(name=step, status=status)])
-                with self.subTest(pool=pool, status=status), patch.object(s, "observe", return_value=(target, 1)) as read:
+                with self.subTest(pool=pool, status=status), patch.object(s, "observe", return_value=target) as read:
                     self.assertEqual(s.worker_progress(123, 1, pool),
                                      (f"{site}: {phase}", f"https://github.com/{s.REPO}/actions/runs/123/job/312"))
                     read.assert_called_once_with(123, {"group": 1}, pool, cache=None)
@@ -1763,7 +1772,7 @@ class ShortWorkerTitle(unittest.TestCase):
                            name=s.title(self.ticket, "cs")+s.IDENTITY_SUFFIX)
         # These tests isolate identity reconciliation; the selector test above
         # exercises the real first attempt-jobs read and passes its snapshot onward.
-        self.first_observation = (None, 0)
+        self.first_observation = {"status": "queued"}
         observation = patch.object(s, 'observe', return_value=self.first_observation)
         self.addCleanup(observation.stop)
         observation.start()
@@ -1801,14 +1810,14 @@ class ShortWorkerTitle(unittest.TestCase):
             return {"total_count": 1, "jobs": [wrong_marker if "/52/" in path else self.marker]}
         with patch.object(s, "parent_meta"), patch.object(s, "api", return_value=({}, 0)) as post, \
              patch.object(s, "one", side_effect=read), patch.object(s, "run", return_value=self.meta):
-            self.assertEqual(self.dispatch(), (51, self.first_observation))
+            self.assertEqual(self.dispatch(), (51, self.first_observation, ANY))
             post.assert_called_once()
 
     def test_dispatch_requests_run_id_and_checks_the_returned_worker(self):
         with patch.object(s, "parent_meta"), patch.object(s, "api", return_value=({"workflow_run_id": 51}, 0)) as post, \
              patch.object(s, "one", return_value={"total_count": 1, "jobs": [self.marker]}) as lookup, \
              patch.object(s, "run", return_value=self.meta):
-            self.assertEqual(self.dispatch(), (51, self.first_observation))
+            self.assertEqual(self.dispatch(), (51, self.first_observation, ANY))
             post.assert_called_once()
             self.assertIs(post.call_args.args[1]["return_run_details"], True)
             lookup.assert_called_once_with("/actions/runs/51/attempts/1/jobs?per_page=100")
@@ -1850,7 +1859,7 @@ class ShortWorkerTitle(unittest.TestCase):
         with patch.object(s, "parent_meta"), patch.object(s, "api", return_value=({"workflow_run_id": 51}, 0)) as post, \
              patch.object(s, "one", side_effect=[lookup_error, untitled, pending, ready]) as get, \
              patch.object(s.time, "sleep") as sleep, patch("builtins.print") as log:
-            self.assertEqual(self.dispatch(), (51, self.first_observation))
+            self.assertEqual(self.dispatch(), (51, self.first_observation, ANY))
         self.assertEqual([call.args[0] for call in get.call_args_list], ["/actions/runs/51"] * 4)
         post.assert_called_once()
         self.assertEqual(sleep.call_count, 3)
@@ -1864,7 +1873,7 @@ class ShortWorkerTitle(unittest.TestCase):
         with patch.object(s, "parent_meta"), patch.object(s, "api", return_value=({"workflow_run_id": 51}, 0)) as post, \
              patch.object(s, "run", return_value=self.meta) as run, patch.object(s, "one", side_effect=[*errors, ready]) as get, \
              patch.object(s.time, "sleep") as sleep:
-            self.assertEqual(self.dispatch(), (51, self.first_observation))
+            self.assertEqual(self.dispatch(), (51, self.first_observation, ANY))
         self.assertEqual([call.args[0] for call in get.call_args_list], [path] * 3)
         self.assertEqual([call.args[0] for call in run.call_args_list], [51] * 3)
         post.assert_called_once()
@@ -1932,7 +1941,7 @@ class ShortWorkerTitle(unittest.TestCase):
         with patch.object(s, "parent_meta") as parent, patch.object(s, "api", return_value=({}, 0)) as post, \
              patch.object(s, "one", side_effect=[throttle, {"workflow_runs": [ready]}]), \
              patch.object(s, "run", return_value=ready), patch.object(s.time, "sleep") as sleep:
-            self.assertEqual(self.dispatch(), (51, self.first_observation))
+            self.assertEqual(self.dispatch(), (51, self.first_observation, ANY))
         post.assert_called_once()
         self.remember.assert_called_once_with(51)
         self.assertEqual(parent.call_count, 2)
@@ -1944,7 +1953,7 @@ class ShortWorkerTitle(unittest.TestCase):
         with patch.object(s, "parent_meta"), patch.object(s, "api", return_value=({}, 0)) as post, \
              patch.object(s, "one", return_value={"workflow_runs": [ready]}) as find, \
              patch.object(s, "run", side_effect=[missing, ready]) as run, patch.object(s.time, "sleep") as sleep:
-            self.assertEqual(self.dispatch(), (51, self.first_observation))
+            self.assertEqual(self.dispatch(), (51, self.first_observation, ANY))
         post.assert_called_once()
         find.assert_called_once()
         self.assertEqual([call.args[0] for call in run.call_args_list], [51, 51])
@@ -1955,7 +1964,7 @@ class ShortWorkerTitle(unittest.TestCase):
         with patch.object(s, "parent_meta"), patch.object(s, "api", return_value=({"workflow_run_id": 51}, 0)) as post, \
              patch.object(s, "one", side_effect=[{"total_count": 1, "jobs": [m]} for m in (queued, self.marker)]), \
              patch.object(s, "run", return_value=self.meta), patch.object(s.time, "sleep") as sleep:
-            self.assertEqual(self.dispatch(), (51, self.first_observation))
+            self.assertEqual(self.dispatch(), (51, self.first_observation, ANY))
             post.assert_called_once()
             sleep.assert_called_once_with(5)
         for changes in (dict(run_id=90), dict(run_attempt=2), dict(conclusion="success")):
@@ -1995,7 +2004,7 @@ class ShortWorkerTitle(unittest.TestCase):
                         self.dispatch()
                     metadata.assert_not_called()
                 else:
-                    self.assertEqual(self.dispatch(), (51, self.first_observation))
+                    self.assertEqual(self.dispatch(), (51, self.first_observation, ANY))
                     metadata.assert_called_once_with(51)
                 post.assert_called_once()
                 sleep.assert_not_called()

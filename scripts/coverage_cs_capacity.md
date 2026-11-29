@@ -11,7 +11,9 @@ and collection path.
 
 For fewer than two spare runners, preflight checks CPU, memory and space
 for a complete DirectPV work volume. Pending ARC replicas consume slots.
-The online read gets a 250-millisecond head start. The collector keeps
+The online read gets a 250-millisecond head start. Once two sites have
+cold offers, other sites can still report idle runners during the first
+six seconds of the snapshot. The collector keeps
 completed node offers when another node times out. An incomplete inventory
 can route work to verified CS pools. Unmatched groups use the shared CS label.
 When complete inventory confirms a CS shortage, group 1 can use Shanghai.
@@ -25,7 +27,9 @@ the current node, or a bound runner is still registering, an exact reservation
 gets up to five minutes from dispatch to start. A disk shortage earns no extra
 wait. When that first grace expires, another cold pool can take over.
 If the replacement is also provisioning, it keeps its place while its demand
-fits. A ready alternative can take over at any check. A verified shortage at
+fits. A pod in container or init-container backoff still occupies CPU, memory
+and a runner slot. It cannot justify waiting for registration. A ready
+alternative can take over at any check. A verified shortage at
 the current target also permits returning to a previously tried cold pool with
 fresh capacity. Further checks are five minutes apart within the 30-minute
 selection budget. A finished reservation can be replaced with a cold pool.
@@ -35,8 +39,9 @@ The selector checks assignment immediately before withdrawal and waits for
 the previous child to end before replacing it. GitHub can take up to five
 minutes to confirm cancellation. A confirmed rate limit on dispatch permits
 the selector to retry the same ticket after the cooldown and a parent check.
-Once dispatch is acknowledged, it resumes looking up that child after a
-cooldown. An ambiguous dispatch response stops selection. Cleanup observes
+Queue checkpoints count from dispatch acknowledgement, including time spent
+waiting for GitHub to allow the first metadata read. An ambiguous dispatch
+response stops selection. Cleanup observes
 any outstanding cooldown. Exactly one grant authorizes a worker to check out
 PR code. The parent collects that worker's profile and merges both groups.
 

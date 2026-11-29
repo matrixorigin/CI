@@ -32,6 +32,7 @@ GIB = 1024 ** 3
 MAX_BUCKET = 128
 MAX_PAGE_BYTES = 8 * 1024 * 1024
 SNAPSHOT_SECONDS = 15
+KUBE_READ_SECONDS = 6
 IDLE_HEAD_START_SECONDS = 0.25
 OFFER_RETURN_SECONDS = 0.25  # Leave time for the site to publish partial results.
 MAX_KUBECONFIG_BYTES = 64 * 1024
@@ -185,6 +186,21 @@ def read_online_runners(pools, get_items):
     }
 
 
+def startup_blocked(pod):
+    """A bound pod can occupy a slot after its runner has stopped making progress."""
+    status = pod["status"]
+    for key in ("initContainerStatuses", "containerStatuses"):
+        for container in status.get(key, ()):
+            state = container.get("state", {})
+            reason = state.get("waiting", {}).get("reason")
+            if reason and reason not in ("ContainerCreating", "PodInitializing"):
+                return True
+            ended = state.get("terminated")
+            if ended is not None and (container.get("name") == "runner" or ended.get("exitCode", 0) != 0):
+                return True
+    return status["phase"] == "Unknown"
+
+
 def pool_offer(ars, node, drives, active_pods, active_set):
     pool, spec = ars["metadata"]["name"], ars["spec"]
     host = node["metadata"]["name"]
@@ -205,9 +221,13 @@ def pool_offer(ars, node, drives, active_pods, active_set):
     # Bound pods already consume resources. Only unbound desired replicas
     # claim new slots, and their demand cannot be reused as online slots.
     prefix = active_set["metadata"]["name"] + "-runner-"
-    bound = sum(p["namespace"] == ARC_NAMESPACE and p["name"].startswith(prefix)
-                and not p.get("deletionTimestamp") and p.get("labels", {}).get("actions-ephemeral-runner") == "True"
-                for p in (pod["metadata"] for pod in active_pods))
+    bound = blocked = 0
+    for pod in active_pods:
+        meta = pod["metadata"]
+        if (meta["namespace"] == ARC_NAMESPACE and meta["name"].startswith(prefix) and not meta.get("deletionTimestamp")
+                and meta.get("labels", {}).get("actions-ephemeral-runner") == "True"):
+            bound += 1
+            blocked += startup_blocked(pod)
     row = {"pool": pool, "slots": 0, "pending": min(MAX_BUCKET, max(0, replicas - bound))}
     possible_idle = spare_online_runners(ars, active_set, bound, 0)
     if schedulable is None:
@@ -234,7 +254,9 @@ def pool_offer(ars, node, drives, active_pods, active_set):
     if limit is not None:
         slots = min(slots, max(0, limit - bound))
     row["slots"] = slots
-    return row, possible_idle, min(replicas, bound)
+    if not blocked and 0 < row["pending"] <= slots:
+        row["provisioning"] = True
+    return row, possible_idle, min(replicas, bound - blocked)
 
 
 def cold_offer(ars, active_set, node, drives, get_items):
@@ -309,6 +331,7 @@ def collect_site(site, get_items, report_idle=None, *, deadline=None, exclude=()
         deadline = time.monotonic() + SNAPSHOT_SECONDS - OFFER_RETURN_SECONDS
     idle_read = cold_read = None
     if any(pool["spec"].get("replicas") for _, pool in pools):
+        idle_deadline = min(deadline, time.monotonic() + KUBE_READ_SECONDS)
         idle_read = start_read(read_online_runners, pools, get_items)
         if report_idle is not None:
             wait_for_reads([idle_read], timeout=IDLE_HEAD_START_SECONDS)
@@ -317,10 +340,12 @@ def collect_site(site, get_items, report_idle=None, *, deadline=None, exclude=()
             wait_for_reads([idle_read, cold_read], return_when=FIRST_COMPLETED)
             if not idle_read.done():
                 rows = [] if cold_read.exception() else cold_read.result()
-                if (not any(net_slots(row) for row, _, _ in rows if row["pool"] not in exclude)
-                        or any(bound for row, _, bound in rows if row["pool"] in exclude)):
-                    # Zero provisionable slots says nothing about registered runners.
-                    wait_for_reads([idle_read], timeout=max(0, deadline - time.monotonic()))
+                wait_until = deadline
+                if (any(net_slots(row) for row, _, _ in rows if row["pool"] not in exclude)
+                        and not any(registering for row, _, registering in rows if row["pool"] in exclude)):
+                    # Cold offers can be used once ARC has had one request window.
+                    wait_until = idle_deadline
+                wait_for_reads([idle_read], timeout=max(0, wait_until - time.monotonic()))
         if report_idle is not None and idle_read.done():
             idle = {pool: slots for pool, (slots, _) in idle_read.result().items() if slots}
             if idle:
@@ -330,14 +355,13 @@ def collect_site(site, get_items, report_idle=None, *, deadline=None, exclude=()
 
     rows = cold_read.result() if cold_read is not None else cold_capacity(pools, get_items, deadline)
     online_runners = idle_read.result() if idle_read is not None and idle_read.done() else {}
-    for row, possible_idle, bound in rows:
+    for row, possible_idle, registering in rows:
         spare, registered = online_runners.get(row["pool"], (0 if possible_idle == 0 else None, None))
         if spare:
             row["idle"] = spare
         elif spare is None:
             row["unverified"] = True
-        # Existing demand may consume the last physical slot before its runner registers.
-        if row["pending"] <= row["slots"] and (row["pending"] or (registered is not None and registered < bound)):
+        if row["pending"] <= row["slots"] and registered is not None and registered < registering:
             row["provisioning"] = True
     return [row for row, _, _ in rows]
 
@@ -422,7 +446,7 @@ def kube_reader(config):
             if remaining <= 0:
                 raise TimeoutError("capacity read budget exhausted")
             req = urllib.request.Request(base + path + "?" + urlencode(query), headers=headers)
-            with opener.open(req, timeout=min(6, remaining)) as response:
+            with opener.open(req, timeout=min(KUBE_READ_SECONDS, remaining)) as response:
                 raw = response.read(MAX_PAGE_BYTES + 1)
             if len(raw) > MAX_PAGE_BYTES:
                 raise ValueError("capacity response exceeds page limit")
@@ -473,7 +497,9 @@ def snapshot(configs, reader=kube_reader, *, placement=False, exclude=()):
     sites = [site for site in SITES if site in configs]
     if not sites:
         return receipt
-    deadline = time.monotonic() + SNAPSHOT_SECONDS
+    started = time.monotonic()
+    deadline = started + SNAPSHOT_SECONDS
+    wait_until = deadline
     ctx = multiprocessing.get_context("spawn")
     completed = {}
     held_sites = {label.split("-")[1] for label in exclude if label in POOLS}
@@ -490,7 +516,7 @@ def snapshot(configs, reader=kube_reader, *, placement=False, exclude=()):
             cleanup.callback(stop_site, process)
             pending[receiver] = site
         while pending:
-            ready = wait(pending, timeout=max(0, deadline - time.monotonic()))
+            ready = wait(pending, timeout=max(0, wait_until - time.monotonic()))
             if not ready:
                 break
             for receiver in ready:
@@ -508,12 +534,12 @@ def snapshot(configs, reader=kube_reader, *, placement=False, exclude=()):
                     site = pending.pop(receiver)
                     if message is not None:
                         completed[site] = message
-            # When another site is still responding, prefer spreading the two
-            # groups across sites within the existing collection deadline.
+            # Two cold sites suffice for placement. Give slower online reads
+            # one request window from snapshot start before using those offers.
             if (placement and held_sites.isdisjoint(pending.values())
                     and sum(any(net_slots(row) for row in rows if row["pool"] not in exclude)
                             for rows in completed.values()) >= 2):
-                break
+                wait_until = min(deadline, started + KUBE_READ_SECONDS)
     for site in sites:
         if site in completed:
             receipt["pools"].extend(completed[site])

@@ -110,7 +110,7 @@ jobs:
         GIT_HTTP_LOW_SPEED_LIMIT: '1'
         GIT_HTTP_LOW_SPEED_TIME: '60'
       with:
-        token: ${{ secrets.TOKEN_ACTION }}
+        token: ${{ secrets.TOKEN_ACTION || github.token }}
         fetch-depth: '3'
         repository: ${{ inputs.source }}
         ref: ${{ inputs.head }}
@@ -123,7 +123,7 @@ jobs:
         GIT_HTTP_LOW_SPEED_LIMIT: '1'
         GIT_HTTP_LOW_SPEED_TIME: '60'
       with:
-        token: ${{ secrets.TOKEN_ACTION }}
+        token: ${{ secrets.TOKEN_ACTION || github.token }}
         repository: matrixorigin/CI
         ref: 7a8cf1854da5ca4cc5ffb5a1f2cbc454162ad589
         persist-credentials: false

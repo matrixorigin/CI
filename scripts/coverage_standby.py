@@ -510,20 +510,20 @@ def observe(r, t, pool, *, cache=None):
     site, scale_set = t.get("site"), t.get("scale_set")
     get = api if cache is None else partial(api, cache=cache)
     try:
-        data, now = get(f"/actions/runs/{r}/attempts/1/jobs?per_page=100")
+        data, _ = get(f"/actions/runs/{r}/attempts/1/jobs?per_page=100")
     except urllib.error.HTTPError as error:
         # A missing observation cannot establish that the runner is unassigned.
         if (scale_set is not None and (error.code in (404, 408) or 500 <= error.code <= 599)
                 and not (error.headers or {}).get("Retry-After")):
             error.close()
-            return None, None
+            return None
         if error.code != 404:
             raise
         error.close()
         raise WorkerIdentityPending("worker attempt jobs lookup returned HTTP 404") from error
     except OSError:
         if scale_set is not None:
-            return None, None
+            return None
         raise
     check(len(data["jobs"]) == data["total_count"], "incomplete jobs response")
     target = []
@@ -552,7 +552,7 @@ def observe(r, t, pool, *, cache=None):
             check(runner_id is None or (type(runner_id) is int and runner_id >= 0), "invalid CS runner ID")
         elif name:
             check(runner_matches_pool(name, pool), "unverified runner assignment")
-    return job, now
+    return job
 
 
 def find_dispatched_worker(t, pool, recent):
@@ -584,7 +584,7 @@ def find_dispatched_worker(t, pool, recent):
 
 
 def dispatch(t, pool, revision, deadline, *, remember):
-    """Return the verified dispatch ID and the first observation of its job."""
+    """Return the verified run, its first job observation and the monotonic dispatch time."""
     payload = {"ref": WORKER_REF, "return_run_details": True,
                "inputs": {"ticket": json.dumps(t, separators=(",", ":")), "pool": pool}}
     backoff = 0
@@ -593,6 +593,7 @@ def dispatch(t, pool, revision, deadline, *, remember):
         check(time.monotonic() < deadline, "selection deadline exceeded before dispatch")
         try:
             body, dispatched_at = api(f"/actions/workflows/{WORKER}/dispatches", payload)
+            queued_at = time.monotonic()
             break
         except urllib.error.HTTPError as error:
             # Only a confirmed throttle proves the POST was rejected.
@@ -612,7 +613,7 @@ def dispatch(t, pool, revision, deadline, *, remember):
     # A plain GROUP0/GROUP1 is shared across PRs. The dispatch time bound is
     # just a discovery filter; always compare the full identity below.
     recent = datetime.fromtimestamp(dispatched_at - 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    indexing_deadline = min(deadline, time.monotonic() + DISPATCH_METADATA_POLLS * WORKER_METADATA_POLL_SECONDS)
+    indexing_deadline = min(deadline, queued_at + DISPATCH_METADATA_POLLS * WORKER_METADATA_POLL_SECONDS)
     check(time.monotonic() < indexing_deadline, "dispatch metadata window elapsed; no worker granted")
     pending = None
     reported = set()
@@ -630,7 +631,7 @@ def dispatch(t, pool, revision, deadline, *, remember):
                 first_observation = observe(r, t, pool)
                 check(time.monotonic() < indexing_deadline, "dispatch metadata window elapsed; no worker granted")
                 print(f"{pool} group {t['group']}: https://github.com/{REPO}/actions/runs/{r}", flush=True)
-                return r, first_observation
+                return r, first_observation, queued_at
         except (OSError, WorkerIdentityPending) as error:
             delay, throttled = metadata_read_retry(error)
             if throttled:
@@ -695,8 +696,8 @@ def reserve(t, pool, deadline):
             staged.replace(receipt)
 
         try:
-            r, first_observation = dispatch(t, pool, rev, deadline, remember=remember)
-            return r, rev, nonce, first_observation
+            r, job, queued_at = dispatch(t, pool, rev, deadline, remember=remember)
+            return r, rev, nonce, job, queued_at
         except DispatchRevisionChanged as changed:
             r = changed.child
             parent_meta(t, deadline=deadline)
@@ -828,8 +829,7 @@ def wait_for_assignment(r, t, pool, job, cache, interval, checkpoint, deadline):
         # A queue checkpoint does not end the GitHub cooldown budget. A runner
         # may take the job while our metadata reads are throttled.
         try:
-            job, _ = read_worker(f"{pool} reservation {r}", partial(observe, cache=cache), r, t, pool,
-                                 deadline=deadline)
+            job = read_worker(f"{pool} reservation {r}", partial(observe, cache=cache), r, t, pool, deadline=deadline)
         except WorkerReadThrottled:
             raise
         except TimeoutError:
@@ -848,9 +848,8 @@ def select_worker(t, label, deadline):
         t.pop("scale_set", None)
         if label in FIRST_CS_POOLS:
             t["scale_set"] = label
-        r, rev, nonce, (job, _) = reserve(t, pool, deadline)
+        r, rev, nonce, job, queued_at = reserve(t, pool, deadline)
         shared = label == capacity.LABEL
-        queued_at = time.monotonic()
         startup_until = queued_at + CAPACITY_RECHECK_SECONDS
         checkpoint = startup_until if shared else queued_at + POOL_WAIT_SECONDS
         interval = 30 if shared else 15
@@ -858,7 +857,7 @@ def select_worker(t, label, deadline):
 
         def still_queued():
             nonlocal job
-            job, _ = observe(r, t, pool)
+            job = observe(r, t, pool)
             return unassigned(job)
 
         while time.monotonic() < deadline:
@@ -1213,7 +1212,7 @@ def worker_progress(r, group, pool, *, cache=None):
     t = {"group": group}
     if scale_set := os.environ.get("COVERAGE_CS_SCALE_SET"):
         t["scale_set"] = scale_set
-    target, _ = observe(r, t, pool, cache=cache)
+    target = observe(r, t, pool, cache=cache)
     if not target:
         return "waiting for the worker job", run_url(r)
     # Print only known phase text and canonical numeric URLs. Never relay output
