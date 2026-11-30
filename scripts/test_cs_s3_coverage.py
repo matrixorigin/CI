@@ -243,35 +243,41 @@ class CSS3CoverageTest(unittest.TestCase):
         merge = textwrap.dedent(step.split("      run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            scripts = root / "scripts"
-            scripts.mkdir()
-            (scripts / "coverage_two_groups_merge.py").touch()
-            go = root / "go"
-            go.write_text("#!/bin/bash\nexit 0\n")
-            go.chmod(0o755)
-            for group in (0, 1):
-                profile = root / "coverage/profiles" / str(group) / "ut-coverage.out"
+            (root / "scripts").symlink_to(DIRECTORY.parents[1] / "scripts", target_is_directory=True)
+            env = dict(os.environ, RUNNER_TEMP=tmp, EXPECTED_HEAD_SHA="a"*40, COVERAGE_DIR=str(root/"coverage"))
+            groups = [["pkg/a"], ["pkg/b"]]
+            for i in (0, 1):
+                profile = root / "coverage/profiles" / str(i) / "ut-coverage.out"
                 profile.parent.mkdir(parents=True)
-                evidence = root / "coverage/groups" / str(group)
+                evidence = root / "coverage/groups" / str(i)
                 evidence.mkdir(parents=True)
-                for name in ("coverage-group-plan.json", "ut-coverage-skip-manifest.json"):
-                    (evidence / name).touch()
-                profile.write_text(f"mode: set\ngroup{group}:1.1,1.2 1 1\n")
-            env = dict(PATH=f"{root}:{os.environ['PATH']}", RUNNER_TEMP=tmp, EXPECTED_HEAD_SHA="a"*40, COVERAGE_DIR=str(root/"coverage"))
-            subprocess.run(["bash", "-c", merge], cwd=tmp, check=True, capture_output=True, env=env)
+                plan = dict(groups=groups, selected_group=i, scope_sha256="plan", scope_count=2)
+                result = dict(source_sha=env["EXPECTED_HEAD_SHA"], producer_status="passed", malformed_events=0,
+                              started_packages=groups[i], skipped_tests=[], packages_without_tests=[],
+                              failed=[], package_timeouts=[])
+                (evidence / "coverage-group-plan.json").write_text(json.dumps(plan))
+                (evidence / "ut-coverage-skip-manifest.json").write_text(json.dumps(result))
+                profile.write_text(f"mode: set\na:1.1,1.2 1 {i}\nb:2.1,2.2 1 {1-i}\ngroup{i}:1.1,1.2 1 0\n")
+            def collect():
+                return subprocess.run(["bash", "-c", merge], cwd=tmp, capture_output=True, env=env)
+            success = collect()
+            self.assertEqual(success.returncode, 0, success.stderr)
             self.assertEqual((root / "ut-coverage.out").read_text(),
-                             "mode: set\ngroup0:1.1,1.2 1 1\ngroup1:1.1,1.2 1 1\n")
-            profile = root / "coverage/profiles/1/ut-coverage.out"
+                             "mode: set\na:1.1,1.2 1 1\nb:2.1,2.2 1 1\ngroup0:1.1,1.2 1 0\ngroup1:1.1,1.2 1 0\n")
+            self.assertEqual(json.loads((root / "combined-skip-manifest.json").read_text())["started_packages"], sum(groups, []))
+            env["EXPECTED_HEAD_SHA"] = "b"*40
+            self.assertNotEqual(collect().returncode, 0)
+            env["EXPECTED_HEAD_SHA"] = "a"*40
             profile.unlink()
-            for state in ("missing", "symlink", "invalid mode"):
-                with self.subTest(state=state):
-                    if state == "symlink":
-                        profile.symlink_to(root / "coverage/profiles/0/ut-coverage.out")
-                    if state == "invalid mode":
-                        profile.unlink()
-                        profile.write_text("mode: atomic\n")
-                    result = subprocess.run(["bash", "-c", merge], cwd=tmp, capture_output=True, env=env)
-                    self.assertNotEqual(result.returncode, 0)
+            self.assertNotEqual(collect().returncode, 0)
+            profile.symlink_to(root / "coverage/profiles/0/ut-coverage.out")
+            self.assertNotEqual(collect().returncode, 0)
+            profile.unlink()
+            for corrupt in ("mode: atomic\n", "mode: set\n", "mode: set\na 1 2\n", "mode: set\na 1 0",
+                            "mode: set\na 1 0\na 1 1\n", "mode: set\nb 1 1\na 1 0\n", "mode: set\npkg/pb/x 1 0\n"):
+                with self.subTest(corrupt=corrupt):
+                    profile.write_text(corrupt)
+                    self.assertNotEqual(collect().returncode, 0)
 
     def test_smoke_requires_pass_events_and_preserves_safe_failure_details(self):
         script = step_script("coverage_ut").split("\nphase_start cs_s3_smoke\n", 1)[1]

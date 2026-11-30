@@ -23,7 +23,10 @@ on:
         value: ${{ jobs.check_coverage_eligibility.outputs.route == 'legacy' && jobs.legacy.outputs.coverage_ready || jobs.check_coverage_eligibility.outputs.allowed }}
       coverage_status:
         description: "Terminal UT coverage producer status"
-        value: ${{ jobs['merge-coverage-groups'].outputs.status || jobs.legacy.outputs.coverage_status }}
+        value: >-
+          ${{ jobs.merge-coverage-groups.result == 'success' && 'passed' ||
+              (jobs.recoverable-coverage.result == 'failure' || jobs.merge-coverage-groups.result == 'failure') && 'failed' ||
+              jobs.legacy.outputs.coverage_status }}
     secrets:
       CS_COVERAGE_CAPACITY_READ: {required: false}
       CS_COVERAGE_CAPACITY_KUBECONFIG_JED: {required: false}
@@ -78,13 +81,10 @@ jobs:
       head_sha: ${{ steps.entry.outputs.head_sha }}
       head_repository: ${{ steps.entry.outputs.head_repository }}
       runner_labels: ${{ (steps.placement.outcome == 'success' && steps.placement.outputs.runner_labels) || '["",""]' }}
-      captured_at: ${{ steps.placement.outputs.captured_at || '0' }}
+      captured_at: ${{ (steps.placement.outcome == 'success' && steps.placement.outputs.captured_at) || '0' }}
     steps:
       - name: Start the Coverage preflight budget
-        id: tools
-        run: |
-          echo "COVERAGE_PREFLIGHT_STARTED=$(date +%s)" >> "$GITHUB_ENV"
-          if command -v kubectl >/dev/null; then echo 'kubectl=true' >> "$GITHUB_OUTPUT"; fi
+        run: echo "COVERAGE_PREFLIGHT_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           repository: matrixorigin/CI
@@ -93,6 +93,7 @@ jobs:
           sparse-checkout: |
             scripts/coverage_pr_entry.py
             scripts/coverage_cs_capacity.py
+            scripts/coverage_preflight_placement.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
@@ -118,13 +119,6 @@ jobs:
           name: real-pr-snapshot-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/real-pr-authorization.json
           if-no-files-found: error
-      - name: Set up kubectl for capacity discovery
-        if: steps.entry.outputs.allowed == 'true' && github.run_attempt == 1 && steps.tools.outputs.kubectl != 'true'
-        uses: azure/setup-kubectl@776406bce94f63e41d621b960d78ee25c8b76ede # v4
-        continue-on-error: true
-        timeout-minutes: 1
-        with:
-          version: v1.32.3
       - id: placement
         name: Select Coverage runners using verified CS capacity
         if: steps.entry.outputs.allowed == 'true' && github.run_attempt == 1
@@ -138,7 +132,7 @@ jobs:
           CS_COVERAGE_CAPACITY_KUBECONFIG_RUH: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
         run: |
           if (( $(date +%s) - COVERAGE_PREFLIGHT_STARTED < 240 )); then
-            python3 -I entry/scripts/coverage_cs_capacity.py --placement
+            timeout --kill-after=2s 40s bash entry/scripts/coverage_preflight_placement.sh
           fi
   # For PRs outside the tested trust/base scope, keep the pre-cutover CI path.
   legacy:
@@ -179,24 +173,21 @@ jobs:
     secrets: inherit
   merge-coverage-groups:
     needs: [check_coverage_eligibility, recoverable-coverage]
-    if: ${{ !cancelled() && needs.check_coverage_eligibility.outputs.allowed == 'true' }}
+    if: needs.recoverable-coverage.result == 'success'
     permissions:
       contents: read
       actions: read
     runs-on: ${{ vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 30
-    outputs:
-      status: ${{ job.status == 'success' && 'passed' || job.status == 'failure' && 'failed' || '' }}
     steps:
-    - name: Verify both selected workers succeeded
+    - name: Verify the selected worker IDs
       id: workers
       env:
-        RESULT: ${{ needs.recoverable-coverage.result }}
         GROUP0: ${{ needs.recoverable-coverage.outputs.group0_child }}
         GROUP1: ${{ needs.recoverable-coverage.outputs.group1_child }}
       run: |
-        if [[ "$RESULT" != success || ! "$GROUP0" =~ ^[1-9][0-9]*$ || ! "$GROUP1" =~ ^[1-9][0-9]*$ || "$GROUP0" == "$GROUP1" ]]; then
-          echo "::error::Coverage requires two distinct successful workers (group 0=$GROUP0, group 1=$GROUP1, result=$RESULT)"
+        if [[ ! "$GROUP0" =~ ^[1-9][0-9]*$ || ! "$GROUP1" =~ ^[1-9][0-9]*$ || "$GROUP0" == "$GROUP1" ]]; then
+          echo "::error::Coverage requires two distinct worker IDs (group 0=$GROUP0, group 1=$GROUP1)"
           exit 1
         fi
         directory=$(mktemp -d "$RUNNER_TEMP/ut-coverage.XXXXXX")
@@ -204,16 +195,10 @@ jobs:
     - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
       with:
         repository: matrixorigin/CI
-        ref: c48984d3f9a6aff6179b28aa3e3d5466141a56b7
+        ref: ${{ job.workflow_sha }}
         persist-credentials: false
-        sparse-checkout: |
-          scripts/coverage_two_groups_merge.py
-          scripts/compact_coverage_profile.go
+        sparse-checkout: scripts/coverage_two_groups_merge.py
         sparse-checkout-cone-mode: false
-    - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-      with:
-        go-version: '1.23'
-        cache: false
     - name: Download group 0 evidence
       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:
@@ -247,22 +232,7 @@ jobs:
         EXPECTED_HEAD_SHA: ${{ needs.check_coverage_eligibility.outputs.head_sha }}
         COVERAGE_DIR: ${{ steps.workers.outputs.directory }}
       run: |
-        set -euo pipefail
-        test -n "$EXPECTED_HEAD_SHA"
-        for group in 0 1; do
-          profile="$COVERAGE_DIR/profiles/$group/ut-coverage.out"
-          for file in "$profile" "$COVERAGE_DIR/groups/$group/coverage-group-plan.json" "$COVERAGE_DIR/groups/$group/ut-coverage-skip-manifest.json"; do
-            if [[ ! -f "$file" || -L "$file" ]]; then
-              echo "::error::Invalid coverage artifact: $file"
-              exit 1
-            fi
-          done
-          test "$(head -n 1 "$profile")" = 'mode: set'
-        done
-        python3 scripts/coverage_two_groups_merge.py "$COVERAGE_DIR/groups" combined-skip-manifest.json --expected-sha "$EXPECTED_HEAD_SHA" --group-count 2
-        cat "$COVERAGE_DIR/profiles/0/ut-coverage.out" > "$RUNNER_TEMP/ut-coverage.out"
-        tail -n +2 "$COVERAGE_DIR/profiles/1/ut-coverage.out" >> "$RUNNER_TEMP/ut-coverage.out"
-        go run scripts/compact_coverage_profile.go "$RUNNER_TEMP/ut-coverage.out"
+        python3 scripts/coverage_two_groups_merge.py "$COVERAGE_DIR" "$RUNNER_TEMP/ut-coverage.out" combined-skip-manifest.json --expected-sha "$EXPECTED_HEAD_SHA"
     - name: Upload combined UT coverage for existing consumer
       uses: matrixorigin/CI/actions/upload-artifact-with-retry@main
       with:
