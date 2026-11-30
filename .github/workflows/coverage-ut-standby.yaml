@@ -37,6 +37,18 @@ on:
       CS_COVERAGE_CAPACITY_READ:
         description: "Optional read-only Kubernetes capacity connections for the trusted preflight only"
         required: false
+      CS_COVERAGE_CAPACITY_KUBECONFIG_JED:
+        description: "Optional dedicated read-only JED kubeconfig for the trusted preflight only"
+        required: false
+      CS_COVERAGE_CAPACITY_KUBECONFIG_MTY:
+        description: "Optional dedicated read-only MTY kubeconfig for the trusted preflight only"
+        required: false
+      CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2:
+        description: "Optional dedicated read-only MNL2 kubeconfig for the trusted preflight only"
+        required: false
+      CS_COVERAGE_CAPACITY_KUBECONFIG_RUH:
+        description: "Optional dedicated read-only RUH kubeconfig for the trusted preflight only"
+        required: false
       CS_COVERAGE_CACHE_READ_TOKEN:
         required: false
       TEST_S3FS_ALIYUN:
@@ -87,7 +99,6 @@ jobs:
       allowed: ${{ steps.entry.outputs.allowed }}
       head_sha: ${{ steps.entry.outputs.head_sha }}
       head_repository: ${{ steps.entry.outputs.head_repository }}
-      first_pool_snapshot: ${{ steps.capacity.outputs.snapshot }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
@@ -97,7 +108,6 @@ jobs:
           sparse-checkout: |
             scripts/coverage_pr_entry.py
             scripts/coverage_cache_preflight.py
-            scripts/coverage_cs_capacity.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
@@ -156,21 +166,46 @@ jobs:
           name: real-pr-snapshot-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/real-pr-authorization.json
           if-no-files-found: error
+  # Optional capacity must not consume the mandatory authorization job budget.
+  read_cs_capacity:
+    name: Read CS capacity (optional)
+    needs: check_coverage_eligibility
+    if: >-
+      inputs.enable_cs_first_pool && needs.check_coverage_eligibility.outputs.route == 'cache' &&
+      needs.check_coverage_eligibility.outputs.allowed == 'true' && github.run_attempt == 1 &&
+      github.repository == 'matrixorigin/matrixone' && github.event_name == 'pull_request_target' &&
+      (github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/main' ||
+      (inputs.enable_4_2_dev && github.event.pull_request.base.ref == '4.2-dev' &&
+      github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/4.2-dev')) &&
+      (github.event.pull_request.base.ref == 'main' ||
+      (inputs.enable_4_2_dev && github.event.pull_request.base.ref == '4.2-dev'))
+    runs-on: ubuntu-latest
+    environment: ci
+    timeout-minutes: 2
+    continue-on-error: true
+    permissions:
+      contents: read
+    outputs:
+      snapshot: ${{ steps.capacity.outputs.snapshot }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        timeout-minutes: 1
+        with:
+          repository: matrixorigin/CI
+          ref: ${{ job.workflow_sha }}
+          path: entry
+          sparse-checkout: scripts/coverage_cs_capacity.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - id: capacity
         name: Read CS capacity before the first reservation
-        if: >-
-          inputs.enable_cs_first_pool && steps.entry.outputs.route == 'cache' &&
-          steps.entry.outputs.allowed == 'true' && github.run_attempt == 1 &&
-          github.repository == 'matrixorigin/matrixone' && github.event_name == 'pull_request_target' &&
-          (github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/main' ||
-          (inputs.enable_4_2_dev && github.event.pull_request.base.ref == '4.2-dev' &&
-          github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/4.2-dev')) &&
-          (github.event.pull_request.base.ref == 'main' ||
-          (inputs.enable_4_2_dev && github.event.pull_request.base.ref == '4.2-dev'))
         timeout-minutes: 1
-        continue-on-error: true
         env:
           CS_COVERAGE_CAPACITY_READ: ${{ secrets.CS_COVERAGE_CAPACITY_READ }}
+          CS_COVERAGE_CAPACITY_KUBECONFIG_JED: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_JED }}
+          CS_COVERAGE_CAPACITY_KUBECONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
+          CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2 }}
+          CS_COVERAGE_CAPACITY_KUBECONFIG_RUH: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
         run: python3 -I entry/scripts/coverage_cs_capacity.py
   # For PRs outside the tested trust/base scope, keep the pre-cutover CI path.
   legacy:
@@ -191,8 +226,11 @@ jobs:
       S3BUCKET: ${{ secrets.S3BUCKET }}
   ut-coverage-linux-x86:
     name: Route Coverage group ${{ matrix.group }}
-    needs: check_coverage_eligibility
-    if: needs.check_coverage_eligibility.outputs.allowed == 'true'
+    needs: [check_coverage_eligibility, read_cs_capacity]
+    # A skipped, failed or timed-out capacity job is not a failed authorization.
+    if: >-
+      !cancelled() && needs.check_coverage_eligibility.result == 'success' &&
+      needs.check_coverage_eligibility.outputs.allowed == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -209,7 +247,7 @@ jobs:
       source: ${{ needs.check_coverage_eligibility.outputs.head_repository }}
       head: ${{ needs.check_coverage_eligibility.outputs.head_sha }}
       enable_cs_site_retry: ${{ inputs.enable_cs_site_retry }}
-      first_pool_snapshot: ${{ needs.check_coverage_eligibility.outputs.first_pool_snapshot }}
+      first_pool_snapshot: ${{ needs.read_cs_capacity.result == 'success' && needs.read_cs_capacity.outputs.snapshot || '' }}
       enable_cs_first_pool: ${{ inputs.enable_cs_first_pool }}
       enable_4_2_dev: ${{ inputs.enable_4_2_dev }}
   merge-coverage-groups:
