@@ -5,6 +5,7 @@ import logging
 import argparse
 import fnmatch
 import json
+from bisect import bisect_left, bisect_right
 
 # 设置日志配置
 logging.basicConfig(
@@ -365,29 +366,43 @@ def parse_file_coverage(minimal_coverage,file='./pr_coverage.out'):
 
 
 def _parse_coverage_by_line(coverage_path, modified_lines, output_path):
-    """按行计数的覆盖率计算"""
+    """Count each modified line once across differently partitioned profiles."""
     logging.info(f"Starting to parse coverage file (by line): {coverage_path}")
-    
-    # 解析 coverage 文件，构建块列表
-    coverage_blocks = []
-    seen_blocks = set()
-    
+
+    # Go coverage block boundaries can differ between UT and BVT builds.
+    # Index only modified lines, then OR the hits from every matching block.
+    line_columns = {}
+    line_numbers = {}
+    matches = {}
+    for file_name, lines in modified_lines.items():
+        columns = {}
+        for line_num, mincol, maxcol in lines:
+            if line_num in columns:
+                old_min, old_max = columns[line_num]
+                columns[line_num] = min(old_min, mincol), max(old_max, maxcol)
+            else:
+                columns[line_num] = mincol, maxcol
+        line_columns[file_name] = columns
+        line_numbers[file_name] = sorted(columns)
+
     with open(coverage_path, 'r') as cov_file:
-        for line in cov_file:
-            if line.startswith('mode:'):
+        for raw_line in cov_file:
+            if raw_line.startswith('mode:'):
                 continue
-            parts = line.split(':')
+            parts = raw_line.split(':')
             if len(parts) < 2:
                 continue
-            
+
             file_name = normalize_path(parts[0])
+            if file_name not in line_columns:
+                continue
             line_info = parts[1].split()[0]
             executed_count = int(parts[1].split()[-1])
-            
+
             line_range = line_info.split(',')
             if len(line_range) != 2:
                 continue
-            
+
             try:
                 start_line = int(line_range[0].split('.')[0])
                 end_line = int(line_range[1].split('.')[0])
@@ -395,43 +410,31 @@ def _parse_coverage_by_line(coverage_path, modified_lines, output_path):
                 end_col = int(line_range[1].split('.')[1])
             except ValueError:
                 continue
-            
-            block_key = (file_name, start_line, end_line, start_col, end_col)
-            if block_key in seen_blocks:
-                continue
-            seen_blocks.add(block_key)
-            
-            coverage_blocks.append({
-                'file': file_name,
+
+            block = {
                 'start_line': start_line, 'end_line': end_line,
                 'start_col': start_col, 'end_col': end_col,
-                'executed': executed_count > 0,
-                'raw_line': line,
-            })
-    
-    # 按行统计
-    total_lines = 0
-    covered_lines = 0
-    matched_raw_lines = set()
-    
-    for file_name, lines in modified_lines.items():
-        for modified_line, mincol, maxcol in lines:
-            for block in coverage_blocks:
-                if block['file'] != file_name:
+            }
+            numbers = line_numbers[file_name]
+            for line_num in numbers[bisect_left(numbers, start_line):bisect_right(numbers, end_line)]:
+                mincol, maxcol = line_columns[file_name][line_num]
+                if not _line_matches_block(line_num, mincol, maxcol, block):
                     continue
-                if _line_matches_block(modified_line, mincol, maxcol, block):
-                    total_lines += 1
-                    if block['executed']:
-                        covered_lines += 1
-                    matched_raw_lines.add(block['raw_line'])
-                    break
-    
-    # 写入输出文件
+                key = file_name, line_num
+                covered, selected = matches.get(key, (False, None))
+                if executed_count > 0:
+                    matches[key] = True, raw_line
+                elif selected is None:
+                    matches[key] = covered, raw_line
+
+    total_lines = len(matches)
+    covered_lines = sum(covered for covered, _ in matches.values())
+    selected_blocks = {raw for _, raw in matches.values()}
     with open(output_path, 'w') as f:
         f.write('mode: set\n')
-        for line in matched_raw_lines:
-            f.write(line)
-    
+        for raw_line in sorted(selected_blocks):
+            f.write(raw_line)
+
     coverage_pct = (covered_lines / total_lines) if total_lines > 0 else 1
     logging.info(f"Line-based coverage: {covered_lines}/{total_lines} = {coverage_pct:.2%}")
     return total_lines, covered_lines, coverage_pct

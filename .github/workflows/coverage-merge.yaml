@@ -187,6 +187,7 @@ jobs:
           python CI/scripts/parse_coverage.py \
             -coverage_files "${coverage_files[@]}" \
             -diff_path "$GITHUB_WORKSPACE/matrixone/diff.patch" \
+            -count_by_line \
             -minimal_coverage 0.75 \
             -summary_path "$GITHUB_WORKSPACE/coverage-summary.json" \
             2>&1 | tee "${RUNNER_TEMP}/coverage-parser.log"

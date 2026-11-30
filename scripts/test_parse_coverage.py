@@ -468,6 +468,38 @@ github.com/matrixorigin/matrixone/pkg/b.go:1.1,5.2 3 1
         assert covered == 2  # 两个块都至少被一个测试覆盖
         assert pct == 1.0
 
+    @pytest.mark.parametrize("reverse_profiles", [False, True])
+    def test_changed_line_coverage_is_monotonic_across_block_layouts(
+        self, tmp_path, reverse_profiles
+    ):
+        """A zero-hit BVT block must not undo a UT hit on the same source line."""
+        ut = tmp_path / "ut.out"
+        ut.write_text("""\
+mode: set
+github.com/matrixorigin/matrixone/pkg/a.go:10.1,12.5 1 1
+github.com/matrixorigin/matrixone/pkg/a.go:13.1,14.5 1 0
+""")
+        bvt = tmp_path / "bvt.out"
+        bvt.write_text("""\
+mode: set
+github.com/matrixorigin/matrixone/pkg/a.go:11.3,12.1 1 0
+github.com/matrixorigin/matrixone/pkg/a.go:13.3,14.2 1 1
+github.com/matrixorigin/matrixone/pkg/a.go:16.1,16.10 1 0
+""")
+        profiles = (bvt, ut) if reverse_profiles else (ut, bvt)
+        merged = tmp_path / "merged.out"
+        merge_coverage_files(str(merged), *(str(profile) for profile in profiles))
+
+        changed = {"pkg/a.go": [(11, 3, 8), (13, 3, 8), (16, 1, 8)]}
+        report = tmp_path / "pr_coverage.out"
+        total, covered, pct = parse_coverage_and_generate_report(
+            str(merged), changed, str(report), count_by_line=True
+        )
+        assert (total, covered, pct) == (3, 2, 2 / 3)
+        selected = report.read_text()
+        assert "pkg/a.go:10.1,12.5 1 1" in selected
+        assert "pkg/a.go:13.3,14.2 1 1" in selected
+
 
 class TestEndToEnd:
     """端到端测试"""
