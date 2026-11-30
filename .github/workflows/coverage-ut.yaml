@@ -72,7 +72,9 @@ jobs:
   check_coverage_eligibility:
     runs-on: ${{ vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
     environment: ci
-    timeout-minutes: 5
+    # Runner initialization precedes the first timestamp. Preserve the five-minute
+    # authorization window plus room for the bounded optional lookup.
+    timeout-minutes: 6
     permissions:
       contents: read
     outputs:
