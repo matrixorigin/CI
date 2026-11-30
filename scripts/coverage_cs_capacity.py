@@ -91,13 +91,10 @@ def tolerates(taint, toleration):
             and toleration.get("value", "") == taint.get("value", ""))
 
 
-def node_availability(node, template, host):
+def node_availability(node, template):
     """Return eligibility for a new pod and for registration of an already bound pod."""
     conditions = {c["type"]: c["status"] for c in node["status"]["conditions"]}
-    selector = template["nodeSelector"]
     labels = node["metadata"]["labels"]
-    if selector.get("kubernetes.io/hostname") != host or template.get("nodeName", host) != host:
-        return None, False
     pressures = ("MemoryPressure", "DiskPressure", "PIDPressure")
     untolerated = {taint["effect"] for taint in node["spec"].get("taints", [])
                    if taint["effect"] in ("NoSchedule", "NoExecute")
@@ -108,7 +105,7 @@ def node_availability(node, template, host):
     healthy = (conditions.get("Ready") == "True" and all(conditions.get(k) == "False" for k in pressures)
                and conditions.get("NetworkUnavailable", "False") == "False")
     if (node["spec"].get("unschedulable", False) or "NoSchedule" in untolerated
-            or any(labels.get(k) != v for k, v in selector.items())):
+            or any(labels.get(k) != v for k, v in template["nodeSelector"].items())):
         return False, healthy
     # These constraints need the Kubernetes scheduler to evaluate a new pod.
     if (not healthy or any(affinity.get("requiredDuringSchedulingIgnoredDuringExecution")
@@ -208,7 +205,7 @@ def pool_offer(ars, node, drives, active_pods, active_set):
     pool, spec = ars["metadata"]["name"], ars["spec"]
     host = node["metadata"]["name"]
     template = spec["template"]["spec"]
-    schedulable, healthy = node_availability(node, template, host)
+    schedulable, healthy = node_availability(node, template)
     replicas = active_set["spec"].get("replicas", 0)  # Zero is omitted by ARC.
     limit = spec.get("maxRunners")
     if type(replicas) is not int or replicas < 0 or (limit is not None and (type(limit) is not int or limit < 0)):
@@ -266,38 +263,56 @@ def pool_offer(ars, node, drives, active_pods, active_set):
     return row, possible_idle, registering
 
 
-def cold_offer(ars, active_set, node, drives, get_items):
-    host = node["metadata"]["name"]
-    pods = get_items(PODS_PATH, {"fieldSelector": f"spec.nodeName={host},status.phase!=Succeeded,status.phase!=Failed"})
-    active = [p for p in pods if p["spec"].get("nodeName") == host
-              and p["status"]["phase"] not in ("Succeeded", "Failed")]
-    return pool_offer(ars, node, drives, active, active_set)
-
-
-def cold_capacity(pools, get_items, deadline):
-    nodes = {n["metadata"]["name"]: n for n in get_items(NODES_PATH, {})}
+def eligible_work_drives(get_items):
     storage_class, = [c for c in get_items(CLASSES_PATH, {"fieldSelector": f"metadata.name={WORK_CLASS}"})
                       if c["metadata"]["name"] == WORK_CLASS]
     if (storage_class["provisioner"] != "directpv-min-io"
             or storage_class["parameters"].get("directpv.min.io/tier") != "ephemeral"
             or storage_class["volumeBindingMode"] != "WaitForFirstConsumer"):
-        return []
+        raise ValueError("unsupported Coverage work storage class")
     drives = get_items(DRIVES_PATH, {"labelSelector": "directpv.min.io/tier=ephemeral"})
     if terms := storage_class.get("allowedTopologies"):
         drives = [d for d in drives if any(
             all(d["status"].get("topology", {}).get(req["key"]) in req["values"]
                 for req in term["matchLabelExpressions"])
             for term in terms)]
-    offers = []
+    return drives
+
+
+def cold_offer(ars, active_set, node, drive_read, get_items):
+    host = node["metadata"]["name"]
+    pods = get_items(PODS_PATH, {"fieldSelector": f"spec.nodeName={host},status.phase!=Succeeded,status.phase!=Failed"})
+    active = [p for p in pods if p["spec"].get("nodeName") == host
+              and p["status"]["phase"] not in ("Succeeded", "Failed")]
+    return pool_offer(ars, node, drive_read.result(), active, active_set)
+
+
+def cold_capacity(pools, get_items, deadline):
+    # All nodes share the same storage inventory. Read it alongside nodes and bound pods.
+    drive_read = start_read(eligible_work_drives, get_items)
+    nodes = get_items(NODES_PATH, {})
+    offers, rows = [], []
     for ars, active_set in pools:
         pool = ars["metadata"]["name"]
         host = f"mo-standard-{pool.split('-')[3][1:]}"
-        if host in nodes:
-            offers.append(start_read(cold_offer, ars, active_set, nodes[host], drives, get_items))
+        template = ars["spec"]["template"]["spec"]
+        node_name = template.get("nodeName")
+        pinned = (template.get("nodeSelector", {}).get("kubernetes.io/hostname") == host
+                  and (not node_name or node_name == host))
+        # The scheduler uses the hostname label, but the worker checks the actual cache node name.
+        matches = [n for n in nodes
+                   if host in (n["metadata"]["name"], n["metadata"].get("labels", {}).get("kubernetes.io/hostname"))
+                   and (not node_name or n["metadata"]["name"] == node_name)]
+        if pinned and len(matches) == 1 and matches[0]["metadata"]["name"] == host:
+            offers.append(start_read(cold_offer, ars, active_set, matches[0], drive_read, get_items))
+        else:
+            row = {"pool": pool, "slots": 0, "pending": 0}
+            if not pinned or matches:
+                row["unverified"] = True
+            rows.append((row, None, 0))  # ARC may still have registered runners.
 
     # A failed or streaming node must not discard offers from its peers.
     done, _ = wait_for_reads(offers, timeout=max(0, deadline - time.monotonic()))
-    rows = []
     for offer in offers:
         if offer in done:
             with suppress(*READ_ERRORS):
@@ -327,9 +342,10 @@ def two_idle_runners(idle, exclude=()):
 
 def collect_site(site, get_items, report_idle=None, *, deadline=None, exclude=()):
     """Return aggregate slots only; do not carry Kubernetes objects into Actions outputs."""
+    sets_read = start_read(get_items, ERS_PATH, {})
     scales = [ars for ars in get_items(ARS_PATH, {})
               if ars["metadata"]["name"] in POOLS and ars["metadata"]["name"].startswith(f"cs-{site}-")]
-    ephemeral_sets = get_items(ERS_PATH, {})
+    ephemeral_sets = sets_read.result()
     pools = [(ars, active_set) for ars in scales if (active_set := active_coverage_set(ars, ephemeral_sets))]
     if not pools:
         return []
@@ -361,6 +377,9 @@ def collect_site(site, get_items, report_idle=None, *, deadline=None, exclude=()
                     return []
 
     rows = cold_read.result() if cold_read is not None else cold_capacity(pools, get_items, deadline)
+    if idle_read is None and any(possible_idle is None for _, possible_idle, _ in rows):
+        idle_read = start_read(read_online_runners, pools, get_items)
+        wait_for_reads([idle_read], timeout=max(0, min(KUBE_READ_SECONDS, deadline - time.monotonic())))
     online_runners = idle_read.result() if idle_read is not None and idle_read.done() else {}
     for row, possible_idle, registering in rows:
         spare, registered = online_runners.get(row["pool"], (0 if possible_idle == 0 else None, None))

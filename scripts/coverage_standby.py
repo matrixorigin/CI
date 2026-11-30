@@ -36,8 +36,11 @@ FIRST_POOL_MAX_AGE = 180
 POOL_WAIT_SECONDS = 180
 CAPACITY_RECHECK_SECONDS = 5 * 60
 MAX_RESERVATIONS = 4
-# Leave the rest of the hosted job for the admitted worker's execution.
-SELECTOR_RESERVATION_SECONDS = 30 * 60
+# A replacement may take longer than one capacity check to start. Its
+# unchanged ARC state must eventually yield to another verified cold offer.
+LONG_QUEUE_SECONDS = 30 * 60
+LONG_QUEUE_RECHECK_SECONDS = 15 * 60
+SELECTOR_RESERVATION_SECONDS = 84 * 60
 WORKER_READ_RECOVERY_SECONDS = 90
 # A running or completed worker can outlast one GitHub quota window.
 RESULT_RATE_LIMIT_RECOVERY_SECONDS = 60 * 60
@@ -863,15 +866,17 @@ def select_worker(t, label, deadline):
     sibling_done_selecting = False
     peer_pool = None
 
-    def offers(ended, startup_until):
+    def offers(ended, queued_at):
         nonlocal peer_pool
         held = tuple(attempted[-1:])
         receipt = capacity.snapshot(configs, placement=True, exclude=held)
-        in_grace = time.monotonic() < startup_until
+        age = time.monotonic() - queued_at
+        in_grace = age < CAPACITY_RECHECK_SECONDS
         moved_from_cs_pool = any(p in FIRST_CS_POOLS for p in attempted[:-1])
+        protect_replacement = moved_from_cs_pool and age < LONG_QUEUE_SECONDS
         starting = not ended and any(
             row["pool"] in held and row.get("provisioning")
-            and (in_grace or (moved_from_cs_pool and row["pending"] <= row["slots"]))
+            and (in_grace or (protect_replacement and row["pending"] <= row["slots"]))
             for row in receipt["pools"])
         options = capacity.placement_options(receipt, t["parent"], attempted, ended=ended, starting=starting,
                                              keep_current=in_grace and not ended, peer_pool=peer_pool)
@@ -880,9 +885,9 @@ def select_worker(t, label, deadline):
             peer_pool = options[1 - t["group"]][0]
         return together, alone, starting
 
-    def placement(ended=False, startup_until=0):
+    def placement(ended=False, queued_at=0):
         nonlocal sibling_done_selecting
-        together, alone, starting = offers(ended, startup_until)
+        together, alone, starting = offers(ended, queued_at)
         if together == alone or sibling_done_selecting:
             return alone, starting
         since = time.monotonic()
@@ -892,7 +897,7 @@ def select_worker(t, label, deadline):
             # A metadata cooldown can outlive the capacity it was meant to route.
             if deadline - time.monotonic() <= capacity.SNAPSHOT_SECONDS:
                 return None, False
-            together, alone, starting = offers(ended, startup_until)
+            together, alone, starting = offers(ended, queued_at)
         # Missing peer metadata favors CS for either group.
         use_alone = sibling_done_selecting or (waiting is None and t["group"] == 1)
         return (alone if use_alone else together), starting
@@ -932,7 +937,7 @@ def select_worker(t, label, deadline):
             starting = False
             if ((ended or unassigned(job)) and len(attempted) < MAX_RESERVATIONS
                     and deadline - time.monotonic() > capacity.SNAPSHOT_SECONDS):
-                replacement, starting = placement(ended, startup_until)
+                replacement, starting = placement(ended, queued_at)
                 if ended and replacement is None and capacity.LABEL not in attempted:
                     replacement = capacity.LABEL
             if replacement is not None:
@@ -947,8 +952,17 @@ def select_worker(t, label, deadline):
             if not ready_to_grant(job, pool):
                 print(f"Group {t['group']}: keeping its reservation on {label}", flush=True)
             now = time.monotonic()
-            checkpoint = startup_until if starting and now < startup_until else now + CAPACITY_RECHECK_SECONDS
-            interval = 30
+            # Keep the last live reservation even when no more moves are allowed.
+            long_queue = now >= queued_at + LONG_QUEUE_SECONDS
+            interval = 60 if long_queue or len(attempted) >= MAX_RESERVATIONS else 30
+            if len(attempted) >= MAX_RESERVATIONS:
+                checkpoint = deadline
+            elif long_queue:
+                checkpoint = now + LONG_QUEUE_RECHECK_SECONDS
+            elif starting and now < startup_until:
+                checkpoint = startup_until
+            else:
+                checkpoint = min(now + CAPACITY_RECHECK_SECONDS, queued_at + LONG_QUEUE_SECONDS)
     raise TimeoutError(f"Coverage group {t['group']} could not acquire a runner within its queue budget")
 
 
@@ -960,9 +974,9 @@ def choose():
              head=os.environ["HEAD"], source=os.environ["SOURCE"], pr=int(os.environ["PR"]), title_version=2)
     check(t["group"] in (0, 1) and re.fullmatch("[a-f0-9]{40}", t["head"]), "invalid input")
     parent_meta(t, deadline=deadline)
-    label = capacity.LABEL
     if attempt > 1:
         require_previous_grants_terminal(t)
+        label = None  # Take a fresh snapshot for the groups still waiting in this attempt.
     else:
         label = os.environ.get("COVERAGE_INITIAL_LABEL") or capacity.LABEL
         check(label in FIRST_CS_POOLS or label == capacity.LABEL or (label == capacity.SHANGHAI and t["group"] == 1),

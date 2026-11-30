@@ -84,7 +84,7 @@ jobs:
         if-no-files-found: error
     - id: select
       name: Reserve a runner with bounded reassignment
-      timeout-minutes: 31
+      timeout-minutes: 85
       env:
         PR: ${{ github.event.pull_request.number }}
         GROUP: ${{ inputs.group }}

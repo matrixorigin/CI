@@ -6,15 +6,21 @@ groups under one 15-second budget. When it sees two spare online runners,
 both groups request the shared CS label immediately. Each group has its own
 reservation, so it can move independently if another run takes the observed
 capacity. This costs one hosted selector and one initial child dispatch per
-group. A failed-job rerun rechecks the live PR and shares the same admission
-and collection path.
+group. A failed-job rerun rechecks the live PR and confirms the group's
+previously granted workers have finished. It takes a fresh capacity snapshot
+before dispatching its first reservation.
 
 For fewer than two spare runners, preflight checks CPU, memory, the node's
 allocatable Pod count and space for a complete DirectPV work volume. Pending ARC replicas consume slots.
-The online read gets a 250-millisecond head start. Once two sites have
+The two ARC set lists can be read concurrently. The online read gets a
+250-millisecond head start over the cold scan. Node and Pod reads overlap
+the single storage inventory for each site. Once two sites have
 cold offers, other sites can still report idle runners during the first
 six seconds of the snapshot. The collector keeps
-completed node offers when another node times out. An incomplete inventory
+completed node offers when another node times out. When a successful node list
+shows a pool's host has been removed, that host has no cold slots. ARC must
+also confirm its remaining registered runners before the pool can count as
+exhausted. An incomplete inventory
 can route work to verified CS pools. Unmatched groups use the shared CS label.
 When complete inventory shows one CS slot for two waiting groups, group 0
 takes CS and group 1 can use Shanghai. The last waiting group prefers any
@@ -40,16 +46,21 @@ demand fits or a healthy bound runner is registering. Cordoning a healthy
 node or adding a `NoSchedule` taint leaves its bound runner time to register.
 An unhealthy node or an untolerated `NoExecute` taint ends that protection.
 Further requests for the remaining disk cannot revoke that bound runner's
-startup window. After moving from an exact CS pool, a replacement keeps its
-place beyond the window while its startup demand still fits.
+startup window. After moving from an exact CS pool, a replacement with
+startup demand that still fits gets up to 30 minutes from its own dispatch
+before another verified cold pool can take over.
 A pod in container or init-container backoff still occupies CPU, memory
 and a runner slot. It cannot justify waiting for registration. A ready
 alternative can take over at any check. When the current pool is full or
 its runner is in backoff, a previously tried cold pool with fresh capacity
 can take over. A renewed CS shortage also allows a return to Shanghai.
-Further checks are five minutes apart within the 30-minute
-selection budget. A finished reservation can be replaced with a cold pool.
-Each group can try at most four placements.
+Capacity is rechecked every five minutes, then every 15 minutes after the
+current reservation has waited 30 minutes. A finished reservation can be
+replaced with a cold pool. Each group can try up to four placements, including
+its first. After the fourth, it waits for assignment without further
+capacity reads. A live reservation with no verified alternative keeps its
+queue position for the remainder of the 84-minute selection budget. Selection
+and waiting for the UT result share the hosted job's six-hour limit.
 
 The selector checks assignment immediately before withdrawal and waits for
 the previous child to end before replacing it. GitHub can take up to five

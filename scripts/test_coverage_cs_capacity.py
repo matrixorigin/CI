@@ -127,7 +127,7 @@ class Capacity(unittest.TestCase):
                 rows = cap.collect_site("jed", get, idle.append)
                 self.assertEqual(idle, [{"cs-jed-nc-n1-pr-v1": available}] if available else [])
                 if available == 2:
-                    self.assertEqual(paths, [cap.ARS_PATH, cap.ERS_PATH, cap.RUNNERS_PATH])
+                    self.assertCountEqual(paths, [cap.ARS_PATH, cap.ERS_PATH, cap.RUNNERS_PATH])
                 else:
                     self.assertIn(cap.DRIVES_PATH, paths)
                     self.assertEqual(paths.count(cap.RUNNERS_PATH), 1)
@@ -328,6 +328,43 @@ class Capacity(unittest.TestCase):
                 row, = cap.collect_site("jed", site_reader("jed", [160], **setup))
                 self.assertEqual(cap.placement_labels({"pools": [row, *other_pools]}, 42), [mty, fallback])
 
+        for states, expected in (([], [mty, cap.SHANGHAI]), (None, [mty, cap.LABEL]),
+                                 ([{"phase": "Running", "ready": True}], [jed, mty])):
+            with self.subTest(removed_node=True, registered=states):
+                reader = site_reader("jed", [160], runner_states=states or [])
+
+                def removed_node(path, filters):
+                    if path == cap.NODES_PATH:
+                        return []
+                    if path == cap.RUNNERS_PATH and states is None:
+                        raise OSError("ARC unavailable")
+                    return reader(path, filters)
+
+                row, = cap.collect_site("jed", removed_node)
+                self.assertEqual(row["slots"], 0)
+                self.assertEqual(cap.placement_labels({"pools": [row, *other_pools]}, 42), expected)
+
+    def test_ambiguous_cache_node_cannot_authorize_cold_placement_or_overflow(self):
+        for layout in ("renamed", "duplicate hostname", "unpinned"):
+            with self.subTest(layout=layout):
+                read = site_reader("jed", [160])
+
+                def inventory(path, filters):
+                    if path == cap.PODS_PATH:
+                        self.fail("the worker requires the expected physical cache node")
+                    items = read(path, filters)
+                    if path == cap.NODES_PATH:
+                        node, = items
+                        renamed = {**node, "metadata": {**node["metadata"], "name": "replacement"}}
+                        return [node, renamed] if layout == "duplicate hostname" else [renamed]
+                    if path == cap.ARS_PATH and layout == "unpinned":
+                        del items[0]["spec"]["template"]["spec"]["nodeSelector"]["kubernetes.io/hostname"]
+                    return items
+
+                row, = cap.collect_site("jed", inventory)
+                self.assertEqual(row["slots"], 0)
+                self.assertTrue(row["unverified"])
+
     def test_bound_runner_slot_is_available_only_with_idle_arc_status(self):
         ready = {"ready": True, "phase": "Running"}
         for name, state, limit, expected, uncertain in (
@@ -429,6 +466,8 @@ class Capacity(unittest.TestCase):
                     raise OSError("pod inventory unavailable")
                 self.assertTrue(pod_reads[2].wait(1))
                 return first(path, filters)
+            if path == cap.DRIVES_PATH:
+                self.assertTrue(pod_reads[1].wait(1), "node reads must fit the same budget as storage")
             rows = first(path, filters)
             if path in (cap.NODES_PATH, cap.ARS_PATH, cap.ERS_PATH, cap.DRIVES_PATH):
                 return rows + second(path, filters)

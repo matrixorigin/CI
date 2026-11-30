@@ -4,6 +4,7 @@ import os
 import tempfile
 import urllib.error
 from io import BytesIO
+from itertools import chain, repeat
 from pathlib import Path
 from unittest.mock import ANY, Mock, patch
 from scripts import coverage_standby as s
@@ -1344,7 +1345,7 @@ class QueueRecovery(unittest.TestCase):
 
     def run_case(self, initial, *, offers=(), assignments=(), snapshot_delay=0, retry_after=None, job_state=None,
                  cancel_error=None, cancel_delay=0, dispatch_error=None, winner=52, error=None, cleanup=False,
-                 group=1, sibling_steps=(), placement_time="1000"):
+                 group=1, sibling_steps=(), placement_time="1000", attempt=1):
         now = 1000
         next_request = 0
         rejected_payload = None
@@ -1352,7 +1353,7 @@ class QueueRecovery(unittest.TestCase):
         offers = iter(offers)
         sibling_steps = iter(sibling_steps)
         assignments = dict(assignments)
-        parent = dict(id=42, run_attempt=1, repository={"full_name": s.REPO}, path=s.ENTRY,
+        parent = dict(id=42, run_attempt=attempt, repository={"full_name": s.REPO}, path=s.ENTRY,
                       event="pull_request_target", head_repository={"full_name": "fork/matrixone"},
                       head_sha="a" * 40, status="in_progress", conclusion=None)
 
@@ -1367,14 +1368,17 @@ class QueueRecovery(unittest.TestCase):
                 return {"object": {"sha": "b" * 40}}, now
             if path == "/actions/runs/42":
                 return parent, now
-            if path == "/actions/runs/42/attempts/1/jobs?per_page=100&page=1":
+            if path == "/actions/runs/42/artifacts?per_page=100&page=1":
+                events.append(("previous grants",))
+                return {"artifacts": []}, now
+            if path == f"/actions/runs/42/attempts/{attempt}/jobs?per_page=100&page=1":
                 events.append(("sibling",))
                 outcome = next(sibling_steps)
                 if isinstance(outcome, urllib.error.HTTPError):
                     next_request = now + int((outcome.headers or {}).get("Retry-After", 0))
                     raise outcome
                 jobs = [] if outcome is None else [dict(name=f"Route Coverage group {1-group} / GROUP{1-group}",
-                    run_id=42, run_attempt=1, status="in_progress", conclusion=None,
+                    run_id=42, run_attempt=attempt, status="in_progress", conclusion=None,
                     steps=[dict(name=s.GRANT_STEP, conclusion=None if outcome == "pending" else outcome)])]
                 return {"jobs": jobs}, now
             if path == f"/actions/workflows/{s.WORKER}/dispatches":
@@ -1439,7 +1443,7 @@ class QueueRecovery(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            env = dict(GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="1", GROUP=str(group), HEAD="a" * 40,
+            env = dict(GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT=str(attempt), GROUP=str(group), HEAD="a" * 40,
                        SOURCE="fork/matrixone", PR="33174", COVERAGE_INITIAL_LABEL=initial,
                        COVERAGE_PLACEMENT_CAPTURED_AT=placement_time, RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(root / "outputs"),
                        GITHUB_ENV=str(root / "env"), COVERAGE_API_RETRY_AT="0")
@@ -1509,7 +1513,7 @@ class QueueRecovery(unittest.TestCase):
                 expected.extend([("refresh",), ("cancel", child), ("terminal", child)])
         # A fifth offer must not withdraw the fourth worker while it provisions.
         self.assertEqual(self.run_case(self.primary, offers=offers + [[(self.primary, 1)]],
-                                      assignments=[(54, 360)], winner=54), expected)
+                                      assignments=[(54, 35 * 60)], winner=54), expected)
 
     def test_two_cold_pools_keep_separate_reservations_and_split_a_shared_pool(self):
         both = [(self.primary, 1), (self.alternate, 1)]
@@ -1576,6 +1580,20 @@ class QueueRecovery(unittest.TestCase):
                 self.assertEqual([e[-1] for e in events if e[0] == "dispatch"], routes)
                 self.assertEqual(events.count(("refresh",)), 2 if assignment else 3)
 
+    def test_unregistered_replacement_can_finish_or_yield_to_another_cold_pool(self):
+        from scripts.test_coverage_cs_capacity import site_reader
+
+        creating = {"phase": "Pending", "containerStatuses": [
+            {"name": "runner", "state": {"waiting": {"reason": "ContainerCreating"}}}]}
+        held, = s.capacity.collect_site("ruh", site_reader("ruh", [0], node_id=0, replicas=1, pod_statuses=[creating]))
+        third = "cs-mnl2-nc-n1-pr-v1"
+        for winner, delay in ((52, 22 * 60), (53, 0)):
+            with self.subTest(winner=winner):
+                offers = chain([[(self.alternate, 1)]], repeat([(self.alternate, held), (third, 1)]))
+                events = self.run_case(self.primary, offers=offers, assignments={winner: delay}, winner=winner)
+                self.assertEqual([e[-1] for e in events if e[0] == "dispatch"],
+                                 [self.primary, self.alternate] + ([third] if winner == 53 else []))
+
     def test_two_groups_split_cold_offers_after_shared_or_exact_reservations(self):
         offers = [(self.primary, 1), (self.alternate, 1)]
         for held in (s.capacity.LABEL, "cs-jed-nc-n1-pr-v1"):
@@ -1638,11 +1656,19 @@ class QueueRecovery(unittest.TestCase):
 
     def test_shared_reservation_stays_queued_while_capacity_is_unknown(self):
         shared = s.capacity.LABEL
-        # The original #33450 group obtained its runner after 25m11s.
-        before_deadline = [("dispatch", 51, shared)] + [("refresh",)] * 5
-        self.assertEqual(self.run_case(shared, assignments=[(51, 25 * 60 + 11)], winner=51), before_deadline)
-        self.assertEqual(self.run_case(shared, error=(TimeoutError, "within its queue budget"), cleanup=True),
-                         before_deadline + [("cancel", 51)])
+        # Both waits ended with real Coverage UTs on the shared production queue.
+        for delay in (25 * 60 + 11, 58 * 60 + 9):
+            with self.subTest(delay=delay):
+                events = self.run_case(shared, assignments={51: delay}, winner=51)
+                self.assertEqual([e for e in events if e[0] != "refresh"], [("dispatch", 51, shared)])
+        events = self.run_case(shared, error=(TimeoutError, "within its queue budget"), cleanup=True)
+        self.assertEqual([e for e in events if e[0] != "refresh"], [("dispatch", 51, shared), ("cancel", 51)])
+        self.assertLess(events.count(("refresh",)), s.SELECTOR_RESERVATION_SECONDS // s.CAPACITY_RECHECK_SECONDS)
+
+    def test_failed_group_retry_dispatches_directly_to_current_capacity(self):
+        events = self.run_case(s.capacity.LABEL, attempt=2, offers=[[(self.alternate, 2)]],
+                               assignments={51: 0}, winner=51)
+        self.assertEqual(events, [("previous grants",), ("refresh",), ("dispatch", 51, self.alternate)])
 
     def test_shanghai_keeps_its_place_while_cs_is_full(self):
         full = [(label, 0) for label in s.capacity.POOLS]
@@ -1797,7 +1823,8 @@ class Progress(unittest.TestCase):
         for code, headers, deadline, success, expected_sleep in (
             (429, {"Retry-After": "60"}, 85, True, [60]),
             (429, {"Retry-After": "120"}, 130, True, [120]),
-            (429, {"Retry-After": "1800"}, s.SELECTOR_RESERVATION_SECONDS, False, []),
+            (429, {"Retry-After": "1800"}, 1800, False, []),
+            (429, {"Retry-After": "1800"}, s.SELECTOR_RESERVATION_SECONDS, True, [1800]),
             (429, {"Retry-After": "60"}, 50, False, []),
             (403, {}, 85, False, []),
             (503, {}, 24, False, [5, 10]),
