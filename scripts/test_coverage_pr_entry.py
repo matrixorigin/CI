@@ -472,7 +472,6 @@ class EntryTest(unittest.TestCase):
         caller = (ROOT/".github/workflows/coverage-ut.yaml").read_text()
         for output in ("coverage_ready:", "coverage_status:", "bvt_generation:"):
             self.assertIn(output, caller.split("jobs:\n", 1)[0])
-        self.assertIn("python3 scripts/coverage_group_collect.py", caller)
         self.assertIn("python3 scripts/coverage_two_groups_merge.py", caller)
 
     def test_fallback_keeps_the_legacy_body_with_updated_runner_and_storage_policy(self):

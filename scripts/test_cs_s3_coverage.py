@@ -245,23 +245,33 @@ class CSS3CoverageTest(unittest.TestCase):
             root = Path(tmp)
             scripts = root / "scripts"
             scripts.mkdir()
-            for name in ("coverage_group_collect.py", "coverage_two_groups_merge.py"):
-                (scripts / name).touch()
+            (scripts / "coverage_two_groups_merge.py").touch()
             go = root / "go"
             go.write_text("#!/bin/bash\nexit 0\n")
             go.chmod(0o755)
             for group in (0, 1):
-                profile = root / "selected/profiles" / str(group) / "ut-coverage.out"
+                profile = root / "coverage/profiles" / str(group) / "ut-coverage.out"
                 profile.parent.mkdir(parents=True)
+                evidence = root / "coverage/groups" / str(group)
+                evidence.mkdir(parents=True)
+                for name in ("coverage-group-plan.json", "ut-coverage-skip-manifest.json"):
+                    (evidence / name).touch()
                 profile.write_text(f"mode: set\ngroup{group}:1.1,1.2 1 1\n")
-            env = dict(PATH=f"{root}:{os.environ['PATH']}", RUNNER_TEMP=tmp, EXPECTED_HEAD_SHA="a"*40,
-                       GROUP_COUNT="2", GITHUB_RUN_ID="42")
+            env = dict(PATH=f"{root}:{os.environ['PATH']}", RUNNER_TEMP=tmp, EXPECTED_HEAD_SHA="a"*40, COVERAGE_DIR=str(root/"coverage"))
             subprocess.run(["bash", "-c", merge], cwd=tmp, check=True, capture_output=True, env=env)
             self.assertEqual((root / "ut-coverage.out").read_text(),
                              "mode: set\ngroup0:1.1,1.2 1 1\ngroup1:1.1,1.2 1 1\n")
-            (root / "selected/profiles/1/ut-coverage.out").unlink()
-            result = subprocess.run(["bash", "-c", merge], cwd=tmp, capture_output=True, env=env)
-            self.assertNotEqual(result.returncode, 0)
+            profile = root / "coverage/profiles/1/ut-coverage.out"
+            profile.unlink()
+            for state in ("missing", "symlink", "invalid mode"):
+                with self.subTest(state=state):
+                    if state == "symlink":
+                        profile.symlink_to(root / "coverage/profiles/0/ut-coverage.out")
+                    if state == "invalid mode":
+                        profile.unlink()
+                        profile.write_text("mode: atomic\n")
+                    result = subprocess.run(["bash", "-c", merge], cwd=tmp, capture_output=True, env=env)
+                    self.assertNotEqual(result.returncode, 0)
 
     def test_smoke_requires_pass_events_and_preserves_safe_failure_details(self):
         script = step_script("coverage_ut").split("\nphase_start cs_s3_smoke\n", 1)[1]
