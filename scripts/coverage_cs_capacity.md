@@ -3,8 +3,9 @@
 The protected PR workflow authorizes the exact head before choosing a
 runner. Its existing hosted eligibility job reads ARC state for both
 groups under one 15-second budget. When it sees two spare online runners,
-both groups request the shared CS label. A selector starting more than three
-minutes after preflight checks capacity again before its first dispatch.
+both groups request the shared CS label. At the first dispatch, the selector
+refreshes any preflight decision older than three minutes. This includes time
+spent reading the worker revision and checking the parent.
 Each group has its own reservation, so it can move independently if another
 run takes the observed capacity. This costs one hosted selector and one initial
 child dispatch per group. A failed-job rerun rechecks the live PR and confirms the group's
@@ -68,9 +69,12 @@ The selector checks assignment immediately before withdrawal. If GitHub rejects
 cancellation with a rate limit or a metadata read outlasts the 15-second offer,
 the selector rechecks capacity before giving up the queue position. Repeated
 definite rejections leave the reservation live. A handoff waits up to five
-minutes for GitHub to confirm termination and refreshes an expired offer before
-dispatching the replacement. A confirmed rate limit on dispatch permits
-the selector to retry the same ticket after the cooldown and a parent check.
+minutes for GitHub to confirm termination. If the offer expires, the selector
+considers all eligible pools again, including the pool it just released.
+When GitHub confirms it rejected a dispatch, the selector waits through the
+cooldown, checks the parent and selects from current capacity. It keeps the
+same group, revision and grant key. Only accepted placements count toward
+the four-placement limit.
 Queue checkpoints count from dispatch acknowledgement, including time spent
 waiting for GitHub to allow the first metadata read. An ambiguous dispatch
 response stops selection. Cleanup observes
