@@ -18,7 +18,8 @@ CS_COVERAGE_IMAGE = (
 )
 
 
-def pool(policy,binding,original,storage_class,work_size_gib=private_work.WORKSPACE_GIB):
+def pool(policy,binding,original,storage_class,work_size_gib=private_work.WORKSPACE_GIB,
+         *, use_coverage_image=True):
     env=policy['environment'];node=policy['node']
     c.require(env in ('mty','jed','ruh','mnl2') and node in ('mo-standard-0','mo-standard-1','mo-standard-2'),
               'unapproved demand-driven node')
@@ -40,7 +41,7 @@ def pool(policy,binding,original,storage_class,work_size_gib=private_work.WORKSP
     c.require(name!=original['metadata']['name'] and
               COMMON_ROUTE not in original['spec'].get('runnerScaleSetLabels',[]), 'old route overlap')
     pod = spec['template']['spec']
-    if (env, node) == ('mnl2', 'mo-standard-0'):
+    if use_coverage_image:
         pod['containers'][0]['image'] = CS_COVERAGE_IMAGE
     # Never emit a demand-driven shared PR route with writable work on the node
     # root. Storage admission is a per-Pod PVC request, not a runner-count cap.

@@ -30,9 +30,8 @@ class DemandFleet(unittest.TestCase):
                 policy,binding,old=self.fixture(env,number);before=copy.deepcopy(old)
                 result=d.pool(policy,binding,old,self.storage());spec=result['spec']
                 pod = spec['template']['spec']
-                image = d.CS_COVERAGE_IMAGE if (env, number) == ('mnl2', 0) else p.IMAGE
-                self.assertEqual(pod['containers'][0]['image'], image)
-                self.assertEqual(pod['initContainers'][0]['image'], image)
+                self.assertEqual(pod['containers'][0]['image'], d.CS_COVERAGE_IMAGE)
+                self.assertEqual(pod['initContainers'][0]['image'], d.CS_COVERAGE_IMAGE)
                 self.assertNotIn('maxRunners',spec);self.assertNotIn('minRunners',spec)
                 self.assertIn(d.COMMON_ROUTE,spec['runnerScaleSetLabels'])
                 self.assertEqual(spec['template']['spec']['nodeSelector']['kubernetes.io/hostname'],policy['node'])
