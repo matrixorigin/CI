@@ -775,12 +775,13 @@ def read_worker(phase, read, *args, deadline, retry_pending=True):
 
 
 def request_cancellation(r, verify, deadline, *, confirming=False, may_cancel=None):
-    """Return False if a new job observation rules out a queue handoff."""
+    """Return False if the caller can still keep its live reservation."""
     rate_backoff = 0
     if may_cancel is not None and read_worker(f"checking worker {r}", verify, deadline=deadline)["status"] == "completed":
         return True
     for attempt in range(3):
-        if may_cancel is not None and not read_worker(f"checking worker {r} assignment", may_cancel, deadline=deadline):
+        if may_cancel is not None and not read_worker(
+                f"checking worker {r} handoff", may_cancel, attempt > 0, deadline=deadline):
             return False
         try:
             with admission_window(deadline):
@@ -808,6 +809,8 @@ def request_cancellation(r, verify, deadline, *, confirming=False, may_cancel=No
             if time.monotonic() + delay >= deadline:
                 raise
             time.sleep(delay)
+            if attempt == 2 and may_cancel is not None:
+                return False  # Three definite rejections leave the original reservation live.
             meta = read_worker(f"rechecking worker {r} after cancellation request", verify, deadline=deadline)
             if meta["status"] == "completed":
                 return True
@@ -867,12 +870,17 @@ def select_worker(t, label, deadline):
     configs = capacity.capacity_configs(os.environ)
     sibling_done_selecting = False
     peer_pool = None
+    offer_valid_until = 0
 
     def offers(ended, queued_at):
-        nonlocal peer_pool
+        nonlocal peer_pool, offer_valid_until
+        if deadline - time.monotonic() <= capacity.SNAPSHOT_SECONDS:
+            return None, None, False
         held = tuple(attempted[-1:])
         receipt = capacity.snapshot(configs, placement=True, exclude=held)
-        age = time.monotonic() - queued_at
+        now = time.monotonic()
+        offer_valid_until = now + capacity.SNAPSHOT_SECONDS
+        age = now - queued_at
         in_grace = age < CAPACITY_RECHECK_SECONDS
         moved_from_cs_pool = any(p in FIRST_CS_POOLS for p in attempted[:-1])
         protect_replacement = moved_from_cs_pool and age < LONG_QUEUE_SECONDS
@@ -892,13 +900,10 @@ def select_worker(t, label, deadline):
         together, alone, starting = offers(ended, queued_at)
         if together == alone or sibling_done_selecting:
             return alone, starting
-        since = time.monotonic()
         waiting = sibling_needs_runner(t, deadline)
         sibling_done_selecting = waiting is False
-        if time.monotonic() - since >= capacity.SNAPSHOT_SECONDS:
+        if time.monotonic() >= offer_valid_until:
             # A metadata cooldown can outlive the capacity it was meant to route.
-            if deadline - time.monotonic() <= capacity.SNAPSHOT_SECONDS:
-                return None, False
             together, alone, starting = offers(ended, queued_at)
         # Missing peer metadata favors CS for either group.
         use_alone = sibling_done_selecting or (waiting is None and t["group"] == 1)
@@ -919,10 +924,19 @@ def select_worker(t, label, deadline):
         interval = 30 if shared else 15
         cache = {}
 
-        def still_queued():
-            nonlocal job
+        def may_handoff(retrying):
+            nonlocal job, replacement, starting
             job = observe(r, t, pool)
-            return unassigned(job)
+            if not unassigned(job):
+                return False
+            if not retrying and time.monotonic() < offer_valid_until:
+                return True
+            # A slow metadata read or rejected cancellation can outlive the offer.
+            replacement, starting = placement(queued_at=queued_at)
+            if replacement is None:
+                return False
+            job = observe(r, t, pool)
+            return unassigned(job) and time.monotonic() < offer_valid_until
 
         while time.monotonic() < deadline:
             job = wait_for_assignment(r, t, pool, job, cache, interval, min(checkpoint, deadline), deadline)
@@ -944,11 +958,16 @@ def select_worker(t, label, deadline):
                     replacement = capacity.LABEL
             if replacement is not None:
                 parent_meta(t, deadline=deadline)
-                if ended or withdraw(r, t, pool, rev, deadline, may_cancel=still_queued):
+                if ended or withdraw(r, t, pool, rev, deadline, may_cancel=may_handoff):
+                    if time.monotonic() >= offer_valid_until:
+                        replacement = placement(ended=True)[0] or capacity.LABEL
                     print(f"Group {t['group']}: {label} ended without admission; requesting {replacement}", flush=True)
                     label = replacement
                     peer_pool = None
                     break
+                if replacement is not None and unassigned(job):
+                    # The original worker may have started during the last rejected cancellation's cooldown.
+                    job = read_worker(f"checking retained worker {r}", observe, r, t, pool, deadline=deadline)
             if ended:
                 raise ValueError(f"Coverage worker {r} ended before admission with no eligible replacement")
             if not ready_to_grant(job, pool):
@@ -985,7 +1004,7 @@ def choose():
               "invalid initial Coverage placement")
         captured = int(os.environ.get("COVERAGE_PLACEMENT_CAPTURED_AT", "0"))
         now = time.time()
-        if label != capacity.LABEL and not now - FIRST_POOL_MAX_AGE <= captured <= now:
+        if not now - FIRST_POOL_MAX_AGE <= captured <= now:
             label = None  # Refresh with the same sibling-demand policy used for queued reservations.
     r, nonce, pool = select_worker(t, label, deadline)
     # Grant is immutable and costs no extra control token on the worker. Until

@@ -1344,13 +1344,14 @@ class QueueRecovery(unittest.TestCase):
     alternate = "cs-ruh-nc-n0-pr-v1"
 
     def run_case(self, initial, *, offers=(), assignments=(), snapshot_delay=0, retry_after=None, job_state=None,
-                 cancel_error=None, cancel_delay=0, dispatch_error=None, winner=52, error=None, cleanup=False,
+                 cancel_errors=(), cancel_delay=0, dispatch_error=None, winner=52, error=None, cleanup=False,
                  group=1, sibling_steps=(), placement_time="1000", attempt=1):
         now = 1000
         next_request = 0
         rejected_payload = None
         events, children, cancellations = [], {}, {}
         offers = iter(offers)
+        cancel_errors = iter(cancel_errors)
         sibling_steps = iter(sibling_steps)
         assignments = dict(assignments)
         parent = dict(id=42, run_attempt=attempt, repository={"full_name": s.REPO}, path=s.ENTRY,
@@ -1400,8 +1401,8 @@ class QueueRecovery(unittest.TestCase):
             child = int(path.split("/")[3])
             ticket, pool, label, dispatched_at = children[child]
             if path.endswith("/cancel"):
-                if cancel_error and ("rejected", child) not in events:
-                    code, delay = cancel_error
+                if failure := next(cancel_errors, None):
+                    code, delay = failure
                     events.append(("rejected", child))
                     next_request = now + delay
                     raise urllib.error.HTTPError(path, code, "injected", {"Retry-After": str(delay)} if delay else {}, None)
@@ -1495,13 +1496,17 @@ class QueueRecovery(unittest.TestCase):
 
     def test_replacement_waits_for_delayed_cancellation_confirmation(self):
         first = [("dispatch", 51, self.primary), ("refresh",), ("cancel", 51)]
-        for delay in (75, s.CANCEL_CONFIRM_SECONDS, s.CANCEL_CONFIRM_SECONDS + 1):
-            expired = delay > s.CANCEL_CONFIRM_SECONDS
-            expected_error = (ValueError, "termination not confirmed") if expired else None
+        third = "cs-jed-nc-n1-pr-v1"
+        for delay, available, target in (
+                (75, [(third, 1)], third),
+                (s.CANCEL_CONFIRM_SECONDS, [], s.capacity.LABEL),
+                (s.CANCEL_CONFIRM_SECONDS + 1, [], None)):
+            expected_error = None if target else (ValueError, "termination not confirmed")
             with self.subTest(delay=delay):
-                self.assertEqual(self.run_case(self.primary, offers=[[(self.alternate, 1)]], cancel_delay=delay,
-                                              assignments=[(52, 0)], error=expected_error),
-                                 first if expired else first + [("terminal", 51), ("dispatch", 52, self.alternate)])
+                events = self.run_case(self.primary, group=0, offers=[[(self.alternate, 1)], available],
+                                       cancel_delay=delay, assignments={52: 0}, error=expected_error)
+                expected = [("terminal", 51), ("refresh",), ("dispatch", 52, target)] if target else []
+                self.assertEqual(events, first + expected)
 
     def test_recovered_pools_remain_eligible_within_the_reservation_limit(self):
         pools = [self.primary, self.alternate, self.primary, self.alternate]
@@ -1675,6 +1680,17 @@ class QueueRecovery(unittest.TestCase):
                                assignments={51: 0}, winner=51)
         self.assertEqual(events, [("previous grants",), ("refresh",), ("dispatch", 51, self.alternate)])
 
+    def test_shared_preflight_expires_before_dispatch(self):
+        shared = s.capacity.LABEL
+        for age, expected in (
+                (s.FIRST_POOL_MAX_AGE, [("dispatch", 51, shared)]),
+                (s.FIRST_POOL_MAX_AGE + 1, [("refresh",), ("dispatch", 51, self.alternate)]),
+                (-1, [("refresh",), ("dispatch", 51, self.alternate)])):
+            with self.subTest(age=age):
+                self.assertEqual(self.run_case(shared, placement_time=str(1000 - age), group=0,
+                                               offers=[[(self.alternate, 1)]], assignments={51: 0}, winner=51),
+                                 expected)
+
     def test_shanghai_keeps_its_place_while_cs_is_full(self):
         full = [(label, 0) for label in s.capacity.POOLS]
         self.assertEqual(self.run_case(s.capacity.SHANGHAI, offers=[full], assignments=[(51, 240)], winner=51),
@@ -1768,24 +1784,41 @@ class QueueRecovery(unittest.TestCase):
                                           error=(s.WorkerReadThrottled, "dispatch cooldown"), cleanup=True),
                              first + [("terminal", 51)])
 
-    def test_cancellation_retry_preserves_a_runner_claim_only_after_a_definite_rejection(self):
+    def test_cancellation_retry_uses_the_current_assignment_and_capacity_after_a_definite_rejection(self):
         first = [("dispatch", 51, self.primary), ("refresh",), ("rejected", 51)]
-        moved = [("cancel", 51), ("terminal", 51), ("dispatch", 52, self.alternate)]
-        for failure, assignments, winner, expected in (
-                ((429, 60), [(51, 192)], 51, first),
-                ((429, 60), [(52, 0)], 52, first + moved),
-                ((500, 0), [(51, 181), (52, 0)], 52, first + moved)):
-            with self.subTest(failure=failure, winner=winner):
-                self.assertEqual(self.run_case(self.primary, offers=[[(self.alternate, 1)]], cancel_error=failure,
-                                              assignments=assignments, winner=winner), expected)
+        moved = [("cancel", 51), ("terminal", 51)]
+        alternate = [(self.alternate, 1)]
+        third = "cs-jed-nc-n1-pr-v1"
+        for failure, next_offers, assignments, scan_delay, target, refresh in (
+                ((429, 60), [], {51: 192}, 0, None, False),
+                ((429, 60), [], {51: 245}, 0, None, True),
+                ((429, 2), [], {51: 192}, 0, None, True),
+                ((429, 60), alternate, {51: 255}, 10, None, True),
+                ((429, 60), alternate, {52: 0}, 0, self.alternate, True),
+                ((429, 60), [(third, 1)], {52: 0}, 0, third, True),
+                ((500, 0), [], {51: 181, 52: 0}, 0, self.alternate, False)):
+            with self.subTest(failure=failure, assignments=assignments, target=target):
+                expected = first + ([("refresh",)] if refresh else [])
+                if target:
+                    expected += moved + [("dispatch", 52, target)]
+                self.assertEqual(self.run_case(self.primary, offers=[alternate, next_offers], group=0,
+                                               cancel_errors=[failure], snapshot_delay=scan_delay,
+                                               assignments=assignments, winner=52 if target else 51), expected)
+
+    def test_repeatedly_rejected_handoff_keeps_the_live_worker(self):
+        # Only five seconds remain when GitHub allows the final assignment read.
+        with patch.object(s, "SELECTOR_RESERVATION_SECONDS", 365):
+            events = self.run_case(self.primary, group=0, offers=[[(self.alternate, 1)]] * 3,
+                                   cancel_errors=[(429, 60)] * 3, assignments={51: 350}, winner=51)
+        self.assertEqual(events, [("dispatch", 51, self.primary)] + [("refresh",), ("rejected", 51)] * 3)
 
     def test_cleanup_honors_a_cancellation_cooldown_that_outlasts_selection(self):
         with patch.object(s, "SELECTOR_RESERVATION_SECONDS", s.POOL_WAIT_SECONDS + 45):
-            self.assertEqual(self.run_case(self.primary, offers=[[(self.alternate, 1)]], cancel_error=(429, 60),
+            self.assertEqual(self.run_case(self.primary, offers=[[(self.alternate, 1)]], cancel_errors=[(429, 60)],
                                           error=(urllib.error.HTTPError, "429"), cleanup=True),
                              [("dispatch", 51, self.primary), ("refresh",), ("rejected", 51), ("cancel", 51)])
             with self.assertRaisesRegex(s.WorkerReadThrottled, "cooldown exceeds the cleanup budget"):
-                self.run_case(self.primary, offers=[[(self.alternate, 1)]], cancel_error=(429, 160),
+                self.run_case(self.primary, offers=[[(self.alternate, 1)]], cancel_errors=[(429, 160)],
                               error=(urllib.error.HTTPError, "429"), cleanup=True)
 
 
