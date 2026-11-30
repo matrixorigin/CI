@@ -44,7 +44,7 @@ def pool(policy, binding, original, storage_class):
     node = policy['node']
     c.require(policy['environment'] == 'mty' and node in profiles.PROFILES,
               'only the independently observed missing MTY CPU profiles')
-    result = demand.pool(policy, binding, original, storage_class, WORK_GIB)
+    result = demand.pool(policy, binding, original, storage_class, WORK_GIB, use_coverage_image=False)
     number = node[-1]; name = f'cs-mty-profile-n{number}-v1'
     labels = result['metadata']['labels']
     labels['codex.matrixorigin.io/experiment'] = labels['app.kubernetes.io/name'] = name

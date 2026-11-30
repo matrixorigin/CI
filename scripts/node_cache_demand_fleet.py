@@ -12,16 +12,20 @@ import node_cache_fleet_control as bounded
 import node_cache_private_work as private_work
 
 COMMON_ROUTE='cs-node-cache-7c14g'
+CS_COVERAGE_IMAGE = (
+    'docker.io/matrixorigin/actions-runner@'
+    'sha256:069a5239026156fe0e61c799b856080824600156c18ad3d78d63772c14131c12'
+)
 
 
-def pool(policy,binding,original,storage_class,work_size_gib=private_work.WORKSPACE_GIB):
+def pool(policy,binding,original,storage_class,work_size_gib=private_work.WORKSPACE_GIB,
+         *, use_coverage_image=True):
     env=policy['environment'];node=policy['node']
     c.require(env in ('mty','jed','ruh','mnl2') and node in ('mo-standard-0','mo-standard-1','mo-standard-2'),
               'unapproved demand-driven node')
     c.require(binding['environment']==env and binding['node']==node and
               binding['node_uid']==policy['node_uids'][node], 'demand-driven binding differs')
-    # Reuse the already-tested pinned image, resource, auth-reference, readonly
-    # mount and private workdir construction. Do not inherit any static bounds.
+    # Reuse the reviewed resources, auth reference and read-only cache mount.
     result=bounded.pool(policy,binding,copy.deepcopy(original))
     number=node.rsplit('-',1)[1];name=f'cs-{env}-nc-n{number}-pr-v1'
     labels={'codex.matrixorigin.io/experiment':name,'app.kubernetes.io/name':name,
@@ -36,7 +40,10 @@ def pool(policy,binding,original,storage_class,work_size_gib=private_work.WORKSP
     # No scale-set-name collision; common LABELS route across unique sets.
     c.require(name!=original['metadata']['name'] and
               COMMON_ROUTE not in original['spec'].get('runnerScaleSetLabels',[]), 'old route overlap')
+    pod = spec['template']['spec']
+    if use_coverage_image:
+        pod['containers'][0]['image'] = CS_COVERAGE_IMAGE
     # Never emit a demand-driven shared PR route with writable work on the node
     # root. Storage admission is a per-Pod PVC request, not a runner-count cap.
-    spec['template']['spec']=private_work.apply(spec['template']['spec'],storage_class,work_size_gib)
+    spec['template']['spec']=private_work.apply(pod,storage_class,work_size_gib)
     return result

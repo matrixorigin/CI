@@ -35,6 +35,8 @@ class ProducerFleet(unittest.TestCase):
             self.assertNotIn('minRunners', spec); self.assertNotIn('maxRunners', spec)
             self.assertEqual(spec['runnerScaleSetLabels'], ['cs-mty-cpu-producer-n'+node[-1]])
             self.assertNotIn(p.demand.COMMON_ROUTE, spec['runnerScaleSetLabels'])
+            self.assertEqual(runner['containers'][0]['image'], p.pub.IMAGE)
+            self.assertEqual(runner['initContainers'][0]['image'], p.pub.IMAGE)
             self.assertEqual(p.effective_budget(runner), [7., 14*p.c.GIB])
             self.assertTrue(runner['volumes'][1]['persistentVolumeClaim']['readOnly'])
             self.assertTrue(runner['containers'][0]['volumeMounts'][1]['readOnly'])
