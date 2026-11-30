@@ -438,9 +438,9 @@ def _parent_meta(t, require_selector):
 
 
 class DispatchRevisionChanged(ValueError):
-    def __init__(self, child, actual):
+    def __init__(self, child, actual, pool):
         super().__init__("dispatch resolved a different workflow revision")
-        self.child, self.actual = child, actual
+        self.child, self.actual, self.pool = child, actual, pool
 
 
 class WorkerDisplayTitleMismatch(ValueError):
@@ -471,7 +471,7 @@ def child_meta(r, t, pool, revision):
     actual = m["head_sha"]
     check(re.fullmatch("[a-f0-9]{40}", actual), "invalid worker revision")
     if revision is not None and actual != revision:
-        raise DispatchRevisionChanged(r, actual)
+        raise DispatchRevisionChanged(r, actual, pool)
     return m
 
 
@@ -604,14 +604,15 @@ def find_dispatched_worker(t, pool, recent):
     return ids[0] if ids else None
 
 
-def dispatch(t, pool, revision, deadline, *, remember):
-    """Return the verified run, its first job observation and the monotonic dispatch time."""
-    payload = {"ref": WORKER_REF, "return_run_details": True,
-               "inputs": {"ticket": json.dumps(t, separators=(",", ":")), "pool": pool}}
-    backoff = 0
+def dispatch(t, pick_pool, revision, deadline, *, remember):
+    """Retry only a rejected submission and reconcile the accepted placement."""
+    backoff = None
     while True:
         parent_meta(t, deadline=deadline)
+        pool = pick_pool(backoff is not None)
         check(time.monotonic() < deadline, "selection deadline exceeded before dispatch")
+        payload = {"ref": WORKER_REF, "return_run_details": True,
+                   "inputs": {"ticket": json.dumps(t, separators=(",", ":")), "pool": pool}}
         try:
             body, dispatched_at = api(f"/actions/workflows/{WORKER}/dispatches", payload)
             queued_at = time.monotonic()
@@ -622,7 +623,7 @@ def dispatch(t, pool, revision, deadline, *, remember):
             if hint is None:
                 raise
             error.close()
-            delay, backoff = rate_limit_pause(hint, backoff)
+            delay, backoff = rate_limit_pause(hint, backoff or 0)
             if time.monotonic() + delay >= deadline:
                 raise WorkerReadThrottled("dispatch cooldown exceeds the remaining selection budget") from error
             print(f"GitHub throttled worker dispatch; retrying in {delay:.0f}s", flush=True)
@@ -630,7 +631,7 @@ def dispatch(t, pool, revision, deadline, *, remember):
     returned_id = r = body.get("workflow_run_id")
     check(r is None or (type(r) is int and r > 0), "invalid dispatch run ID")
     if r is not None:
-        remember(r)
+        remember(r, pool)
     # A plain GROUP0/GROUP1 is shared across PRs. The dispatch time bound is
     # just a discovery filter; always compare the full identity below.
     recent = datetime.fromtimestamp(dispatched_at - 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -646,13 +647,13 @@ def dispatch(t, pool, revision, deadline, *, remember):
             if r is None:
                 r = find_dispatched_worker(t, pool, recent)
                 if r is not None:
-                    remember(r)
+                    remember(r, pool)
             if r is not None:
                 reconcile_child_meta(r, t, pool, revision, wait_for_display_title=(r == returned_id))
                 first_observation = observe(r, t, pool)
                 check(time.monotonic() < indexing_deadline, "dispatch metadata window elapsed; no worker granted")
                 print(f"{pool} group {t['group']}: https://github.com/{REPO}/actions/runs/{r}", flush=True)
-                return r, first_observation, queued_at
+                return r, pool, first_observation, queued_at
         except (OSError, WorkerIdentityPending) as error:
             delay, throttled = metadata_read_retry(error)
             if throttled:
@@ -697,18 +698,18 @@ def output(**fields):
             print(f"{k}={v}", file=f)
 
 
-def reserve(t, pool, deadline):
+def reserve(t, pick_pool, deadline):
     # Retry ONLY a positively identified, ungranted child resolved at the
     # wrong revision. Never retry an ambiguous dispatch or a lost response.
     for attempt in range(3):
         check(time.monotonic() < deadline, "selection deadline exceeded before reservation")
-        branch = read_worker(f"{pool} worker ref", one, "/git/ref/heads/" + WORKER_REF, deadline=deadline)
+        branch = read_worker("Coverage worker ref", one, "/git/ref/heads/" + WORKER_REF, deadline=deadline)
         rev = t["revision"] = branch["object"]["sha"]
         check(re.fullmatch("[a-f0-9]{40}", rev), "invalid branch revision")
         nonce = secrets.token_hex(32)
         t["key"] = digest(nonce)
 
-        def remember(child):
+        def remember(child, pool):
             # Keep local cleanup ownership even if selector verification times out.
             # Only grant.json can be published to authorize a worker.
             receipt = Path(os.environ["RUNNER_TEMP"], "reservation.json")
@@ -717,10 +718,10 @@ def reserve(t, pool, deadline):
             staged.replace(receipt)
 
         try:
-            r, job, queued_at = dispatch(t, pool, rev, deadline, remember=remember)
-            return r, rev, nonce, job, queued_at
+            r, pool, job, queued_at = dispatch(t, pick_pool, rev, deadline, remember=remember)
+            return r, nonce, pool, job, queued_at
         except DispatchRevisionChanged as changed:
-            r = changed.child
+            r, pool = changed.child, changed.pool
             parent_meta(t, deadline=deadline)
             meta = child_meta(r, t, pool, changed.actual)
             if meta["status"] != "completed":
@@ -864,44 +865,50 @@ def wait_for_assignment(r, t, pool, job, cache, interval, checkpoint, deadline):
     return job
 
 
-def select_worker(t, label, deadline):
+def select_worker(t, deadline):
     """Hold one reservation at a time and bound the number of handoffs."""
     attempted = []
     configs = capacity.capacity_configs(os.environ)
     sibling_done_selecting = False
     peer_pool = None
+    label = None
     offer_valid_until = 0
 
     def offers(ended, queued_at):
         nonlocal peer_pool, offer_valid_until
         if deadline - time.monotonic() <= capacity.SNAPSHOT_SECONDS:
             return None, None, False
-        held = tuple(attempted[-1:])
+        history = attempted if queued_at is not None else ()
+        held = tuple(history[-1:]) if not ended else ()
         receipt = capacity.snapshot(configs, placement=True, exclude=held)
         now = time.monotonic()
         offer_valid_until = now + capacity.SNAPSHOT_SECONDS
-        age = now - queued_at
+        age = now - queued_at if queued_at is not None else float("inf")
         in_grace = age < CAPACITY_RECHECK_SECONDS
-        moved_from_cs_pool = any(p in FIRST_CS_POOLS for p in attempted[:-1])
+        moved_from_cs_pool = any(p in FIRST_CS_POOLS for p in history[:-1])
         protect_replacement = moved_from_cs_pool and age < LONG_QUEUE_SECONDS
         starting = not ended and any(
             row["pool"] in held and row.get("provisioning")
             and (in_grace or (protect_replacement and row["pending"] <= row["slots"]))
             for row in receipt["pools"])
-        options = capacity.placement_options(receipt, t["parent"], attempted, ended=ended, starting=starting,
+        options = capacity.placement_options(receipt, t["parent"], history, ended=ended, starting=starting,
                                              keep_current=in_grace and not ended, peer_pool=peer_pool)
         together, alone = options[t["group"]]
         if in_grace and not ended and held and held[0] in FIRST_CS_POOLS and together is None:
             peer_pool = options[1 - t["group"]][0]
         return together, alone, starting
 
-    def placement(ended=False, queued_at=0):
+    def placement(ended=False, queued_at=None):
         nonlocal sibling_done_selecting
         together, alone, starting = offers(ended, queued_at)
         if together == alone or sibling_done_selecting:
             return alone, starting
         waiting = sibling_needs_runner(t, deadline)
         sibling_done_selecting = waiting is False
+        if queued_at is None:
+            # Before submission the peer lookup may have waited through a GitHub
+            # cooldown. Confirm the parent before spending another runner.
+            parent_meta(t, deadline=deadline)
         if time.monotonic() >= offer_valid_until:
             # A metadata cooldown can outlive the capacity it was meant to route.
             together, alone, starting = offers(ended, queued_at)
@@ -909,15 +916,31 @@ def select_worker(t, label, deadline):
         use_alone = sibling_done_selecting or (waiting is None and t["group"] == 1)
         return (alone if use_alone else together), starting
 
-    if label is None:
-        label = placement()[0] or capacity.LABEL
-    while time.monotonic() < deadline:
-        attempted.append(label)
-        pool = "idc" if label == capacity.SHANGHAI else "cs"
-        t.pop("scale_set", None)
+    def pick_pool(rejected):
+        nonlocal label
+        # No child owns this placement yet. A rejected POST or an expired offer
+        # can use any eligible pool, including one whose old reservation ended.
+        if label is None and t["attempt"] == 1:
+            label = os.environ.get("COVERAGE_INITIAL_LABEL") or capacity.LABEL
+            check(label in FIRST_CS_POOLS or label == capacity.LABEL or (label == capacity.SHANGHAI and t["group"] == 1),
+                  "invalid initial Coverage placement")
+            age = time.time() - int(os.environ.get("COVERAGE_PLACEMENT_CAPTURED_AT", "0"))
+            if not 0 <= age <= FIRST_POOL_MAX_AGE:
+                label = None
+        elif rejected or time.monotonic() >= offer_valid_until:
+            label = None
+        if label is None:
+            label = placement()[0] or capacity.LABEL
         if label in FIRST_CS_POOLS:
             t["scale_set"] = label
-        r, rev, nonce, job, queued_at = reserve(t, pool, deadline)
+        else:
+            t.pop("scale_set", None)
+        return "idc" if label == capacity.SHANGHAI else "cs"
+
+    while time.monotonic() < deadline:
+        r, nonce, pool, job, queued_at = reserve(t, pick_pool, deadline)
+        attempted.append(label)
+        rev = t["revision"]
         shared = label == capacity.LABEL
         startup_until = queued_at + CAPACITY_RECHECK_SECONDS
         checkpoint = startup_until if shared else queued_at + POOL_WAIT_SECONDS
@@ -959,9 +982,7 @@ def select_worker(t, label, deadline):
             if replacement is not None:
                 parent_meta(t, deadline=deadline)
                 if ended or withdraw(r, t, pool, rev, deadline, may_cancel=may_handoff):
-                    if time.monotonic() >= offer_valid_until:
-                        replacement = placement(ended=True)[0] or capacity.LABEL
-                    print(f"Group {t['group']}: {label} ended without admission; requesting {replacement}", flush=True)
+                    print(f"Group {t['group']}: {label} ended without admission", flush=True)
                     label = replacement
                     peer_pool = None
                     break
@@ -997,16 +1018,7 @@ def choose():
     parent_meta(t, deadline=deadline)
     if attempt > 1:
         require_previous_grants_terminal(t)
-        label = None  # Take a fresh snapshot for the groups still waiting in this attempt.
-    else:
-        label = os.environ.get("COVERAGE_INITIAL_LABEL") or capacity.LABEL
-        check(label in FIRST_CS_POOLS or label == capacity.LABEL or (label == capacity.SHANGHAI and t["group"] == 1),
-              "invalid initial Coverage placement")
-        captured = int(os.environ.get("COVERAGE_PLACEMENT_CAPTURED_AT", "0"))
-        now = time.time()
-        if not now - FIRST_POOL_MAX_AGE <= captured <= now:
-            label = None  # Refresh with the same sibling-demand policy used for queued reservations.
-    r, nonce, pool = select_worker(t, label, deadline)
+    r, nonce, pool = select_worker(t, deadline)
     # Grant is immutable and costs no extra control token on the worker. Until
     # this point neither pool has been authorized to check out or run PR code.
     parent_meta(t, deadline=deadline)
