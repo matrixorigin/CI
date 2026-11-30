@@ -25,7 +25,8 @@ on:
         description: "Terminal UT coverage producer status"
         value: >-
           ${{ jobs.merge-coverage-groups.result == 'success' && 'passed' ||
-              (jobs.recoverable-coverage.result == 'failure' || jobs.merge-coverage-groups.result == 'failure') && 'failed' ||
+              ((jobs.check_coverage_eligibility.outputs.allowed == 'true' && jobs.check_coverage_eligibility.result == 'failure') ||
+               jobs.recoverable-coverage.result == 'failure' || jobs.merge-coverage-groups.result == 'failure') && 'failed' ||
               jobs.legacy.outputs.coverage_status }}
     secrets:
       CS_COVERAGE_CAPACITY_READ: {required: false}

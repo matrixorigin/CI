@@ -2,6 +2,7 @@
 import argparse
 import heapq
 import json
+from collections import Counter
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
@@ -23,16 +24,36 @@ def combined_manifest(root, head):
     left, right = map(set, plans[0]["groups"])
     if not left or not right or left & right or len(left | right) != plans[0]["scope_count"]:
         raise ValueError("incomplete or overlapping group scope")
+    counts = Counter()
     for i, (plan, result) in enumerate(zip(plans, results)):
         if plan["selected_group"] != i or set(result["started_packages"]) != set(plan["groups"][i]):
             raise ValueError(f"group {i} package scope does not match its plan")
         if result["producer_status"] != "passed" or result["malformed_events"] or result["failed"] or result["package_timeouts"]:
             raise ValueError(f"group {i} reported incomplete or failed tests")
-    combined = dict(results[0])
+        events = result["event_counts"]
+        if not isinstance(events, dict) or any(type(count) is not int or count < 0 for count in events.values()):
+            raise ValueError(f"group {i} reported invalid event counts")
+        counts.update(events)
+    shared = ("schema", "source_sha", "producer_status", "producer_reason", "malformed_events", "note")
+    combined = {key: results[0][key] for key in shared}
+    combined["event_counts"] = dict(counts)
     for key in ("started_packages", "skipped_tests", "packages_without_tests", "failed", "package_timeouts"):
         combined[key] = results[0][key] + results[1][key]
     combined["started_packages"] = sorted(combined["started_packages"])
     combined["runner"] = "two isolated runner jobs"
+    mode = results[0]["storage_mode"]
+    combined["storage_mode"] = mode if mode == results[1]["storage_mode"] else "mixed"
+    # The workers can overlap. Their individual durations do not determine wall time.
+    combined["elapsed_seconds"] = None
+    combined["workers"] = [
+        {
+            "group": group,
+            "runner": result["runner"],
+            "storage_mode": result["storage_mode"],
+            "elapsed_seconds": result["elapsed_seconds"],
+        }
+        for group, result in enumerate(results)
+    ]
     return combined
 
 

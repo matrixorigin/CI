@@ -252,7 +252,10 @@ class CSS3CoverageTest(unittest.TestCase):
                 evidence = root / "coverage/groups" / str(i)
                 evidence.mkdir(parents=True)
                 plan = dict(groups=groups, selected_group=i, scope_sha256="plan", scope_count=2)
-                result = dict(source_sha=env["EXPECTED_HEAD_SHA"], producer_status="passed", malformed_events=0,
+                result = dict(schema=1, source_sha=env["EXPECTED_HEAD_SHA"], producer_status="passed",
+                              producer_reason="command_exit", malformed_events=0, note="fixture",
+                              runner=f"runner-{i}", storage_mode=("cs-s3", "idc-s3")[i], elapsed_seconds=(8, 12)[i],
+                              event_counts=({"start": 1, "skip": 3}, {"start": 1, "pause": 2})[i],
                               started_packages=groups[i], skipped_tests=[], packages_without_tests=[],
                               failed=[], package_timeouts=[])
                 (evidence / "coverage-group-plan.json").write_text(json.dumps(plan))
@@ -264,7 +267,19 @@ class CSS3CoverageTest(unittest.TestCase):
             self.assertEqual(success.returncode, 0, success.stderr)
             self.assertEqual((root / "ut-coverage.out").read_text(),
                              "mode: set\na:1.1,1.2 1 1\nb:2.1,2.2 1 1\ngroup0:1.1,1.2 1 0\ngroup1:1.1,1.2 1 0\n")
-            self.assertEqual(json.loads((root / "combined-skip-manifest.json").read_text())["started_packages"], sum(groups, []))
+            manifest = json.loads((root / "combined-skip-manifest.json").read_text())
+            self.assertEqual(manifest["started_packages"], sum(groups, []))
+            self.assertEqual(manifest["event_counts"], {"start": 2, "skip": 3, "pause": 2})
+            self.assertEqual(manifest["storage_mode"], "mixed")
+            self.assertIsNone(manifest["elapsed_seconds"])
+            self.assertEqual(manifest["workers"], [
+                {"group": 0, "runner": "runner-0", "storage_mode": "cs-s3", "elapsed_seconds": 8},
+                {"group": 1, "runner": "runner-1", "storage_mode": "idc-s3", "elapsed_seconds": 12},
+            ])
+            manifest_path = evidence / "ut-coverage-skip-manifest.json"
+            manifest_path.write_text(json.dumps(dict(result, event_counts={"pause": -1})))
+            self.assertNotEqual(collect().returncode, 0)
+            manifest_path.write_text(json.dumps(result))
             env["EXPECTED_HEAD_SHA"] = "b"*40
             self.assertNotEqual(collect().returncode, 0)
             env["EXPECTED_HEAD_SHA"] = "a"*40
