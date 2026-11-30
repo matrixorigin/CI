@@ -872,7 +872,7 @@ def select_worker(t, label, deadline):
             and (in_grace or (moved_from_cs_pool and row["pending"] <= row["slots"]))
             for row in receipt["pools"])
         together, alone = capacity.recovery_labels(receipt, t["parent"], attempted, t["group"],
-                                                   ended=ended, starting=starting)
+                                                   ended=ended, starting=starting, keep_current=in_grace and not ended)
         return together, alone, starting
 
     def placement(ended=False, startup_until=0):

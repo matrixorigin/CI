@@ -91,28 +91,31 @@ def tolerates(taint, toleration):
             and toleration.get("value", "") == taint.get("value", ""))
 
 
-def ready_node(node, template, host):
-    """Return whether the node can run a new pod, or None for unknown capacity."""
+def node_availability(node, template, host):
+    """Return eligibility for a new pod and for registration of an already bound pod."""
     conditions = {c["type"]: c["status"] for c in node["status"]["conditions"]}
     selector = template["nodeSelector"]
     labels = node["metadata"]["labels"]
     if selector.get("kubernetes.io/hostname") != host or template.get("nodeName", host) != host:
-        return None
+        return None, False
     pressures = ("MemoryPressure", "DiskPressure", "PIDPressure")
-    if (node["spec"].get("unschedulable", False) or conditions.get("Ready") == "False"
-            or any(conditions.get(k) == "True" for k in (*pressures, "NetworkUnavailable"))
-            or any(labels.get(k) != v for k, v in selector.items())
-            or any(not any(tolerates(taint, t) for t in template.get("tolerations", []))
-                   for taint in node["spec"].get("taints", []) if taint["effect"] in ("NoSchedule", "NoExecute"))):
-        return False
-    if (conditions.get("Ready") != "True" or any(conditions.get(k) != "False" for k in pressures)
-            or conditions.get("NetworkUnavailable", "False") != "False"
-            # These constraints need the Kubernetes scheduler to evaluate them.
-            or any(affinity.get("requiredDuringSchedulingIgnoredDuringExecution")
-                   for affinity in template.get("affinity", {}).values())
+    untolerated = {taint["effect"] for taint in node["spec"].get("taints", [])
+                   if taint["effect"] in ("NoSchedule", "NoExecute")
+                   and not any(tolerates(taint, t) for t in template.get("tolerations", []))}
+    if (node["metadata"].get("deletionTimestamp") or conditions.get("Ready") == "False" or "NoExecute" in untolerated
+            or any(conditions.get(k) == "True" for k in (*pressures, "NetworkUnavailable"))):
+        return False, False
+    healthy = (conditions.get("Ready") == "True" and all(conditions.get(k) == "False" for k in pressures)
+               and conditions.get("NetworkUnavailable", "False") == "False")
+    if (node["spec"].get("unschedulable", False) or "NoSchedule" in untolerated
+            or any(labels.get(k) != v for k, v in selector.items())):
+        return False, healthy
+    # These constraints need the Kubernetes scheduler to evaluate a new pod.
+    if (not healthy or any(affinity.get("requiredDuringSchedulingIgnoredDuringExecution")
+                           for affinity in template.get("affinity", {}).values())
             or any(r.get("whenUnsatisfiable") == "DoNotSchedule" for r in template.get("topologySpreadConstraints", []))):
-        return None
-    return True
+        return None, healthy
+    return True, True
 
 
 def runner_set(ars, ephemeral_sets):
@@ -205,7 +208,7 @@ def pool_offer(ars, node, drives, active_pods, active_set):
     pool, spec = ars["metadata"]["name"], ars["spec"]
     host = node["metadata"]["name"]
     template = spec["template"]["spec"]
-    schedulable = ready_node(node, template, host)
+    schedulable, healthy = node_availability(node, template, host)
     replicas = active_set["spec"].get("replicas", 0)  # Zero is omitted by ARC.
     limit = spec.get("maxRunners")
     if type(replicas) is not int or replicas < 0 or (limit is not None and (type(limit) is not int or limit < 0)):
@@ -232,10 +235,11 @@ def pool_offer(ars, node, drives, active_pods, active_set):
     if blocked and replicas > bound - blocked:
         row["startup_blocked"] = True
     possible_idle = spare_online_runners(ars, active_set, bound, 0)
+    registering = min(replicas, bound - blocked) if healthy else 0
     if schedulable is None:
         row["unverified"] = True
     if not schedulable:
-        return row, possible_idle, 0
+        return row, possible_idle, registering
     alloc = node["status"]["allocatable"]
     free_cpu = int(amount(alloc["cpu"]) * 1000) - sum(pod_request(p["spec"], "cpu") for p in active_pods)
     free_mem = int(amount(alloc["memory"])) - sum(pod_request(p["spec"], "memory") for p in active_pods)
@@ -259,7 +263,7 @@ def pool_offer(ars, node, drives, active_pods, active_set):
     row["slots"] = slots
     if not blocked and 0 < row["pending"] <= slots:
         row["provisioning"] = True
-    return row, possible_idle, min(replicas, bound - blocked)
+    return row, possible_idle, registering
 
 
 def cold_offer(ars, active_set, node, drives, get_items):
@@ -554,7 +558,7 @@ def snapshot(configs, reader=kube_reader, *, placement=False, exclude=()):
     return receipt
 
 
-def ranked_pools(receipt, run_id, attempted=(), *, ended=False):
+def ranked_pools(receipt, run_id, attempted=(), *, ended=False, keep_current=False):
     idle = receipt.get("idle_pools", {})
     rows = {row["pool"]: row for row in receipt["pools"]}
     available = {pool: net_slots(row) for pool, row in rows.items() if pool in POOLS}
@@ -568,13 +572,12 @@ def ranked_pools(receipt, run_id, attempted=(), *, ended=False):
         available[current] = 0
 
     def priority(pool):
-        return (not ready[pool], -available[pool],
+        return (not ready[pool], pool != current and pool in attempted, -available[pool],
                 hashlib.sha256(f"{run_id}:{pool}".encode()).digest())
 
-    candidates = {p for p, count in available.items() if count and p != current}
-    if not ended and (not held or held.get("unverified") or available.get(current)):
-        # An idle runner can take over immediately. Revisit a cold pool only if the live target is blocked.
-        candidates.difference_update(p for p in attempted if not ready.get(p))
+    candidates = {p for p, count in available.items() if count and (p != current or keep_current)}
+    if not ended and (not held or held.get("unverified") or (keep_current and available.get(current))):
+        candidates.difference_update(p for p in attempted[:-1] if p != current and not ready.get(p))
     return sorted(candidates, key=priority), available, ready
 
 
@@ -597,11 +600,11 @@ def pool_pair(ranked, available, ready):
     return first, min(remaining, key=second_priority, default=None)
 
 
-def placement_options(receipt, run_id, attempted=(), *, ended=False, starting=False):
+def placement_options(receipt, run_id, attempted=(), *, ended=False, starting=False, keep_current=False):
     """For each group, return its target when both groups need a runner and when it is alone."""
     if not attempted and two_idle_runners(receipt.get("idle_pools", {})):
         return [(LABEL, LABEL)] * 2
-    ranked, available, ready = ranked_pools(receipt, run_id, attempted, ended=ended)
+    ranked, available, ready = ranked_pools(receipt, run_id, attempted, ended=ended, keep_current=keep_current)
     if starting:
         # Only an idle runner can take over during a protected startup.
         ranked = [p for p in ranked if ready[p]]
@@ -612,31 +615,36 @@ def placement_options(receipt, run_id, attempted=(), *, ended=False, starting=Fa
         fallback = SHANGHAI if complete_cs_capacity(receipt) else LABEL
         together = (first or LABEL, second or fallback)
     else:
-        can_stay = not ended and (starting or available.get(current, 0) > 0)
-        together = (first, second if can_stay else second or first)
+        # Only observed startup can reserve a lone alternative for the sibling.
+        together = (first, second if starting else second or first)
         slots = sum(available.values())
-        if not starting and slots < 2 and complete_cs_capacity(receipt):
+        # A runner starting elsewhere may already serve the other group. It is
+        # not a free slot, but the waiting group can try the one real offer.
+        other_start = first and any(r.get("provisioning") and r["pool"] not in (current, first)
+                                    for r in receipt["pools"])
+        if not starting and not other_start and slots < 2 and complete_cs_capacity(receipt):
             overflow = SHANGHAI if current != SHANGHAI else None
             together = (first, overflow)
             if not slots:
                 fallback = overflow
 
-    site = current.split("-")[1] if current in POOLS else None
-
     def alone(target):
-        # Keep the group preference on equally good offers and skip the peer lookup.
-        return min(ranked, key=lambda p: (not ready[p], p in attempted, p.split("-")[1] == site, p != target),
-                   default=fallback)
+        # Any spare online runner can serve a lone group. On a tie keep the joint target.
+        return min(ranked, key=lambda p: (not ready[p], p != target), default=fallback)
 
-    return [(target, alone(target)) for target in together]
+    def move(target):
+        return None if target == current else target
+
+    return [(move(target), move(alone(target))) for target in together]
 
 
 def placement_labels(receipt, run_id):
     return [target for target, _ in placement_options(receipt, run_id)]
 
 
-def recovery_labels(receipt, run_id, attempted, group, *, ended=False, starting=False):
-    return placement_options(receipt, run_id, attempted, ended=ended, starting=starting)[group]
+def recovery_labels(receipt, run_id, attempted, group, *, ended=False, starting=False, keep_current=False):
+    return placement_options(receipt, run_id, attempted, ended=ended,
+                             starting=starting, keep_current=keep_current)[group]
 
 
 def capacity_configs(environment):

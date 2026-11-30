@@ -25,15 +25,23 @@ grant step in the same parent attempt. Missing peer metadata favors CS.
 While a job waits for a runner, its selector checks capacity after three
 minutes for an exact pool or five minutes for the shared label. Initial placement
 and recovery divide eligible slots between the two groups, preferring
-separate sites at the same readiness. If just one alternative slot opens
-and the current pool can still run a group, only one waiting group moves.
+separate sites at the same readiness. The plan includes each group's current
+pool during its first five minutes. Groups already queued at their selected
+sites keep their reservations. After that window a group with no startup
+progress can take a different CS offer even while its sibling is waiting.
+During recovery, a spare CS slot can also serve the waiting group while a
+runner registers at another pool. The registering runner is never offered
+as a spare slot.
 With one idle runner and one cold slot, two waiting groups can use both and a
 group running alone takes the idle runner.
 
 An exact reservation gets up to five minutes from dispatch if its unbound
-demand fits or a healthy bound runner is registering. Further requests for
-the remaining disk cannot revoke that bound runner's startup window. After
-the window, a replacement keeps its place while its demand still fits.
+demand fits or a healthy bound runner is registering. Cordoning a healthy
+node or adding a `NoSchedule` taint leaves its bound runner time to register.
+An unhealthy node or an untolerated `NoExecute` taint ends that protection.
+Further requests for the remaining disk cannot revoke that bound runner's
+startup window. After moving from an exact CS pool, a replacement keeps its
+place beyond the window while its startup demand still fits.
 A pod in container or init-container backoff still occupies CPU, memory
 and a runner slot. It cannot justify waiting for registration. A ready
 alternative can take over at any check. When the current pool is full or
