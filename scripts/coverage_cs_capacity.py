@@ -364,7 +364,8 @@ def collect_site(site, get_items, report_idle=None, *, deadline=None, exclude=()
             row["idle"] = spare
         elif spare is None:
             row["unverified"] = True
-        if row["pending"] <= row["slots"] and registered is not None and registered < registering:
+        # A healthy bound pod already has its resources, even when another replica cannot fit.
+        if registered is not None and registered < registering:
             row["provisioning"] = True
     return [row for row, _, _ in rows]
 
@@ -559,26 +560,21 @@ def ranked_pools(receipt, run_id, attempted=(), *, ended=False):
     available = {pool: net_slots(row) for pool, row in rows.items() if pool in POOLS}
     for pool, slots in idle.items():
         available[pool] = max(slots, available.get(pool, 0))
-    ready = {p for p in available if idle.get(p) or rows.get(p, {}).get("idle")}
+    ready = {p: max(idle.get(p, 0), rows.get(p, {}).get("idle", 0)) for p in available}
     current = attempted[-1] if attempted else None
-    current_site = current.split("-")[1] if current in POOLS else None
     held = rows.get(current, {})
-    if held.get("startup_blocked") and not held.get("provisioning") and current not in ready:
+    if held.get("startup_blocked") and not held.get("provisioning") and not ready.get(current):
         # Room for another pod cannot restart the runner ARC already created for this queue.
         available[current] = 0
 
     def priority(pool):
-        return (pool not in ready, pool in attempted, pool.split("-")[1] == current_site, -available[pool],
+        return (not ready[pool], -available[pool],
                 hashlib.sha256(f"{run_id}:{pool}".encode()).digest())
 
     candidates = {p for p, count in available.items() if count and p != current}
-    if attempted:
-        if online_alternatives := candidates & ready:
-            candidates = online_alternatives
-        elif not ended:
-            if not held or held.get("unverified") or held.get("provisioning") or available.get(current):
-                # Re-enter a cold pool only when the live target is verifiably blocked.
-                candidates.difference_update(attempted)
+    if not ended and (not held or held.get("unverified") or available.get(current)):
+        # An idle runner can take over immediately. Revisit a cold pool only if the live target is blocked.
+        candidates.difference_update(p for p in attempted if not ready.get(p))
     return sorted(candidates, key=priority), available, ready
 
 
@@ -587,50 +583,60 @@ def complete_cs_capacity(receipt):
     return {row["pool"] for row in rows} == POOLS and not any(row.get("unverified") for row in rows)
 
 
-def other_site_pool(ranked, pool):
-    site = pool.split("-")[1]
-    return next((candidate for candidate in ranked if candidate.split("-")[1] != site), None)
+def pool_pair(ranked, available, ready):
+    """Spend one slot per group. Both selectors use the same ordering for common offers."""
+    if not ranked:
+        return None, None
+    first = ranked[0]
+    remaining = (pool for pool in ranked if pool != first or available[first] >= 2)
+
+    def second_priority(pool):
+        idle_left = ready[pool] - (pool == first)
+        return (idle_left <= 0, pool.split("-")[1] == first.split("-")[1], pool == first)
+
+    return first, min(remaining, key=second_priority, default=None)
+
+
+def placement_options(receipt, run_id, attempted=(), *, ended=False, starting=False):
+    """For each group, return its target when both groups need a runner and when it is alone."""
+    if not attempted and two_idle_runners(receipt.get("idle_pools", {})):
+        return [(LABEL, LABEL)] * 2
+    ranked, available, ready = ranked_pools(receipt, run_id, attempted, ended=ended)
+    if starting:
+        # Only an idle runner can take over during a protected startup.
+        ranked = [p for p in ranked if ready[p]]
+    first, second = pool_pair(ranked, ready if starting else available, ready)
+    current = attempted[-1] if attempted else None
+    fallback = None
+    if current is None:
+        fallback = SHANGHAI if complete_cs_capacity(receipt) else LABEL
+        together = (first or LABEL, second or fallback)
+    else:
+        can_stay = not ended and (starting or available.get(current, 0) > 0)
+        together = (first, second if can_stay else second or first)
+        slots = sum(available.values())
+        if not starting and slots < 2 and complete_cs_capacity(receipt):
+            overflow = SHANGHAI if current != SHANGHAI else None
+            together = (first, overflow)
+            if not slots:
+                fallback = overflow
+
+    site = current.split("-")[1] if current in POOLS else None
+
+    def alone(target):
+        # Keep the group preference on equally good offers and skip the peer lookup.
+        return min(ranked, key=lambda p: (not ready[p], p in attempted, p.split("-")[1] == site, p != target),
+                   default=fallback)
+
+    return [(target, alone(target)) for target in together]
 
 
 def placement_labels(receipt, run_id):
-    if two_idle_runners(receipt.get("idle_pools", {})):
-        return [LABEL, LABEL]
-    ranked, available, _ = ranked_pools(receipt, run_id)
-    plan = ranked[:1]
-    if ranked:
-        first = ranked[0]
-        other = other_site_pool(ranked, first)
-        if other or len(ranked) > 1:
-            plan.append(other or ranked[1])
-        elif available[first] >= 2:
-            plan.append(first)
-    if len(plan) < 2 and complete_cs_capacity(receipt):
-        # Both groups still need a runner at preflight. Reserve the last CS slot for group 0.
-        return [plan[0] if plan else LABEL, SHANGHAI]
-    return plan + [LABEL] * (2 - len(plan))
+    return [target for target, _ in placement_options(receipt, run_id)]
 
 
 def recovery_labels(receipt, run_id, attempted, group, *, ended=False, starting=False):
-    """Return targets for two waiting groups and for this group alone. None keeps its reservation."""
-    if not attempted:
-        plan = placement_labels(receipt, run_id)
-        if plan[1] == SHANGHAI:
-            return plan[group], plan[0] if plan[0] != LABEL else SHANGHAI
-        return plan[group], plan[group]
-    ranked, available, ready = ranked_pools(receipt, run_id, attempted, ended=ended)
-    if starting and not ready.intersection(ranked):
-        return None, None
-    target = ranked[0] if ranked else None
-    if attempted == [LABEL] and group == 1 and len(ranked) > 1:
-        target = other_site_pool(ranked, ranked[0]) or ranked[1]
-    slots = sum(available.values())
-    if not starting and slots < 2 and complete_cs_capacity(receipt):
-        overflow = SHANGHAI if attempted[-1] != SHANGHAI else None
-        if not slots:
-            return (overflow if group == 1 else None), overflow
-        if group == 1:
-            return overflow, target
-    return target, target
+    return placement_options(receipt, run_id, attempted, ended=ended, starting=starting)[group]
 
 
 def capacity_configs(environment):

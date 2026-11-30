@@ -174,7 +174,7 @@ class Capacity(unittest.TestCase):
 
         with patch.object(cap, "wait", after_cold_offers):
             receipt = cap.snapshot(inventory, reader=fixture_reader, placement=True)
-        self.assertEqual(cap.recovery_labels(receipt, 42, [cap.LABEL], 1)[0], "cs-ruh-nc-n1-pr-v1")
+        self.assertEqual(cap.recovery_labels(receipt, 42, [cap.LABEL], 1)[1], "cs-ruh-nc-n1-pr-v1")
 
     def test_disk_must_fit_whole_claim_and_not_block_other_sites(self):
         inventory = {site: dict(site=site, free=space)
@@ -356,7 +356,7 @@ class Capacity(unittest.TestCase):
         stopped = {"phase": "Running", "containerStatuses": [{"name": "runner", "state": {"terminated": {"exitCode": 0}}}]}
         for pods, desired, registered, slots, provisioning in (
                 ([failed], 2, 0, 1, False), ([failed, starting], 2, 0, 0, True),
-                ([failed, starting], 2, 1, 0, False), ([starting], 2, 0, 1, True), ([starting], 3, 0, 1, False),
+                ([failed, starting], 2, 1, 0, False), ([starting], 2, 0, 1, True), ([starting], 3, 0, 1, True),
                 ([stopped], 2, 0, 1, False), ([{"phase": "Unknown"}], 2, 0, 1, False)):
             with self.subTest(pods=pods, desired=desired, registered=registered):
                 reader = site_reader("mty", [160], replicas=desired, pod_statuses=pods,

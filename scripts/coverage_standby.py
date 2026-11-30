@@ -862,18 +862,22 @@ def select_worker(t, label, deadline):
     configs = capacity.capacity_configs(os.environ)
     sibling_done_selecting = False
 
-    def offers(ended, protect_until):
+    def offers(ended, startup_until):
         held = tuple(attempted[-1:])
         receipt = capacity.snapshot(configs, placement=True, exclude=held)
-        starting = (not ended and time.monotonic() < protect_until and
-                    any(row["pool"] in held and row.get("provisioning") for row in receipt["pools"]))
+        in_grace = time.monotonic() < startup_until
+        moved_from_cs_pool = any(p in FIRST_CS_POOLS for p in attempted[:-1])
+        starting = not ended and any(
+            row["pool"] in held and row.get("provisioning")
+            and (in_grace or (moved_from_cs_pool and row["pending"] <= row["slots"]))
+            for row in receipt["pools"])
         together, alone = capacity.recovery_labels(receipt, t["parent"], attempted, t["group"],
                                                    ended=ended, starting=starting)
         return together, alone, starting
 
-    def placement(ended=False, protect_until=0):
+    def placement(ended=False, startup_until=0):
         nonlocal sibling_done_selecting
-        together, alone, starting = offers(ended, protect_until)
+        together, alone, starting = offers(ended, startup_until)
         if together == alone or sibling_done_selecting:
             return alone, starting
         since = time.monotonic()
@@ -883,7 +887,7 @@ def select_worker(t, label, deadline):
             # A metadata cooldown can outlive the capacity it was meant to route.
             if deadline - time.monotonic() <= capacity.SNAPSHOT_SECONDS:
                 return None, False
-            together, alone, starting = offers(ended, protect_until)
+            together, alone, starting = offers(ended, startup_until)
         # Missing peer metadata favors CS for either group.
         use_alone = sibling_done_selecting or (waiting is None and t["group"] == 1)
         return (alone if use_alone else together), starting
@@ -891,7 +895,6 @@ def select_worker(t, label, deadline):
     if label is None:
         label = placement()[0] or capacity.LABEL
     while time.monotonic() < deadline:
-        moved_from_cs_pool = any(previous in FIRST_CS_POOLS for previous in attempted)
         attempted.append(label)
         pool = "idc" if label == capacity.SHANGHAI else "cs"
         t.pop("scale_set", None)
@@ -924,7 +927,7 @@ def select_worker(t, label, deadline):
             starting = False
             if ((ended or unassigned(job)) and len(attempted) < MAX_RESERVATIONS
                     and deadline - time.monotonic() > capacity.SNAPSHOT_SECONDS):
-                replacement, starting = placement(ended, deadline if moved_from_cs_pool else startup_until)
+                replacement, starting = placement(ended, startup_until)
                 if ended and replacement is None and capacity.LABEL not in attempted:
                     replacement = capacity.LABEL
             if replacement is not None:

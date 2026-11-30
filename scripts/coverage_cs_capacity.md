@@ -23,14 +23,18 @@ Only when these two outcomes differ does the selector read its sibling's
 grant step in the same parent attempt. Missing peer metadata favors CS.
 
 While a job waits for a runner, its selector checks capacity after three
-minutes for an exact pool or five minutes for the shared label. A verified
-idle alternative takes priority over any cold offer. Among equally ready
-alternatives the groups can spread across sites. If ARC has demand that fits
-the current node, or a bound runner is still registering, an exact reservation
-gets up to five minutes from dispatch to start. A disk shortage earns no extra
-wait. When that first grace expires, another cold pool can take over.
-If the replacement is also provisioning, it keeps its place while its demand
-fits. A pod in container or init-container backoff still occupies CPU, memory
+minutes for an exact pool or five minutes for the shared label. Initial placement
+and recovery divide eligible slots between the two groups, preferring
+separate sites at the same readiness. If just one alternative slot opens
+and the current pool can still run a group, only one waiting group moves.
+With one idle runner and one cold slot, two waiting groups can use both and a
+group running alone takes the idle runner.
+
+An exact reservation gets up to five minutes from dispatch if its unbound
+demand fits or a healthy bound runner is registering. Further requests for
+the remaining disk cannot revoke that bound runner's startup window. After
+the window, a replacement keeps its place while its demand still fits.
+A pod in container or init-container backoff still occupies CPU, memory
 and a runner slot. It cannot justify waiting for registration. A ready
 alternative can take over at any check. When the current pool is full or
 its runner is in backoff, a previously tried cold pool with fresh capacity

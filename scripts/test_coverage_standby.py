@@ -1466,8 +1466,8 @@ class QueueRecovery(unittest.TestCase):
 
     def test_waiting_group_moves_only_after_its_first_reservation_is_terminal(self):
         for primary, offers, replacement in (
-            (self.primary, [(self.primary, 2), (self.alternate, 1)], self.alternate),
-            (s.capacity.SHANGHAI, [(self.primary, 2), (self.alternate, 1)], self.primary),
+            (self.primary, [(self.primary, 0), (self.alternate, 1)], self.alternate),
+            (s.capacity.SHANGHAI, [(self.primary, 2)], self.primary),
             ("", [(self.alternate, 1)], self.alternate),
         ):
             with self.subTest(primary=primary, replacement=replacement):
@@ -1515,7 +1515,7 @@ class QueueRecovery(unittest.TestCase):
         # Both pools need four minutes to start. Revisiting the first pool at
         # minute six would cancel the second runner one minute before it starts.
         both = [(self.primary, 1), (self.alternate, 1)]
-        self.assertEqual(self.run_case(self.primary, offers=[both, both], assignments=[(51, 240), (52, 240)]), [
+        self.assertEqual(self.run_case(self.primary, offers=[both, both], assignments=[(51, 240), (52, 240)], group=0), [
             ("dispatch", 51, self.primary), ("refresh",), ("cancel", 51), ("terminal", 51),
             ("dispatch", 52, self.alternate), ("refresh",),
         ])
@@ -1523,11 +1523,11 @@ class QueueRecovery(unittest.TestCase):
     def test_cold_start_has_time_to_register_and_a_stalled_start_can_move(self):
         from scripts.test_coverage_cs_capacity import site_reader
 
-        for bound, free, starts_in, next_start, winner in (
-                (1, 0, 240, None, 51), (0, 80, 240, None, 51),
-                (0, 0, None, 0, 52), (1, 0, None, 0, 52), (0, 80, None, 1320, 52)):
-            with self.subTest(bound=bound, free=free, starts_in=starts_in, next_start=next_start):
-                rows = s.capacity.collect_site("mty", site_reader("mty", [free], limit=1, replicas=1,
+        for bound, free, desired, starts_in, next_start, winner in (
+                (1, 0, 1, 240, None, 51), (0, 80, 1, 240, None, 51), (1, 0, 2, 240, None, 51),
+                (0, 0, 1, None, 0, 52), (1, 0, 2, None, 0, 52), (0, 80, 1, None, 1320, 52)):
+            with self.subTest(bound=bound, free=free, desired=desired, starts_in=starts_in, next_start=next_start):
+                rows = s.capacity.collect_site("mty", site_reader("mty", [free], limit=desired, replicas=desired,
                     runner_bound=bound, runner_states=[{"phase": "Pending", "ready": False}]))
                 first = [(self.primary, rows[0]), (self.alternate, 1)]
                 # A third cold site also has room. Starting over there would time out the 22-minute worker.
@@ -1555,12 +1555,48 @@ class QueueRecovery(unittest.TestCase):
                 events = self.run_case(self.primary, offers=offers, assignments=[(53, 0)], winner=53)
                 self.assertEqual([e[-1] for e in events if e[0] == "dispatch"], [self.primary, self.alternate, self.primary])
 
-    def test_single_shared_group_takes_the_idle_runner_before_a_cold_site(self):
-        mixed = [(self.primary, {"idle": 1}), (self.alternate, 1)]
-        self.assertEqual(self.run_case(s.capacity.LABEL, offers=[mixed], assignments=[(52, 0)]), [
-            ("dispatch", 51, s.capacity.LABEL), ("refresh",), ("cancel", 51), ("terminal", 51),
-            ("dispatch", 52, self.primary),
-        ])
+    def test_overbooked_replacement_can_finish_registering_or_return_to_a_recovered_pool(self):
+        from scripts.test_coverage_cs_capacity import site_reader
+
+        row, = s.capacity.collect_site("ruh", site_reader("ruh", [0], node_id=0, replicas=2, limit=2,
+                                       runner_bound=1, runner_states=[{"phase": "Pending", "ready": False}]))
+        pressure = [(self.primary, 1), (self.alternate, row)]
+        for assignment, winner, routes in (
+                (240, 52, [self.primary, self.alternate]), (None, 53, [self.primary, self.alternate, self.primary])):
+            with self.subTest(assignment=assignment):
+                events = self.run_case(self.primary, offers=[[(self.alternate, 1)], pressure, pressure],
+                                       assignments={winner: assignment or 0}, winner=winner)
+                self.assertEqual([e[-1] for e in events if e[0] == "dispatch"], routes)
+                self.assertEqual(events.count(("refresh",)), 2 if assignment else 3)
+
+    def test_two_groups_split_cold_offers_after_shared_or_exact_reservations(self):
+        offers = [(self.primary, 1), (self.alternate, 1)]
+        for held in (s.capacity.LABEL, "cs-jed-nc-n1-pr-v1"):
+            with self.subTest(held=held):
+                targets = []
+                for group in (0, 1):
+                    events = self.run_case(held, offers=[offers], assignments={52: 0}, group=group)
+                    self.assertNotIn(("sibling",), events)
+                    targets.append(events[-1][-1])
+                self.assertCountEqual(targets, [self.primary, self.alternate])
+
+    def test_one_idle_runner_is_used_by_the_waiting_group(self):
+        for idle, peer, target in ((1, ("pending",), self.alternate), (1, ("success",), self.primary),
+                                   (1, (None,), self.primary), (2, (), self.primary)):
+            with self.subTest(idle=idle, peer=peer):
+                mixed = [(self.primary, {"idle": idle}), (self.alternate, 1)]
+                events = self.run_case(s.capacity.LABEL, offers=[mixed], assignments={52: 0}, sibling_steps=peer)
+                self.assertEqual(events[-1], ("dispatch", 52, target))
+                self.assertEqual(events.count(("sibling",)), len(peer))
+
+    def test_only_one_group_leaves_a_viable_pool_for_a_single_alternative(self):
+        offers = [(self.primary, 1), (self.alternate, 1)]
+        for group, peer, winner in ((0, (), 52), (1, ("pending",), 51), (1, ("success",), 52)):
+            with self.subTest(group=group, peer=peer):
+                events = self.run_case(self.primary, offers=[offers], group=group, sibling_steps=peer,
+                                       assignments={winner: 240 if winner == 51 else 0}, winner=winner)
+                self.assertEqual([e[-1] for e in events if e[0] == "dispatch"],
+                                 [self.primary] if winner == 51 else [self.primary, self.alternate])
 
     def test_queued_group_can_use_capacity_that_returns_after_multiple_checks(self):
         for initial in (self.primary, s.capacity.LABEL):
