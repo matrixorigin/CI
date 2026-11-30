@@ -29,9 +29,9 @@ separate sites at the same readiness. The plan includes each group's current
 pool during its first five minutes. Groups already queued at their selected
 sites keep their reservations. After that window a group with no startup
 progress can take a different CS offer even while its sibling is waiting.
-During recovery, a spare CS slot can also serve the waiting group while a
-runner registers at another pool. The registering runner is never offered
-as a spare slot.
+If an exact reservation stalls after keeping its place, the selector can try
+the remaining CS slot while the pool last selected for the other group shows
+startup progress. Startup at an unrelated pool leaves the overflow rule intact.
 With one idle runner and one cold slot, two waiting groups can use both and a
 group running alone takes the idle runner.
 

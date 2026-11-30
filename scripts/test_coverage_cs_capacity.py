@@ -157,7 +157,7 @@ class Capacity(unittest.TestCase):
         attempted = [cap.LABEL, warm]
         receipt = cap.snapshot(inventory, reader=fixture_reader, placement=True, exclude=attempted)
         self.assertEqual(receipt["idle_pools"], {warm: 2})
-        self.assertEqual(cap.recovery_labels(receipt, 42, attempted, 0)[0], cold)
+        self.assertEqual(cap.placement_options(receipt, 42, attempted)[0][0], cold)
 
     def test_two_cold_sites_allow_an_outstanding_online_read_to_finish(self):
         release = multiprocessing.get_context("spawn").Event()
@@ -174,7 +174,7 @@ class Capacity(unittest.TestCase):
 
         with patch.object(cap, "wait", after_cold_offers):
             receipt = cap.snapshot(inventory, reader=fixture_reader, placement=True)
-        self.assertEqual(cap.recovery_labels(receipt, 42, [cap.LABEL], 1)[1], "cs-ruh-nc-n1-pr-v1")
+        self.assertEqual(cap.placement_options(receipt, 42, [cap.LABEL])[1][1], "cs-ruh-nc-n1-pr-v1")
 
     def test_disk_must_fit_whole_claim_and_not_block_other_sites(self):
         inventory = {site: dict(site=site, free=space)
@@ -414,7 +414,7 @@ class Capacity(unittest.TestCase):
                 self.assertEqual(idle, [{pool: count}])
                 receipt = {"idle_pools": idle[0], "pools": rows}
                 self.assertEqual(cap.placement_labels(receipt, 42), placement)
-                self.assertEqual(cap.recovery_labels(receipt, 42, ["cs-jed-nc-n1-pr-v1"], 0)[0], pool)
+                self.assertEqual(cap.placement_options(receipt, 42, ["cs-jed-nc-n1-pr-v1"])[0][0], pool)
 
     def test_failed_node_does_not_discard_a_peer_offer(self):
         first = site_reader("jed", [160], node_id=1)
@@ -444,21 +444,21 @@ class Capacity(unittest.TestCase):
         other_site = "cs-ruh-nc-n1-pr-v1"
         rows = [{"pool": pool, "slots": 0, "pending": 0} for pool in cap.POOLS]
         receipt = {"pools": rows}
-        self.assertEqual(cap.recovery_labels(receipt, 42, [unavailable], 0), (None, cap.SHANGHAI))
-        self.assertEqual(cap.recovery_labels(receipt, 42, [unavailable], 1)[0], cap.SHANGHAI)
-        self.assertEqual(cap.recovery_labels(receipt, 42, [cap.SHANGHAI, cap.LABEL], 1), (cap.SHANGHAI,) * 2)
-        self.assertEqual(cap.recovery_labels({"pools": rows[:-1]}, 42, [cap.LABEL], 1), (None, None))
+        self.assertEqual(cap.placement_options(receipt, 42, [unavailable])[0], (None, cap.SHANGHAI))
+        self.assertEqual(cap.placement_options(receipt, 42, [unavailable])[1][0], cap.SHANGHAI)
+        self.assertEqual(cap.placement_options(receipt, 42, [cap.SHANGHAI, cap.LABEL])[1], (cap.SHANGHAI,) * 2)
+        self.assertEqual(cap.placement_options({"pools": rows[:-1]}, 42, [cap.LABEL])[1], (None, None))
         for row in rows:
             row["slots"] = {unavailable: 3, same_site: 2, other_site: 1}.get(row["pool"], 0)
-        self.assertEqual(cap.recovery_labels(receipt, 42, [unavailable], 1)[0], other_site)
-        self.assertEqual(cap.recovery_labels(receipt, 42, [unavailable, other_site, cap.LABEL], 1)[0], same_site)
-        self.assertEqual([cap.recovery_labels(receipt, 42, [cap.LABEL], g)[0] for g in (0, 1)],
+        self.assertEqual(cap.placement_options(receipt, 42, [unavailable])[1][0], other_site)
+        self.assertEqual(cap.placement_options(receipt, 42, [unavailable, other_site, cap.LABEL])[1][0], same_site)
+        self.assertEqual([joint for joint, _ in cap.placement_options(receipt, 42, [cap.LABEL])],
                          [unavailable, other_site])
-        self.assertEqual(cap.recovery_labels(receipt, 42, [unavailable, other_site], 0)[0], same_site)
+        self.assertEqual(cap.placement_options(receipt, 42, [unavailable, other_site])[0][0], same_site)
         receipt["idle_pools"] = {unavailable: 1}
-        self.assertEqual(cap.recovery_labels(receipt, 42, [unavailable, other_site], 0)[0], unavailable)
+        self.assertEqual(cap.placement_options(receipt, 42, [unavailable, other_site])[0][0], unavailable)
         both_cold = {"pools": [r for r in rows if r["pool"] in (unavailable, other_site)]}
-        self.assertEqual(cap.recovery_labels(both_cold, 42, [unavailable, other_site], 0, ended=True)[0], unavailable)
+        self.assertEqual(cap.placement_options(both_cold, 42, [unavailable, other_site], ended=True)[0][0], unavailable)
 
     def test_cli_reports_capacity_without_credentials(self):
         receipt = {"captured_at": 123, "pools": [{"pool": "cs-jed-nc-n1-pr-v1", "slots": 1, "pending": 0}]}

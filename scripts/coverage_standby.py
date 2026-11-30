@@ -861,8 +861,10 @@ def select_worker(t, label, deadline):
     attempted = []
     configs = capacity.capacity_configs(os.environ)
     sibling_done_selecting = False
+    peer_pool = None
 
     def offers(ended, startup_until):
+        nonlocal peer_pool
         held = tuple(attempted[-1:])
         receipt = capacity.snapshot(configs, placement=True, exclude=held)
         in_grace = time.monotonic() < startup_until
@@ -871,8 +873,11 @@ def select_worker(t, label, deadline):
             row["pool"] in held and row.get("provisioning")
             and (in_grace or (moved_from_cs_pool and row["pending"] <= row["slots"]))
             for row in receipt["pools"])
-        together, alone = capacity.recovery_labels(receipt, t["parent"], attempted, t["group"],
-                                                   ended=ended, starting=starting, keep_current=in_grace and not ended)
+        options = capacity.placement_options(receipt, t["parent"], attempted, ended=ended, starting=starting,
+                                             keep_current=in_grace and not ended, peer_pool=peer_pool)
+        together, alone = options[t["group"]]
+        if in_grace and not ended and held and held[0] in FIRST_CS_POOLS and together is None:
+            peer_pool = options[1 - t["group"]][0]
         return together, alone, starting
 
     def placement(ended=False, startup_until=0):
@@ -935,6 +940,7 @@ def select_worker(t, label, deadline):
                 if ended or withdraw(r, t, pool, rev, deadline, may_cancel=still_queued):
                     print(f"Group {t['group']}: {label} ended without admission; requesting {replacement}", flush=True)
                     label = replacement
+                    peer_pool = None
                     break
             if ended:
                 raise ValueError(f"Coverage worker {r} ended before admission with no eligible replacement")

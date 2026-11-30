@@ -600,7 +600,7 @@ def pool_pair(ranked, available, ready):
     return first, min(remaining, key=second_priority, default=None)
 
 
-def placement_options(receipt, run_id, attempted=(), *, ended=False, starting=False, keep_current=False):
+def placement_options(receipt, run_id, attempted=(), *, ended=False, starting=False, keep_current=False, peer_pool=None):
     """For each group, return its target when both groups need a runner and when it is alone."""
     if not attempted and two_idle_runners(receipt.get("idle_pools", {})):
         return [(LABEL, LABEL)] * 2
@@ -618,11 +618,12 @@ def placement_options(receipt, run_id, attempted=(), *, ended=False, starting=Fa
         # Only observed startup can reserve a lone alternative for the sibling.
         together = (first, second if starting else second or first)
         slots = sum(available.values())
-        # A runner starting elsewhere may already serve the other group. It is
-        # not a free slot, but the waiting group can try the one real offer.
-        other_start = first and any(r.get("provisioning") and r["pool"] not in (current, first)
-                                    for r in receipt["pools"])
-        if not starting and not other_start and slots < 2 and complete_cs_capacity(receipt):
+        # A fresh offer can serve a stalled group while the peer's last planned
+        # pool starts. Startup at an unrelated pool does not change overflow.
+        try_spare = (first and not (ended or keep_current) and peer_pool in POOLS
+                     and peer_pool not in (current, first)
+                     and any(r["pool"] == peer_pool and r.get("provisioning") for r in receipt["pools"]))
+        if not starting and not try_spare and slots < 2 and complete_cs_capacity(receipt):
             overflow = SHANGHAI if current != SHANGHAI else None
             together = (first, overflow)
             if not slots:
@@ -640,11 +641,6 @@ def placement_options(receipt, run_id, attempted=(), *, ended=False, starting=Fa
 
 def placement_labels(receipt, run_id):
     return [target for target, _ in placement_options(receipt, run_id)]
-
-
-def recovery_labels(receipt, run_id, attempted, group, *, ended=False, starting=False, keep_current=False):
-    return placement_options(receipt, run_id, attempted, ended=ended,
-                             starting=starting, keep_current=keep_current)[group]
 
 
 def capacity_configs(environment):

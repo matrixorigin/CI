@@ -1513,14 +1513,18 @@ class QueueRecovery(unittest.TestCase):
 
     def test_two_cold_pools_keep_separate_reservations_and_split_a_shared_pool(self):
         both = [(self.primary, 1), (self.alternate, 1)]
-        for group, target in enumerate((self.primary, self.alternate)):
+        receipt = {"pools": [{"pool": pool, "slots": n, "pending": 0} for pool, n in both]}
+        targets = s.capacity.placement_labels(receipt, 42)
+        self.assertCountEqual(targets, [self.primary, self.alternate])
+        for group, target in enumerate(targets):
             for initial in (self.primary, self.alternate):
                 with self.subTest(group=group, initial=initial):
                     expected = [("dispatch", 51, initial), ("refresh",)]
                     if initial != target:
                         expected += [("cancel", 51), ("terminal", 51), ("dispatch", 52, target), ("refresh",)]
                     events = self.run_case(initial, offers=[both, both], assignments={51: 240, 52: 240},
-                                           group=group, winner=51 if initial == target else 52)
+                                           group=group, sibling_steps=["pending"] * 2,
+                                           winner=51 if initial == target else 52)
                     self.assertEqual(events, expected)
 
     def test_cold_start_has_time_to_register_and_a_stalled_start_can_move(self):
@@ -1594,12 +1598,13 @@ class QueueRecovery(unittest.TestCase):
 
     def test_stalled_group_takes_spare_capacity_while_its_peer_is_registering(self):
         spare = "cs-mnl2-nc-n2-pr-v1"
-        first = [(p, int(p in (self.primary, self.alternate))) for p in s.capacity.POOLS]
+        first = [(p, {self.primary: 2, self.alternate: 1}.get(p, 0)) for p in s.capacity.POOLS]
         for remaining in (0, 1):
             with self.subTest(stalled_pool_slots=remaining):
                 offers = {self.primary: {"provisioning": True}, self.alternate: remaining, spare: 1}
                 later = [(p, offers.get(p, 0)) for p in s.capacity.POOLS]
-                events = self.run_case(self.alternate, offers=[first, later], assignments={52: 180})
+                events = self.run_case(self.alternate, offers=[first] + [later] * 6, assignments={52: 180},
+                                       sibling_steps=["pending"] * 6)
                 self.assertEqual(events, [("dispatch", 51, self.alternate), ("refresh",), ("refresh",),
                                           ("cancel", 51), ("terminal", 51), ("dispatch", 52, spare)])
 
@@ -1670,6 +1675,14 @@ class QueueRecovery(unittest.TestCase):
         outgoing = [(p, {"provisioning": True, "pending": 1} if p == self.alternate else offer) for p, offer in one]
         events = self.run_case(self.alternate, offers=[outgoing, outgoing], sibling_steps=["pending"], assignments={52: 0})
         self.assertEqual([e[-1] for e in events if e[0] == "dispatch"], [self.alternate, shanghai])
+        # An unrelated startup can also be present when both groups lose a pool they shared.
+        unrelated = [(p, {"provisioning": True} if p == self.alternate else offer) for p, offer in one]
+        blocked = "cs-jed-nc-n1-pr-v1"
+        previously_viable = [(p, 2 if p == blocked else 0) for p in s.capacity.POOLS]
+        for offers in ([unrelated], [previously_viable, unrelated]):
+            for group, expected in enumerate((self.primary, shanghai)):
+                events = self.run_case(blocked, offers=offers, group=group, sibling_steps=["pending"], assignments={52: 0})
+                self.assertEqual([e[-1] for e in events if e[0] == "dispatch"], [blocked, expected])
 
     def test_sibling_cooldown_refreshes_capacity_before_withdrawal(self):
         one = [(p, int(p == self.primary)) for p in s.capacity.POOLS]
