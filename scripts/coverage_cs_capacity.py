@@ -586,7 +586,7 @@ def ranked_pools(receipt, run_id, attempted=(), *, ended=False, keep_current=Fal
     ready = {p: max(idle.get(p, 0), rows.get(p, {}).get("idle", 0)) for p in available}
     current = attempted[-1] if attempted else None
     held = rows.get(current, {})
-    if held.get("startup_blocked") and not held.get("provisioning") and not ready.get(current):
+    if not ended and held.get("startup_blocked") and not held.get("provisioning") and not ready.get(current):
         # Room for another pod cannot restart the runner ARC already created for this queue.
         available[current] = 0
 
@@ -629,6 +629,9 @@ def placement_options(receipt, run_id, attempted=(), *, ended=False, starting=Fa
         ranked = [p for p in ranked if ready[p]]
     first, second = pool_pair(ranked, ready if starting else available, ready)
     current = attempted[-1] if attempted else None
+    if ended and second is None and available.get(current):
+        # Use a released pool only for demand that other pools cannot serve.
+        first, second = pool_pair([*ranked, current], available, ready)
     fallback = None
     if current is None:
         fallback = SHANGHAI if complete_cs_capacity(receipt) else LABEL
@@ -643,17 +646,16 @@ def placement_options(receipt, run_id, attempted=(), *, ended=False, starting=Fa
                      and peer_pool not in (current, first)
                      and any(r["pool"] == peer_pool and r.get("provisioning") for r in receipt["pools"]))
         if not starting and not try_spare and slots < 2 and complete_cs_capacity(receipt):
-            overflow = SHANGHAI if current != SHANGHAI else None
-            together = (first, overflow)
+            together = (first, SHANGHAI)
             if not slots:
-                fallback = overflow
+                fallback = SHANGHAI
 
     def alone(target):
         # Any spare online runner can serve a lone group. On a tie keep the joint target.
-        return min(ranked, key=lambda p: (not ready[p], p != target), default=fallback)
+        return min(ranked, key=lambda p: (not ready[p], p != target), default=first or fallback)
 
     def move(target):
-        return None if target == current else target
+        return None if target == current and not ended else target
 
     return [(move(target), move(alone(target))) for target in together]
 

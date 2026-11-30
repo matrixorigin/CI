@@ -58,9 +58,10 @@ its runner is in backoff, a previously tried cold pool with fresh capacity
 can take over. A renewed CS shortage also allows a return to Shanghai.
 Capacity is rechecked every five minutes while the group can still move.
 After 30 minutes on one reservation, GitHub assignment polls slow to once
-a minute, with a final read just before expiry. A finished reservation can be
-replaced with a cold pool. Each group can try up to four placements, including
-its first. After the fourth, it waits for assignment without further
+a minute, with a final read just before expiry. When a worker ends before
+admission, other CS pools get first choice. Fresh capacity on the released
+pool can serve any remaining group. Each group can try up to four placements,
+including its first. After the fourth, it waits for assignment without further
 capacity reads. A live reservation with no verified alternative keeps its
 queue position for the remainder of the 84-minute selection budget. Selection
 and waiting for the UT result share the hosted job's six-hour limit.
@@ -72,9 +73,11 @@ definite rejections leave the reservation live. A handoff waits up to five
 minutes for GitHub to confirm termination. If the offer expires, the selector
 considers all eligible pools again, including the pool it just released.
 When GitHub confirms it rejected a dispatch, the selector waits through the
-cooldown, checks the parent and selects from current capacity. It keeps the
-same group, revision and grant key. Only accepted placements count toward
-the four-placement limit.
+cooldown and selects from current capacity. It checks the parent immediately
+before submission and refreshes the placement if that check outlasted the
+offer. If both offers expire during parent checks, it enters the shared CS
+queue. A rejected dispatch keeps the same group, revision and grant key. Only
+accepted placements count toward the four-placement limit.
 Queue checkpoints count from dispatch acknowledgement, including time spent
 waiting for GitHub to allow the first metadata read. An ambiguous dispatch
 response stops selection. Cleanup observes

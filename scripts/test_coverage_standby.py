@@ -1129,7 +1129,7 @@ class Queue(unittest.TestCase):
                  patch.object(s,'parent_meta'), patch.object(s,'api',side_effect=post), \
                  patch.object(s,'one',side_effect=[{'object':{'sha':x}} for x in (rev1,rev2)]), \
                  patch.object(s,'run',side_effect=metadata), patch.object(s,'observe',return_value=None) as observe:
-                r, nonce, actual_pool, job, _ = s.reserve(t, lambda _: next(routes), float("inf"))
+                r, nonce, actual_pool, job, _ = s.reserve(t, lambda _: (s.POOLS[next(routes)], float("inf")), float("inf"))
                 self.assertEqual((actual_pool, t["revision"]), (pools[1], rev2))
             self.assertEqual(events, ['dispatch','cancel','confirmed','dispatch'])
             self.assertEqual((r,s.digest(nonce)),(102,dispatched[1]['key']))
@@ -1148,7 +1148,7 @@ class Queue(unittest.TestCase):
                  patch.object(s,'api') as post, patch.object(s.time,'monotonic',side_effect=lambda: now[0]), \
                  patch.object(s.time,'sleep',side_effect=lambda delay: now.__setitem__(0, now[0] + delay)):
                 with self.assertRaises(ValueError):
-                    s.reserve(t,lambda _: 'idc',float('inf'))
+                    s.reserve(t, lambda _: (s.capacity.SHANGHAI, float('inf')), float('inf'))
                 self.assertEqual((send.call_count,post.call_count),(1,count))
 
     def test_first_pool_requires_exact_label_and_assigned_runner_prefix(self):
@@ -1232,7 +1232,8 @@ class Queue(unittest.TestCase):
              patch.object(s, 'child_meta'), patch.object(s, 'api', return_value=({},0)) as post, \
              patch.object(s, 'observe', return_value=None), \
              patch.object(s, 'one', return_value={'workflow_runs':[{'id':123,'display_title':s.title(t,'cs')}]}) as get:
-            self.assertEqual(s.dispatch(t,lambda _: 'cs','c'*40,float('inf'), remember=remember),(123, "cs", None, ANY))
+            selected = s.dispatch(t, lambda _: (s.capacity.LABEL, float('inf')), 'c'*40, float('inf'), remember=remember)
+            self.assertEqual(selected, (123, "cs", None, ANY))
             remember.assert_called_once_with(123, "cs")
             self.assertEqual(post.call_count,1)
             self.assertEqual(post.call_args.args[1]['ref'],'staging')
@@ -1348,9 +1349,12 @@ class QueueRecovery(unittest.TestCase):
 
     def run_case(self, initial, *, offers=(), assignments=(), snapshot_delay=0, retry_after=None, job_state=None,
                  cancel_errors=(), cancel_delay=0, dispatch_error=None, winner=52, error=None, cleanup=False,
-                 group=1, sibling_steps=(), placement_time="1000", attempt=1, ref_cooldown=0, parent_ends_at=None):
+                 group=1, sibling_steps=(), placement_time="1000", attempt=1, ref_cooldown=0, parent_ends_at=None,
+                 parent_cooldowns=()):
         now = 1000
         next_request = 0
+        parent_cooldown = 0
+        parent_cooldowns = iter(parent_cooldowns)
         rejected_payload = None
         events, children, cancellations = [], {}, {}
         offers = iter(offers)
@@ -1366,7 +1370,7 @@ class QueueRecovery(unittest.TestCase):
             now += seconds
 
         def request(path, data=None, cache=None):
-            nonlocal next_request, rejected_payload, ref_cooldown
+            nonlocal next_request, rejected_payload, ref_cooldown, parent_cooldown
             self.assertGreaterEqual(now, next_request, "request during GitHub cooldown")
             if path == "/git/ref/heads/main":
                 if ref_cooldown:
@@ -1375,6 +1379,10 @@ class QueueRecovery(unittest.TestCase):
                     raise urllib.error.HTTPError(path, 429, "throttled", {"Retry-After": str(delay)}, None)
                 return {"object": {"sha": "b" * 40}}, now
             if path == "/actions/runs/42":
+                if parent_cooldown:
+                    delay, parent_cooldown = parent_cooldown, 0
+                    next_request = now + delay
+                    raise urllib.error.HTTPError(path, 429, "throttled", {"Retry-After": str(delay)}, None)
                 if parent_ends_at is not None and now >= 1000 + parent_ends_at:
                     return dict(parent, status="completed", conclusion="cancelled"), now
                 return parent, now
@@ -1446,6 +1454,8 @@ class QueueRecovery(unittest.TestCase):
                         status="completed" if cancelled else status), now
 
         def refresh(config, **options):
+            nonlocal parent_cooldown
+            parent_cooldown = next(parent_cooldowns, 0)
             events.append(("refresh",))
             latest = max(children, default=None)
             held = (children[latest][2],) if latest is not None and ("terminal", latest) not in events else ()
@@ -1675,6 +1685,23 @@ class QueueRecovery(unittest.TestCase):
             ("dispatch", 51, self.primary), ("terminal", 51), ("refresh",), ("dispatch", 52, s.capacity.LABEL),
         ])
 
+    def test_terminal_worker_can_retry_its_pool_when_other_capacity_is_spent(self):
+        shared = s.capacity.LABEL
+        for group, peer, spare, expected in (
+                (0, (), [], self.primary),
+                (0, (), [(self.alternate, 1)], self.alternate),
+                (1, ("pending",), [(self.alternate, 1)], self.primary),
+                (1, ("success",), [(self.alternate, 1)], self.alternate)):
+            with self.subTest(group=group, peer=peer, spare=spare):
+                events = self.run_case(shared, group=group, sibling_steps=peer, winner=53,
+                                       offers=[[(self.primary, 2)], [(self.primary, {"idle": 1}), *spare]],
+                                       job_state=lambda child, t: {"status": "completed"} if child == 52 and t >= 30 else {},
+                                       assignments={53: 15})
+                self.assertEqual([event for event in events if event[0] in ("dispatch", "cancel", "terminal")], [
+                    ("dispatch", 51, shared), ("cancel", 51), ("terminal", 51), ("dispatch", 52, self.primary),
+                    ("terminal", 52), ("dispatch", 53, expected),
+                ])
+
     def test_shared_reservation_stays_queued_while_capacity_is_unknown(self):
         shared = s.capacity.LABEL
         # Two production waits, plus an assignment during the last polling interval.
@@ -1715,13 +1742,25 @@ class QueueRecovery(unittest.TestCase):
                                                assignments={51: 0}, winner=51),
                                  [("refresh",), ("dispatch", 51, self.alternate)])
 
-    def test_stopped_parent_cannot_dispatch_after_a_slow_sibling_lookup(self):
+    def test_parent_cooldown_cannot_dispatch_an_expired_offer(self):
+        for delays, target, scans in (((2,), self.primary, 1), ((60,), self.alternate, 2),
+                                      ((60, 60), s.capacity.LABEL, 2)):
+            with self.subTest(delays=delays):
+                events = self.run_case(s.capacity.LABEL, placement_time="0", parent_cooldowns=delays,
+                                       offers=[[(self.primary, 2)], [(self.alternate, 2)]],
+                                       assignments={51: 0}, winner=51)
+                self.assertEqual(events, [("refresh",)] * scans + [("dispatch", 51, target)])
+
+    def test_stopped_parent_cannot_dispatch_after_placement_reads(self):
         one = [(p, int(p == self.primary)) for p in s.capacity.POOLS]
-        throttle = urllib.error.HTTPError("/jobs", 429, "throttled", {"Retry-After": "60"}, None)
-        events = self.run_case(self.alternate, placement_time="0", offers=[one, one],
-                               sibling_steps=[throttle, "success"], parent_ends_at=30,
-                               assignments={51: 0}, error=(ValueError, "not active"))
-        self.assertFalse(any(event[0] == "dispatch" for event in events))
+        for offers, scan_seconds, stop_at in (([[(self.primary, 2)]], 11, 3), ([one, one], 0, 30),
+                                             ([one, one], 11, 75)):
+            with self.subTest(scan_seconds=scan_seconds, stop_at=stop_at):
+                throttle = urllib.error.HTTPError("/jobs", 429, "throttled", {"Retry-After": "60"}, None)
+                events = self.run_case(self.alternate, placement_time="0", offers=offers, snapshot_delay=scan_seconds,
+                                       sibling_steps=[throttle, "success"], parent_ends_at=stop_at,
+                                       assignments={51: 0}, error=(ValueError, "not active"))
+                self.assertFalse(any(event[0] == "dispatch" for event in events))
 
     def test_shanghai_keeps_its_place_while_cs_is_full(self):
         full = [(label, 0) for label in s.capacity.POOLS]
@@ -2000,7 +2039,7 @@ class ShortWorkerTitle(unittest.TestCase):
         self.remember = Mock()
 
     def dispatch(self, deadline=float("inf")):
-        return s.dispatch(self.ticket, lambda _: "cs", "b"*40, deadline, remember=self.remember)
+        return s.dispatch(self.ticket, lambda _: (s.capacity.LABEL, deadline), "b"*40, deadline, remember=self.remember)
 
     def test_exact_identity_still_required(self):
         self.assertEqual(s.short_title(self.ticket), "GROUP0")

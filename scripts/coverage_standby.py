@@ -604,13 +604,26 @@ def find_dispatched_worker(t, pool, recent):
     return ids[0] if ids else None
 
 
-def dispatch(t, pick_pool, revision, deadline, *, remember):
+def dispatch(t, pick_label, revision, deadline, *, remember):
     """Retry only a rejected submission and reconcile the accepted placement."""
     backoff = None
     while True:
-        parent_meta(t, deadline=deadline)
-        pool = pick_pool(backoff is not None)
-        check(time.monotonic() < deadline, "selection deadline exceeded before dispatch")
+        for _ in range(2):
+            label, valid_until = pick_label(backoff is not None)
+            parent_meta(t, deadline=deadline)
+            now = time.monotonic()
+            check(now < deadline, "selection deadline exceeded before dispatch")
+            if now <= valid_until:
+                break
+        else:
+            # Repeated slow parent reads leave no fresh offer. The shared queue
+            # needs no capacity claim and can still get an assignment.
+            label = capacity.LABEL
+        pool = "idc" if label == capacity.SHANGHAI else "cs"
+        if label in FIRST_CS_POOLS:
+            t["scale_set"] = label
+        else:
+            t.pop("scale_set", None)
         payload = {"ref": WORKER_REF, "return_run_details": True,
                    "inputs": {"ticket": json.dumps(t, separators=(",", ":")), "pool": pool}}
         try:
@@ -698,7 +711,7 @@ def output(**fields):
             print(f"{k}={v}", file=f)
 
 
-def reserve(t, pick_pool, deadline):
+def reserve(t, pick_label, deadline):
     # Retry ONLY a positively identified, ungranted child resolved at the
     # wrong revision. Never retry an ambiguous dispatch or a lost response.
     for attempt in range(3):
@@ -718,7 +731,7 @@ def reserve(t, pick_pool, deadline):
             staged.replace(receipt)
 
         try:
-            r, pool, job, queued_at = dispatch(t, pick_pool, rev, deadline, remember=remember)
+            r, pool, job, queued_at = dispatch(t, pick_label, rev, deadline, remember=remember)
             return r, nonce, pool, job, queued_at
         except DispatchRevisionChanged as changed:
             r, pool = changed.child, changed.pool
@@ -877,6 +890,7 @@ def select_worker(t, deadline):
     def offers(ended, queued_at):
         nonlocal peer_pool, offer_valid_until
         if deadline - time.monotonic() <= capacity.SNAPSHOT_SECONDS:
+            offer_valid_until = deadline
             return None, None, False
         history = attempted if queued_at is not None else ()
         held = tuple(history[-1:]) if not ended else ()
@@ -905,10 +919,6 @@ def select_worker(t, deadline):
             return alone, starting
         waiting = sibling_needs_runner(t, deadline)
         sibling_done_selecting = waiting is False
-        if queued_at is None:
-            # Before submission the peer lookup may have waited through a GitHub
-            # cooldown. Confirm the parent before spending another runner.
-            parent_meta(t, deadline=deadline)
         if time.monotonic() >= offer_valid_until:
             # A metadata cooldown can outlive the capacity it was meant to route.
             together, alone, starting = offers(ended, queued_at)
@@ -916,29 +926,30 @@ def select_worker(t, deadline):
         use_alone = sibling_done_selecting or (waiting is None and t["group"] == 1)
         return (alone if use_alone else together), starting
 
-    def pick_pool(rejected):
+    def pick_label(rejected):
         nonlocal label
         # No child owns this placement yet. A rejected POST or an expired offer
         # can use any eligible pool, including one whose old reservation ended.
+        valid_until = offer_valid_until
         if label is None and t["attempt"] == 1:
             label = os.environ.get("COVERAGE_INITIAL_LABEL") or capacity.LABEL
             check(label in FIRST_CS_POOLS or label == capacity.LABEL or (label == capacity.SHANGHAI and t["group"] == 1),
                   "invalid initial Coverage placement")
             age = time.time() - int(os.environ.get("COVERAGE_PLACEMENT_CAPTURED_AT", "0"))
-            if not 0 <= age <= FIRST_POOL_MAX_AGE:
+            if 0 <= age <= FIRST_POOL_MAX_AGE:
+                valid_until = time.monotonic() + (FIRST_POOL_MAX_AGE - age)
+            else:
                 label = None
         elif rejected or time.monotonic() >= offer_valid_until:
             label = None
         if label is None:
             label = placement()[0] or capacity.LABEL
-        if label in FIRST_CS_POOLS:
-            t["scale_set"] = label
-        else:
-            t.pop("scale_set", None)
-        return "idc" if label == capacity.SHANGHAI else "cs"
+            valid_until = offer_valid_until
+        return label, valid_until
 
     while time.monotonic() < deadline:
-        r, nonce, pool, job, queued_at = reserve(t, pick_pool, deadline)
+        r, nonce, pool, job, queued_at = reserve(t, pick_label, deadline)
+        label = t.get("scale_set", POOLS[pool])
         attempted.append(label)
         rev = t["revision"]
         shared = label == capacity.LABEL
