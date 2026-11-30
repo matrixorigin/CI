@@ -39,7 +39,6 @@ MAX_RESERVATIONS = 4
 # A replacement may take longer than one capacity check to start. Its
 # unchanged ARC state must eventually yield to another verified cold offer.
 LONG_QUEUE_SECONDS = 30 * 60
-LONG_QUEUE_RECHECK_SECONDS = 15 * 60
 SELECTOR_RESERVATION_SECONDS = 84 * 60
 WORKER_READ_RECOVERY_SECONDS = 90
 # A running or completed worker can outlast one GitHub quota window.
@@ -845,6 +844,9 @@ def wait_for_assignment(r, t, pool, job, cache, interval, checkpoint, deadline):
         remaining = checkpoint - time.monotonic()
         if remaining <= 0:
             break
+        if checkpoint == deadline and remaining > WORKER_METADATA_POLL_SECONDS:
+            # Leave time for a final assignment read and grant before the hard deadline.
+            remaining -= WORKER_METADATA_POLL_SECONDS
         time.sleep(min(interval, remaining))
         if time.monotonic() >= deadline:
             break
@@ -957,12 +959,12 @@ def select_worker(t, label, deadline):
             interval = 60 if long_queue or len(attempted) >= MAX_RESERVATIONS else 30
             if len(attempted) >= MAX_RESERVATIONS:
                 checkpoint = deadline
-            elif long_queue:
-                checkpoint = now + LONG_QUEUE_RECHECK_SECONDS
             elif starting and now < startup_until:
                 checkpoint = startup_until
             else:
-                checkpoint = min(now + CAPACITY_RECHECK_SECONDS, queued_at + LONG_QUEUE_SECONDS)
+                checkpoint = now + CAPACITY_RECHECK_SECONDS
+                if not long_queue:
+                    checkpoint = min(checkpoint, queued_at + LONG_QUEUE_SECONDS)
     raise TimeoutError(f"Coverage group {t['group']} could not acquire a runner within its queue budget")
 
 

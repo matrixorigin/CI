@@ -1656,14 +1656,19 @@ class QueueRecovery(unittest.TestCase):
 
     def test_shared_reservation_stays_queued_while_capacity_is_unknown(self):
         shared = s.capacity.LABEL
-        # Both waits ended with real Coverage UTs on the shared production queue.
-        for delay in (25 * 60 + 11, 58 * 60 + 9):
+        # Two production waits, plus an assignment during the last polling interval.
+        for delay in (25 * 60 + 11, 58 * 60 + 9, s.SELECTOR_RESERVATION_SECONDS - 13):
             with self.subTest(delay=delay):
                 events = self.run_case(shared, assignments={51: delay}, winner=51)
                 self.assertEqual([e for e in events if e[0] != "refresh"], [("dispatch", 51, shared)])
         events = self.run_case(shared, error=(TimeoutError, "within its queue budget"), cleanup=True)
         self.assertEqual([e for e in events if e[0] != "refresh"], [("dispatch", 51, shared), ("cancel", 51)])
-        self.assertLess(events.count(("refresh",)), s.SELECTOR_RESERVATION_SECONDS // s.CAPACITY_RECHECK_SECONDS)
+        self.assertLessEqual(events.count(("refresh",)), s.SELECTOR_RESERVATION_SECONDS // s.CAPACITY_RECHECK_SECONDS)
+
+    def test_long_queue_can_take_a_cold_slot_before_its_original_runner_starts(self):
+        offers = chain(repeat([], 6), [[(self.alternate, 1)]])
+        events = self.run_case(s.capacity.LABEL, offers=offers, assignments={51: 42 * 60, 52: 0})
+        self.assertEqual([e[-1] for e in events if e[0] == "dispatch"], [s.capacity.LABEL, self.alternate])
 
     def test_failed_group_retry_dispatches_directly_to_current_capacity(self):
         events = self.run_case(s.capacity.LABEL, attempt=2, offers=[[(self.alternate, 2)]],

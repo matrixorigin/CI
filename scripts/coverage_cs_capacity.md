@@ -54,8 +54,9 @@ and a runner slot. It cannot justify waiting for registration. A ready
 alternative can take over at any check. When the current pool is full or
 its runner is in backoff, a previously tried cold pool with fresh capacity
 can take over. A renewed CS shortage also allows a return to Shanghai.
-Capacity is rechecked every five minutes, then every 15 minutes after the
-current reservation has waited 30 minutes. A finished reservation can be
+Capacity is rechecked every five minutes while the group can still move.
+After 30 minutes on one reservation, GitHub assignment polls slow to once
+a minute, with a final read just before expiry. A finished reservation can be
 replaced with a cold pool. Each group can try up to four placements, including
 its first. After the fourth, it waits for assignment without further
 capacity reads. A live reservation with no verified alternative keeps its
