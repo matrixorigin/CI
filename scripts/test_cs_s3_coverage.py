@@ -238,18 +238,17 @@ class CSS3CoverageTest(unittest.TestCase):
                 self.assertFalse(any(arg.startswith("-cover") for arg in args))
 
     def test_coverage_merge_uses_both_group_profiles(self):
-        step = ENTRY.split("    - name: Validate complete package evidence and merge profiles\n", 1)[1]
-        step = step.split("\n    - ", 1)[0]
-        merge = textwrap.dedent(step.split("      run: |\n", 1)[1])
+        merge = step_script("native_ut", (DIRECTORY / "coverage-merge.yaml").read_text())
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "scripts").symlink_to(DIRECTORY.parents[1] / "scripts", target_is_directory=True)
-            env = dict(os.environ, RUNNER_TEMP=tmp, EXPECTED_HEAD_SHA="a"*40, COVERAGE_DIR=str(root/"coverage"))
+            (root / "CI").symlink_to(DIRECTORY.parents[1], target_is_directory=True)
+            env = dict(os.environ, RUNNER_TEMP=tmp, GITHUB_WORKSPACE=tmp,
+                       EXPECTED_HEAD_SHA="a"*40, GENERATION="123-1")
             groups = [["pkg/a"], ["pkg/b"]]
             for i in (0, 1):
-                profile = root / "coverage/profiles" / str(i) / "ut-coverage.out"
+                profile = root / "coverage-workers/profiles" / str(i) / "ut-coverage.out"
                 profile.parent.mkdir(parents=True)
-                evidence = root / "coverage/groups" / str(i)
+                evidence = root / "coverage-workers/groups" / str(i)
                 evidence.mkdir(parents=True)
                 plan = dict(groups=groups, selected_group=i, scope_sha256="plan", scope_count=2)
                 result = dict(schema=1, source_sha=env["EXPECTED_HEAD_SHA"], producer_status="passed",
@@ -261,11 +260,18 @@ class CSS3CoverageTest(unittest.TestCase):
                 (evidence / "coverage-group-plan.json").write_text(json.dumps(plan))
                 (evidence / "ut-coverage-skip-manifest.json").write_text(json.dumps(result))
                 profile.write_text(f"mode: set\na:1.1,1.2 1 {i}\nb:2.1,2.2 1 {1-i}\ngroup{i}:1.1,1.2 1 0\n")
+            attempt = 0
+
             def collect():
-                return subprocess.run(["bash", "-c", merge], cwd=tmp, capture_output=True, env=env)
+                nonlocal attempt
+                attempt += 1
+                return subprocess.run(["bash", "-c", merge], cwd=tmp, capture_output=True,
+                                      env=dict(env, GITHUB_RUN_ATTEMPT=str(attempt)))
+
             success = collect()
             self.assertEqual(success.returncode, 0, success.stderr)
-            self.assertEqual((root / "ut-coverage.out").read_text(),
+            merged = root / "coverage-artifacts/ut-coverage-generation-123-1-attempt-1/ut-coverage.out"
+            self.assertEqual(merged.read_text(),
                              "mode: set\na:1.1,1.2 1 1\nb:2.1,2.2 1 1\ngroup0:1.1,1.2 1 0\ngroup1:1.1,1.2 1 0\n")
             manifest = json.loads((root / "combined-skip-manifest.json").read_text())
             self.assertEqual(manifest["started_packages"], sum(groups, []))
@@ -285,7 +291,7 @@ class CSS3CoverageTest(unittest.TestCase):
             env["EXPECTED_HEAD_SHA"] = "a"*40
             profile.unlink()
             self.assertNotEqual(collect().returncode, 0)
-            profile.symlink_to(root / "coverage/profiles/0/ut-coverage.out")
+            profile.symlink_to(root / "coverage-workers/profiles/0/ut-coverage.out")
             self.assertNotEqual(collect().returncode, 0)
             profile.unlink()
             for corrupt in ("mode: atomic\n", "mode: set\n", "mode: set\na 1 2\n", "mode: set\na 1 0",

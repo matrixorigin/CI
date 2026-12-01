@@ -141,9 +141,9 @@ jobs:
           run-id: ${{ steps.ut_workers.outputs.group1 }}
           name: ut-coverage-group-1-generation-${{ steps.ut_workers.outputs.group1 }}-1
           path: ${{ runner.temp }}/coverage-workers/profiles/1
-      - name: Validate and merge both native UT groups
+      - id: native_ut
+        name: Validate and merge both native UT groups
         if: inputs.ut_group_runs != ''
-        id: native_ut
         env:
           EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           GENERATION: ${{ inputs.expected_bvt_generation }}
