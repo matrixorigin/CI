@@ -22,6 +22,8 @@ class PrepareCoverageDiffTest(unittest.TestCase):
         self.git("config", "user.name", "Coverage test", cwd=self.repo)
         self.git("config", "user.email", "ci@example.invalid", cwd=self.repo)
         self.write_go("func original() {}")
+        last_line = self.repo / "last.go"
+        last_line.write_bytes(b"package sample\n\nfunc last() int { return 1 }")
         ancestor = self.commit("ancestor")
         self.git("switch", "-qc", "target", cwd=self.repo)
         self.write_go("func targetOnly() {}")
@@ -31,6 +33,9 @@ class PrepareCoverageDiffTest(unittest.TestCase):
         (self.repo / ".gitattributes").write_text("*.go -diff\n")
         (self.repo / "new.go").write_text("package sample\n")
         (self.repo / "binary-fixture.in").write_bytes(b"input\n\xf8\x80\n")
+        (self.repo / "testdata").mkdir()
+        (self.repo / "testdata/input.go").write_bytes(b"input\x00\xf8\rdata\n")
+        last_line.write_text("package sample\n\nfunc last() int { return 2 }\n")
         head = self.commit("candidate")
 
         repos = self.root / "remotes"
@@ -97,15 +102,16 @@ print(json.dumps(answer))
         result = self.prepare()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls.read_text().splitlines(), list(self.answers))
-        patch = self.output.read_text()
-        self.assertIn("+func candidateOnly() {}", patch)
-        self.assertNotIn("targetOnly", patch)
-        self.assertNotIn("binary-fixture", patch)
+        patch = self.output.read_bytes()
+        self.assertIn(b"+func candidateOnly() {}", patch)
+        self.assertNotIn(b"targetOnly", patch)
+        self.assertNotIn(b"binary-fixture", patch)
+        self.assertIn(b"input\x00\xf8\rdata", patch)
         ignore = self.root / ".ignore"
         ignore.write_text("!*.go\n")
         modified = parse_diff(str(self.output), str(ignore))
         self.assertEqual({name: [row[0] for row in lines] for name, lines in modified.items()},
-                         {"means.go": [5], "new.go": [1]})
+                         {"last.go": [3], "means.go": [5], "new.go": [1], "testdata/input.go": [1]})
         self.assertEqual(self.git("cat-file", "-t", self.ancestor, cwd=self.worktree), "commit")
         self.assertNotIn("test-token", (self.worktree / ".git/config").read_text())
 

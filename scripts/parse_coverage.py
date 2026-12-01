@@ -85,12 +85,14 @@ def parse_diff(diff_path, ignore_path):
     current_line_number = None
 
     try:
-        with open(diff_path, 'r') as diff_file:
+        # Git uses LF to delimit patch records, including when forced-text
+        # hunks contain arbitrary bytes from test fixtures.
+        with open(diff_path, encoding='utf-8', errors='surrogateescape', newline='\n') as diff_file:
             for line in diff_file:
                 if line.startswith('diff --git '):
                     current_file = None
                     current_line_number = None
-                elif line.startswith('+++ b/'):
+                elif current_line_number is None and line.startswith('+++ b/'):
                     current_file = normalize_path(line[6:].strip(), '')
                     if should_ignore(current_file, ignore_patterns, include_patterns):
                         current_file = None
@@ -125,16 +127,15 @@ def parse_diff(diff_path, ignore_path):
                             
                             # 只有在确实有有效代码的情况下才记录
                             if first_non_space <= last_non_space:
-                                if current_file not in modified_lines:
-                                    modified_lines[current_file] = []
-                                modified_lines[current_file].append((current_line_number, first_non_space, last_non_space))
+                                modified_lines.setdefault(current_file, []).append(
+                                    (current_line_number, first_non_space, last_non_space)
+                                )
 
                         current_line_number += 1
                 
-                elif not line.startswith('-') and current_file:
-                    # 处理未修改的行，递增行号
-                    if current_line_number is not None:
-                        current_line_number += 1
+                elif line.startswith(' ') and current_line_number is not None:
+                    # Only context and additions consume new-file lines.
+                    current_line_number += 1
     except Exception as e:
         logging.error(f"Error parsing diff file: {e}")
         raise

@@ -28,6 +28,9 @@ on:
               ((jobs.check_coverage_eligibility.outputs.allowed == 'true' && jobs.check_coverage_eligibility.result == 'failure') ||
                jobs.recoverable-coverage.result == 'failure') && 'failed' ||
               jobs.legacy.outputs.coverage_status }}
+      coverage_artifact_id:
+        description: "Single UT coverage artifact on the legacy route"
+        value: ${{ jobs.legacy.outputs.coverage_artifact_id }}
       ut_group_runs:
         description: "Selected native UT workers in group order; empty for legacy Coverage"
         value: >-

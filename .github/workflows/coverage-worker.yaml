@@ -199,6 +199,8 @@ jobs:
       if: ${{ hashFiles('pkg/udf/python/worker/requirements.txt') != '' }}
       timeout-minutes: 5
       uses: matrixorigin/CI/actions/setup-python-udf@32bb18dbd9162583cf847ce7aa18113d972e1328
+      env:
+        PIP_CACHE_DIR: ${{ runner.temp }}/python-udf-pip-cache
     - name: Prepare fresh per-job compilation paths
       env:
         GROUP: ${{ inputs.group }}

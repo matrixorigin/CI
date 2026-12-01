@@ -268,6 +268,34 @@ class CSS3CoverageTest(unittest.TestCase):
                 self.assertEqual(args[-2], "^(TestObjectStorages|TestS3FSFromSpecs|TestQCloudSDK)$")
                 self.assertFalse(any(arg.startswith("-cover") for arg in args))
 
+    def test_coverage_checks_required_artifact_ids_before_downloading(self):
+        source = (DIRECTORY / "coverage-merge.yaml").read_text()
+        validate = step_script("coverage_inputs", source)
+        cases = (
+            ("older caller", "", "", "true", ""),
+            ("legacy UT", '["10","20","30"]', "", "true", "10,20,30"),
+            ("native UT", '["10","20",""]', '["40","50"]', "true", "10,20"),
+            ("native UT without IDs", "", '["40","50"]', "true", None),
+            ("missing legacy UT", '["10","20",""]', "", "true", None),
+            ("missing BVT", '["10","",""]', '["40","50"]', "true", None),
+            ("duplicate IDs", '["10","10",""]', '["40","50"]', "true", None),
+            ("unsuccessful producer", '["10","20","30"]', "", "false", None),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "outputs"
+            summary = Path(tmp) / "summary"
+            for name, ids, workers, ready, expected in cases:
+                with self.subTest(name=name):
+                    output.write_text("")
+                    result = subprocess.run(
+                        ["bash", "-c", validate],
+                        env=dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary),
+                                 COVERAGE_ARTIFACT_IDS=ids, UT_GROUP_RUNS=workers, PREREQUISITES_READY=ready),
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode == 0, expected is not None, result.stdout + result.stderr)
+                    self.assertEqual(output.read_text(), f"artifact_ids={expected}\n" if expected else "")
+
     def test_coverage_merge_uses_both_group_profiles(self):
         merge = step_script("native_ut", (DIRECTORY / "coverage-merge.yaml").read_text())
         with tempfile.TemporaryDirectory() as tmp:

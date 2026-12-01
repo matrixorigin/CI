@@ -477,6 +477,15 @@ class EntryTest(unittest.TestCase):
 
     def test_fallback_keeps_the_legacy_body_with_updated_runner_and_storage_policy(self):
         s = (ROOT/".github/workflows/coverage-ut-pre-cutover.yaml").read_text()
+        # Additive output wiring must leave the selected tests and their runner body intact.
+        for declaration in (
+            '      coverage_artifact_id:\n'
+            '        description: "Artifact published by the single UT coverage producer"\n'
+            "        value: ${{ jobs['ut-coverage-linux-x86'].outputs.coverage_artifact_id }}\n",
+            "      coverage_artifact_id: ${{ steps.upload_coverage_profile.outputs['artifact-id'] }}\n",
+        ):
+            self.assertEqual(s.count(declaration), 1)
+            s = s.replace(declaration, "")
         checkout = "repository: matrixorigin/CI\n          ref: "+LEGACY_HELPER_SHA
         self.assertEqual(s.count(checkout), 1)
         runner = ("    # Keep both routes for main and 4.2-dev on the shared CS and Shanghai pools.\n"

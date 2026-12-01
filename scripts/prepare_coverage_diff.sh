@@ -60,8 +60,8 @@ if ! git -C "$worktree" cat-file -e "$ancestor^{commit}" 2>/dev/null; then
     git_upstream fetch --no-tags --no-recurse-submodules --depth=1 --filter=blob:none coverage-base "$ancestor"
 fi
 
-# The parser measures Go lines. Force their diff to text even if an attribute
-# disables diff for a Go file, and keep binary fixtures out of the patch.
+# Restrict the patch to Go paths. Force text even when an attribute disables
+# diffs for a source file. The parser handles bytes in fixtures on these paths.
 temp=$(mktemp "${output}.XXXXXX")
 trap 'rm -f -- "$temp"' EXIT
 git_upstream -c core.quotePath=false diff --text --no-ext-diff --no-textconv --no-color \
