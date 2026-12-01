@@ -53,6 +53,37 @@ class CSS3CoverageTest(unittest.TestCase):
         self.assertIn("COVERAGE_UT_PACKAGE_PARALLELISM: '7'", WORKFLOW)
         self.assertIn('COVERAGE_GROUP: ${{ inputs.group }}', WORKFLOW)
 
+    def test_preinstalled_python_links_only_completed_versions_in_job_tool_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_cache = root / "work" / "_tool"
+            go = job_cache / "go" / "1.27.1"
+            go.mkdir(parents=True)
+            env = {"PATH": os.environ["PATH"], "RUNNER_TOOL_CACHE": str(job_cache)}
+            command = ["bash", "-c", step_script("python_udf_image_cache")]
+            subprocess.run(command, env=env, check=True, capture_output=True)
+            self.assertEqual(list(job_cache.iterdir()), [job_cache / "go"])
+
+            image_cache = root / "image"
+            baked = image_cache / "Python" / "3.12.16"
+            existing = job_cache / "Python" / "3.12.15"
+            for version in (baked, image_cache / "Python" / existing.name):
+                version.mkdir(parents=True)
+                (version / "x64.complete").touch()
+            (image_cache / "Python" / "3.12.17").mkdir()
+            wheels = image_cache / "python-udf-wheels"
+            wheels.mkdir()
+            existing.mkdir(parents=True)
+
+            env["CS_COVERAGE_PYTHON_CACHE"] = str(image_cache)
+            for _ in range(2):
+                subprocess.run(command, env=env, check=True, capture_output=True)
+            self.assertEqual((job_cache / "Python" / baked.name).readlink(), baked)
+            self.assertEqual((job_cache / wheels.name).readlink(), wheels)
+            self.assertFalse((job_cache / "Python" / "3.12.17").exists())
+            self.assertFalse(existing.is_symlink())
+            self.assertTrue(go.is_dir())
+
     def test_runner_selects_only_its_own_storage(self):
         fields = {"TEST_S3FS_CS": STACKS}
         fields.update({name: ("shanghai",) for name in
