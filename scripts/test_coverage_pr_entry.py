@@ -468,9 +468,12 @@ class EntryTest(unittest.TestCase):
         self.assertEqual(hashlib.sha256(('        phase_start discover_packages\n' + measured).encode()).hexdigest(),
                          "246b1f9fdc0a690de3afe511b62c90e24b2d2f6c3040faac2e083505b9232ea4")
         caller = (ROOT/".github/workflows/coverage-ut.yaml").read_text()
-        for output in ("coverage_ready:", "coverage_status:", "bvt_generation:"):
+        for output in ("coverage_ready:", "coverage_status:", "ut_group_runs:", "bvt_generation:"):
             self.assertIn(output, caller.split("jobs:\n", 1)[0])
-        self.assertIn("python3 scripts/coverage_two_groups_merge.py", caller)
+        final = (ROOT/".github/workflows/coverage-merge.yaml").read_text()
+        self.assertNotIn("merge-coverage-groups:", caller)
+        self.assertIn("coverage_two_groups_merge.py", final)
+        self.assertIn("ut_group_runs:", final.split("jobs:\n", 1)[0])
 
     def test_fallback_keeps_the_legacy_body_with_updated_runner_and_storage_policy(self):
         s = (ROOT/".github/workflows/coverage-ut-pre-cutover.yaml").read_text()

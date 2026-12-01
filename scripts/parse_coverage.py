@@ -87,7 +87,10 @@ def parse_diff(diff_path, ignore_path):
     try:
         with open(diff_path, 'r') as diff_file:
             for line in diff_file:
-                if line.startswith('+++ b/'):
+                if line.startswith('diff --git '):
+                    current_file = None
+                    current_line_number = None
+                elif line.startswith('+++ b/'):
                     current_file = normalize_path(line[6:].strip(), '')
                     if should_ignore(current_file, ignore_patterns, include_patterns):
                         current_file = None
@@ -96,7 +99,7 @@ def parse_diff(diff_path, ignore_path):
                 
                 elif line.startswith('@@ ') and current_file:
                     # 解析 @@ 行，获取新文件的起始行号
-                    match = re.match(r'@@ -\d+,\d+ \+(\d+),\d+ @@', line)
+                    match = re.match(r'@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@', line)
                     if match:
                         current_line_number = int(match.group(1))  # 新增代码块的起始行号
                         logging.info(f"New file starting line number: {current_line_number}")
