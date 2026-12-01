@@ -130,7 +130,10 @@ class CSS3CoverageTest(unittest.TestCase):
             root = Path(directory)
             proxy = root / "proxy"
             (proxy / ".pending").mkdir(parents=True)
-            (proxy / generation).mkdir()
+            (proxy / ("b" * 64)).mkdir()
+            snapshot = proxy / generation
+            snapshot.mkdir()
+            (snapshot / ".readers.lock").touch()
             env = dict(PATH=os.environ["PATH"], RUNNER_TEMP=directory, GITHUB_WORKSPACE=directory,
                        GITHUB_STEP_SUMMARY=str(root / "summary"), GITHUB_RUN_ID="123",
                        GITHUB_RUN_ATTEMPT="1", CS_CACHE_ENV="ruh", COVERAGE_SITE="ruh",
@@ -141,7 +144,10 @@ class CSS3CoverageTest(unittest.TestCase):
                 with self.subTest(active=active):
                     manifest.write_text(json.dumps({"active": active, "previous": None}))
                     result = subprocess.run(
-                        ["bash", "-c", script + '\nprintf "%s\\n" "$GOPROXY"'],
+                        ["bash", "-c", script + '''
+if [[ "$GOPROXY" == file://* ]] && flock -xn "$lease" true; then exit 1; fi
+printf "%s\\n" "$GOPROXY"
+'''],
                         env=env, capture_output=True, text=True, check=True,
                     )
                     prefix = f"file://{proxy}/{generation}|" if active == generation else ""

@@ -29,5 +29,6 @@ proxy="$GOMODCACHE/cache/download"
 test -d "$proxy"
 rm -rf -- "$proxy/sumdb"
 find "$proxy" -type f ! -name '*.zip' ! -name '*.mod' ! -name '*.info' ! -name list -delete
+find "$proxy" -depth -mindepth 1 -type d -empty -delete
 chmod -R a+rX "$proxy"
 mv -T -- "$proxy" "$output"

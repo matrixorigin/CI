@@ -31,6 +31,7 @@ jobs:
           go-version-file: matrixone-main/go.mod
           cache: false
       - name: Export verified Go module downloads
+        id: proxy
         env:
           GOPROXY: https://proxy.golang.org|https://goproxy.cn|direct
         run: |
@@ -39,10 +40,14 @@ jobs:
             printf '%s %s\n' "$source" "$(git -C "$source" rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
           done
           bash scripts/warm_coverage_go_proxy.sh "$RUNNER_TEMP/go-module-proxy" matrixone-main matrixone-4.2-dev
-          tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/go-module-proxy.tar" go-module-proxy
+          archive="$RUNNER_TEMP/go-module-proxy.tar"
+          tar --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode='a=rX,u+w' \
+            -C "$RUNNER_TEMP" -cf "$archive" go-module-proxy
+          checksum=$(sha256sum "$archive")
+          printf 'sha256=%s\n' "${checksum%% *}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: coverage-go-module-proxy
+          name: coverage-go-module-proxy-${{ steps.proxy.outputs.sha256 }}
           path: ${{ runner.temp }}/go-module-proxy.tar
           compression-level: 0
           if-no-files-found: error
