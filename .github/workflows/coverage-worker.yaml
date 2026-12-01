@@ -295,9 +295,12 @@ jobs:
         else
           test "${CS_CACHE_ENV:-}" = "$COVERAGE_SITE"
           test -n "${TEST_S3FS_CS:-}" || { echo '::error::Missing local S3 configuration for the selected CS runner.'; exit 1; }
-          if [[ -d /ci-cache/go-module-proxy ]]; then
-            export GOPROXY="file:///ci-cache/go-module-proxy|$GOPROXY"
-            echo 'Using the read-only node Go module proxy before remote proxies.'
+          module_proxy=/ci-cache/go-module-proxy
+          if [[ -f "$module_proxy/active.json" ]] &&
+            generation=$(jq -er '.active | strings | select(test("^[0-9a-f]{64}$"))' "$module_proxy/active.json") &&
+            [[ -d "$module_proxy/$generation" ]]; then
+            export GOPROXY="file://$module_proxy/$generation|$GOPROXY"
+            echo "Using read-only node Go module proxy ${generation:0:12} before remote proxies."
           fi
           export MO_CI_S3_PREFIX="ci-ut/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/group-${COVERAGE_GROUP}"
           unset endpoint region apikey apisecret bucket TEST_S3FS_ALIYUN TEST_S3FS_QCLOUD
