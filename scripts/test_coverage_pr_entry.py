@@ -428,12 +428,11 @@ class EntryTest(unittest.TestCase):
         export = "    - name: Export the selected Go root for the build and cache\n"
         self.assertLess(worker.index(select), worker.index(restore))
         restore_step = worker.split(restore, 1)[1].split(setup, 1)[0]
-        self.assertIn("if: steps.go_toolchain.outputs.restore_node_tools == 'true'", restore_step)
+        self.assertIn("if: steps.go_toolchain.outputs.source == 'node'", restore_step)
         installer = worker.split(setup, 1)[1].split(export, 1)[0]
         exporter = worker.split(export, 1)[1].split("    - ", 1)[0]
-        self.assertIn("steps.reader.outputs.site != 'shanghai' &&", installer)
-        self.assertIn("steps.go_toolchain.outputs.restore_node_tools != 'true' &&", installer)
-        self.assertIn("steps.go_toolchain.outputs.image_go != 'true'", installer)
+        self.assertIn("if: steps.reader.outputs.site != 'shanghai'", worker.split(select, 1)[1].split(restore, 1)[0])
+        self.assertIn("if: steps.go_toolchain.outputs.source == 'setup-go'", installer)
         self.assertIn("go-version-file: go.mod", installer)
         self.assertIn("GOROOT: ''", installer)
         self.assertIn("if: steps.setup_go.outcome == 'success'", exporter)
@@ -458,13 +457,13 @@ class EntryTest(unittest.TestCase):
             go.chmod(0o755)
             env = dict(os.environ, GITHUB_OUTPUT=str(root/"outputs"), GITHUB_ENV=str(root/"env"),
                        GITHUB_PATH=str(root/"path"), GOROOT="/pvc/go")
-            for version, image, image_version, expected in (
-                ("1.27.1", True, "go1.26.4", "restore_node_tools=true\n"),
-                ("1.26.4", True, "go1.26.4", "image_go=true\n"),
-                ("1.26.4", False, "", ""),
-                ("1.26.4", True, "go1.27.1", ""),
-                ("1.26.4", True, "", ""),
-                ("1.26.5", True, "go1.26.4", ""),
+            for version, image, image_version, source in (
+                ("1.27.1", True, "go1.26.4", "node"),
+                ("1.26.4", True, "go1.26.4", "image"),
+                ("1.26.4", False, "", "setup-go"),
+                ("1.26.4", True, "go1.27.1", "setup-go"),
+                ("1.26.4", True, "", "setup-go"),
+                ("1.26.5", True, "go1.26.4", "setup-go"),
             ):
                 with self.subTest(version=version, image=image, image_version=image_version):
                     (root/"go.mod").write_text(f"module example.com/test\n\ngo {version}\n")
@@ -475,8 +474,8 @@ class EntryTest(unittest.TestCase):
                         env=dict(env, CS_COVERAGE_GO_CACHE=str(baked.parent) if image else "",
                                  IMAGE_GO_VERSION=image_version), capture_output=True,
                     )
-                    self.assertEqual((root/"outputs").read_text(), expected)
-                    selected = expected == "image_go=true\n"
+                    self.assertEqual((root/"outputs").read_text(), f"source={source}\n")
+                    selected = source == "image"
                     self.assertEqual((root/"env").read_text(), f"GOROOT={baked}\n" if selected else "")
                     self.assertEqual((root/"path").read_text(), f"{baked}/bin\n" if selected else "")
             go = root/"go"

@@ -147,33 +147,29 @@ jobs:
         required=$(awk '$1 == "go" { print $2; exit }' go.mod)
         test -n "$required"
         bundled=$(jq -er '.versions.go | strings | select(length > 0)' .ci-workflow/config/node-toolchain-lock.json)
+        baked="${CS_COVERAGE_GO_CACHE:-}/go$required"
         if [[ "$required" == "$bundled" ]]; then
-          echo 'restore_node_tools=true' >> "$GITHUB_OUTPUT"
-          exit 0
-        fi
-        [[ "$required" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && -n "${CS_COVERAGE_GO_CACHE:-}" ]] || exit 0
-        baked="$CS_COVERAGE_GO_CACHE/go$required"
-        [[ -x "$baked/bin/go" ]] || exit 0
-        version=$(env -u GOROOT GOTOOLCHAIN=local "$baked/bin/go" env GOVERSION) || exit 0
-        if [[ "$version" == "go$required" ]]; then
+          echo 'source=node' >> "$GITHUB_OUTPUT"
+        elif [[ -n "${CS_COVERAGE_GO_CACHE:-}" && "$required" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && -x "$baked/bin/go" ]] &&
+          version=$(env -u GOROOT GOTOOLCHAIN=local "$baked/bin/go" env GOVERSION) &&
+          [[ "$version" == "go$required" ]]; then
           printf '%s\n' "$baked/bin" >> "$GITHUB_PATH"
           printf 'GOROOT=%s\n' "$baked" >> "$GITHUB_ENV"
-          echo 'image_go=true' >> "$GITHUB_OUTPUT"
+          echo 'source=image' >> "$GITHUB_OUTPUT"
           echo "Using Go $required from the CS Coverage runner image."
+        else
+          echo 'source=setup-go' >> "$GITHUB_OUTPUT"
         fi
     - name: Restore verified persistent tools from read-only node PVC (no network)
       id: persistent_toolchain
-      if: steps.go_toolchain.outputs.restore_node_tools == 'true'
+      if: steps.go_toolchain.outputs.source == 'node'
       timeout-minutes: 5
       run: |
         set -euo pipefail
         python3 .ci-workflow/scripts/node_cache_toolchain_store.py --catalog .ci-workflow/config/node-compile-cache-catalog.json --lock .ci-workflow/config/node-toolchain-lock.json --destination "$RUNNER_TEMP/node-toolchain-install" --report "$RUNNER_TEMP/persistent-toolchain.json"
     - name: Set up the Go version declared by the source
       id: setup_go
-      if: >-
-        steps.reader.outputs.site != 'shanghai' &&
-        steps.go_toolchain.outputs.restore_node_tools != 'true' &&
-        steps.go_toolchain.outputs.image_go != 'true'
+      if: steps.go_toolchain.outputs.source == 'setup-go'
       uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
       timeout-minutes: 5
       env:
