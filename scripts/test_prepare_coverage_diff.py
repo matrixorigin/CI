@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from parse_coverage import parse_diff
+from scripts.parse_coverage import parse_diff
 
 
 SCRIPT = Path(__file__).with_name("prepare_coverage_diff.sh")
