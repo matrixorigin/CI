@@ -1,9 +1,11 @@
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 from scripts.parse_coverage import parse_diff
@@ -114,6 +116,36 @@ print(json.dumps(answer))
                          {"last.go": [3], "means.go": [5], "new.go": [1], "testdata/input.go": [1]})
         self.assertEqual(self.git("cat-file", "-t", self.ancestor, cwd=self.worktree), "commit")
         self.assertNotIn("test-token", (self.worktree / ".git/config").read_text())
+
+    def test_stalled_git_connection_cannot_publish_a_diff(self):
+        release = threading.Event()
+
+        class StalledGit(BaseHTTPRequestHandler):
+            def do_GET(self):
+                # End the request at cleanup even if the client has aborted it.
+                release.wait(8)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), StalledGit) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                self.env.update(
+                    GITHUB_SERVER_URL=f"http://127.0.0.1:{server.server_port}",
+                    GIT_HTTP_LOW_SPEED_TIME="1",
+                    no_proxy="127.0.0.1",
+                    NO_PROXY="127.0.0.1",
+                    LC_ALL="C",
+                )
+                result = self.prepare()
+            finally:
+                release.set()
+                server.shutdown()
+                thread.join()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Operation too slow", result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(), list(self.answers))
+        self.assertFalse(self.output.exists())
 
     def test_changed_head_does_not_publish_a_diff(self):
         self.answers["pulls/42"]["head"]["sha"] = self.base

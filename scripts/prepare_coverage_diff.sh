@@ -48,6 +48,8 @@ fi
 upstream="$GITHUB_SERVER_URL/$PR_REPOSITORY.git"
 basic_auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')
 git_upstream() {
+    # Also bound stalled HTTP reads when diff fetches missing blobs on demand.
+    GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME="${GIT_HTTP_LOW_SPEED_TIME:-60}" \
     GIT_CONFIG_COUNT=1 \
         GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
         GIT_CONFIG_VALUE_0="Authorization: Basic $basic_auth" \

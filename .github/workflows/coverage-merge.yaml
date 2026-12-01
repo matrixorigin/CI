@@ -96,6 +96,7 @@ jobs:
           setup-java: false
           go-version-file: "${{ github.workspace }}/matrixone/go.mod"
       - name: Generate diff from the tested Git commits
+        timeout-minutes: 5
         env:
           GH_TOKEN: ${{ secrets.TOKEN_ACTION || github.token }}
           PR_REPOSITORY: ${{ github.event.pull_request.base.repo.full_name }}
@@ -288,6 +289,8 @@ jobs:
           exit "${parser_status}"
       - name: Summarize coverage merge result
         if: ${{ always() && !cancelled() }}
+        env:
+          UT_GROUP_RUNS: ${{ inputs.ut_group_runs }}
         run: |
           set -euo pipefail
           echo '### Coverage merge result' >> "$GITHUB_STEP_SUMMARY"
@@ -362,8 +365,11 @@ jobs:
           elif [ "${merge_outcome}" = 'failure' ]; then
             echo '- Diagnostics artifact (best-effort): `coverage-merge-debug-attempt-${{ github.run_attempt }}` contains the input inventory and PR diff when publication succeeds; any merged outputs are prepared for publication as `final-result-files`.' >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "- Result not prepared because the merge step was \`${merge_outcome}\`. See the first failed prerequisite or artifact-selection step." >> "$GITHUB_STEP_SUMMARY"
-            echo '- If a required profile expired or was deleted, rerun its producer and dependent jobs or rerun all jobs.' >> "$GITHUB_STEP_SUMMARY"
+            echo "- Result not prepared because the merge step was \`${merge_outcome}\`. See the first failed step." >> "$GITHUB_STEP_SUMMARY"
+            if [[ -n "$UT_GROUP_RUNS" ]]; then
+              echo '- If a native UT archive expired or was deleted, rerun `Matrixone UT Coverage execution / Route Coverage group N / GROUPN` for the affected group (0 or 1) in this parent workflow. The selector dispatches a replacement worker.' >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo '- If a BVT or single-UT archive expired or was deleted, rerun its producer job in this parent workflow. You can also rerun all jobs in the parent workflow to regenerate the required archives.' >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Upload coverage result
         id: upload_coverage_result
