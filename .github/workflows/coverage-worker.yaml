@@ -139,26 +139,41 @@ jobs:
       with:
         setup-java: false
         go-version-file: ${{ github.workspace }}/go.mod
-    - name: Restore verified persistent tools from read-only node PVC (no network)
-      id: persistent_toolchain
-      if: steps.reader.outputs.site != 'shanghai'
-      timeout-minutes: 5
-      run: |
-        set -euo pipefail
-        python3 .ci-workflow/scripts/node_cache_toolchain_store.py --catalog .ci-workflow/config/node-compile-cache-catalog.json --lock .ci-workflow/config/node-toolchain-lock.json --destination "$RUNNER_TEMP/node-toolchain-install" --report "$RUNNER_TEMP/persistent-toolchain.json"
-    - name: Check the restored Go version against go.mod
-      id: go_toolchain
+    - id: go_toolchain
+      name: Select the source Go toolchain
       if: steps.reader.outputs.site != 'shanghai'
       run: |
         set -euo pipefail
         required=$(awk '$1 == "go" { print $2; exit }' go.mod)
         test -n "$required"
-        installed=$(GOTOOLCHAIN=local go env GOVERSION)
-        if [[ "$installed" == "go$required" ]]; then
-          echo 'matches=true' >> "$GITHUB_OUTPUT"
+        bundled=$(jq -er '.versions.go | strings | select(length > 0)' .ci-workflow/config/node-toolchain-lock.json)
+        if [[ "$required" == "$bundled" ]]; then
+          echo 'restore_node_tools=true' >> "$GITHUB_OUTPUT"
+          exit 0
         fi
+        [[ "$required" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && -n "${CS_COVERAGE_GO_CACHE:-}" ]] || exit 0
+        baked="$CS_COVERAGE_GO_CACHE/go$required"
+        [[ -x "$baked/bin/go" ]] || exit 0
+        version=$(env -u GOROOT GOTOOLCHAIN=local "$baked/bin/go" env GOVERSION) || exit 0
+        if [[ "$version" == "go$required" ]]; then
+          printf '%s\n' "$baked/bin" >> "$GITHUB_PATH"
+          printf 'GOROOT=%s\n' "$baked" >> "$GITHUB_ENV"
+          echo 'image_go=true' >> "$GITHUB_OUTPUT"
+          echo "Using Go $required from the CS Coverage runner image."
+        fi
+    - name: Restore verified persistent tools from read-only node PVC (no network)
+      id: persistent_toolchain
+      if: steps.go_toolchain.outputs.restore_node_tools == 'true'
+      timeout-minutes: 5
+      run: |
+        set -euo pipefail
+        python3 .ci-workflow/scripts/node_cache_toolchain_store.py --catalog .ci-workflow/config/node-compile-cache-catalog.json --lock .ci-workflow/config/node-toolchain-lock.json --destination "$RUNNER_TEMP/node-toolchain-install" --report "$RUNNER_TEMP/persistent-toolchain.json"
     - name: Set up the Go version declared by the source
-      if: steps.reader.outputs.site != 'shanghai' && steps.go_toolchain.outputs.matches != 'true'
+      id: setup_go
+      if: >-
+        steps.reader.outputs.site != 'shanghai' &&
+        steps.go_toolchain.outputs.restore_node_tools != 'true' &&
+        steps.go_toolchain.outputs.image_go != 'true'
       uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
       timeout-minutes: 5
       env:
@@ -168,10 +183,9 @@ jobs:
         go-version-file: go.mod
         cache: false
     - name: Export the selected Go root for the build and cache
-      if: steps.reader.outputs.site != 'shanghai' && steps.go_toolchain.outputs.matches != 'true'
+      if: steps.setup_go.outcome == 'success'
       run: |
         set -euo pipefail
-        # setup-go adds its bin to PATH. Infer its root without the PVC Go's GOROOT.
         selected=$(env -u GOROOT GOTOOLCHAIN=local go env GOROOT)
         printf 'GOROOT=%s\n' "$selected" >> "$GITHUB_ENV"
     - id: python_udf_image_cache
@@ -285,6 +299,10 @@ jobs:
         else
           test "${CS_CACHE_ENV:-}" = "$COVERAGE_SITE"
           test -n "${TEST_S3FS_CS:-}" || { echo '::error::Missing local S3 configuration for the selected CS runner.'; exit 1; }
+          if [[ -d /ci-cache/go-module-proxy ]]; then
+            export GOPROXY="file:///ci-cache/go-module-proxy|$GOPROXY"
+            echo 'Using the read-only node Go module proxy before remote proxies.'
+          fi
           export MO_CI_S3_PREFIX="ci-ut/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/group-${COVERAGE_GROUP}"
           unset endpoint region apikey apisecret bucket TEST_S3FS_ALIYUN TEST_S3FS_QCLOUD
         fi
