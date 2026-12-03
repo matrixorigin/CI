@@ -15,10 +15,15 @@ on:
         type: number
         default: 6
       ut_sharded:
-        description: "Run the complete race UT suite as four disjoint parallel shards"
+        description: "Run the complete race UT suite as disjoint parallel shards (see ut_shards)"
         required: false
         type: boolean
         default: false
+      ut_shards:
+        description: "JSON array of UT_SHARD values for ut_sharded mode; together they must partition the race suite"
+        required: false
+        type: string
+        default: '["light","issues","embedded","heavy-plan"]'
     secrets:
       TOKEN_ACTION:
         description: "Token for checkout (e.g. pull from fork/private)"
@@ -38,21 +43,25 @@ on:
       S3BUCKET:
         description: "S3BUCKET For Test"
         required: true
+      # No job in this workflow reads the EE_DB_* secrets; they stay declared
+      # so existing callers remain valid. They live in the ci environment, so
+      # marking them required failed every job outside it, including the
+      # sharded summary job (matrixorigin/matrixone#28887).
       EE_DB_ADDR:
         description: "matrixone cloud host"
-        required: true
+        required: false
       EE_DB_PORT:
         description: "matrixone cloud port"
-        required: true
+        required: false
       EE_DB_USER:
         description: "matrixone cloud user"
-        required: true
+        required: false
       EE_DB_PASSWORD:
         description: "matrixone cloud password"
-        required: true
+        required: false
       EE_DB_DB:
         description: "matrixone cloud db"
-        required: true
+        required: false
 
 jobs:
   ut-linux-x86-shard:
@@ -61,7 +70,7 @@ jobs:
       # Bound runner fan-out even if the shard list evolves later.
       max-parallel: 4
       matrix:
-        ut_shard: ${{ fromJSON(inputs.ut_sharded && '["light","issues","embedded","heavy-plan"]' || '["all"]') }}
+        ut_shard: ${{ fromJSON(inputs.ut_sharded && inputs.ut_shards || '["all"]') }}
     environment: ci
     runs-on: ${{ vars.UT_RUNNER_LABEL || 'ubuntu-22.04' }}
     # Preserve the existing check and execution path for every caller that has
@@ -211,13 +220,55 @@ jobs:
         uses: matrixorigin/CI/actions/setup-python-udf@main
       - name: Unit Testing
         id: ut
+        env:
+          UT_SHARD_REQUESTED: ${{ matrix.ut_shard }}
+          UT_SHARD_LAYOUT: ${{ inputs.ut_sharded && join(fromJSON(inputs.ut_shards), ' ') || 'all' }}
         run: |
+          cd $GITHUB_WORKSPACE
+          ut_shard=${UT_SHARD_REQUESTED}
+          if [[ "${UT_SHARD_LAYOUT}" != "all" ]]; then
+            # Each shard checks the whole caller layout against the shard map
+            # that this PR head ships, using only helpers that predate
+            # composite shards (mirrored by TestUTShardLayoutsPartitionAllStages
+            # in matrixone optools/ut_tools_test.go):
+            #   0: the head supports the layout; run the requested shard.
+            #   3: the head predates a requested shard. The first shard runs the
+            #      complete suite and the others stay idle, so a PR that is not
+            #      rebased keeps full coverage on one runner instead of failing.
+            #   other: the layout is not a complete disjoint partition; fail.
+            layout_status=0
+            LAYOUT="${UT_SHARD_LAYOUT}" bash -c '
+              source optools/ut_tools.bash || exit 3
+              groups=()
+              for shard in ${LAYOUT}; do
+                  stages=$(list_ut_shard_stages "${shard}") || exit 3
+                  groups+=("${stages}")
+              done
+              validate_complete_partition "UT stage" "$(list_ut_shard_stages all)" "${groups[@]}"
+            ' || layout_status=$?
+            case "${layout_status}" in
+              0) ;;
+              3)
+                first_shard=${UT_SHARD_LAYOUT%% *}
+                if [[ "${ut_shard}" != "${first_shard}" ]]; then
+                  echo "::notice title=UT shard idle::This PR head predates UT layout [${UT_SHARD_LAYOUT}]; shard ${first_shard} runs the complete suite."
+                  exit 0
+                fi
+                echo "::warning title=UT shards unavailable::This PR head predates UT layout [${UT_SHARD_LAYOUT}]; running the complete suite on one runner. Rebase onto the base branch to use parallel shards."
+                ut_shard=all
+                ;;
+              *)
+                echo "::error title=Invalid UT layout::[${UT_SHARD_LAYOUT}] is not a complete disjoint partition of the race suite (status ${layout_status})."
+                exit 1
+                ;;
+            esac
+          fi
           # Keep the explicit config and time it separately for the proxy canary.
-          cd $GITHUB_WORKSPACE && make clean && time make config
+          make clean && time make config
           # Unsharded callers retain the repository-variable override. An
           # explicit sharded canary owns its per-runner budget so an inherited
           # variable cannot silently replace the requested experiment value.
-          time make ut UT_CONFIGURED=1 UT_PARALLEL=${{ inputs.ut_sharded && inputs.ut_parallel || vars.UT_PARALLEL || inputs.ut_parallel }} UT_TIMEOUT=${{ vars.UT_TIMEOUT || 40 }} UT_SHARD=${{ matrix.ut_shard }}
+          time make ut UT_CONFIGURED=1 UT_PARALLEL=${{ inputs.ut_sharded && inputs.ut_parallel || vars.UT_PARALLEL || inputs.ut_parallel }} UT_TIMEOUT=${{ vars.UT_TIMEOUT || 40 }} UT_SHARD=${ut_shard}
       - name: Print Result(Old)
         if: ${{ always() }}
         continue-on-error: true
