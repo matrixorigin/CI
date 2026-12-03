@@ -2,8 +2,13 @@ import unittest
 import zipfile
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from itertools import chain, repeat
 from pathlib import Path
@@ -1904,6 +1909,16 @@ class QueueRecovery(unittest.TestCase):
 
 
 class Progress(unittest.TestCase):
+    @staticmethod
+    def run_failure_probe_inline(args, **kwargs):
+        # Exercise the same probe and parent parsing with the mocked Actions API.
+        run_id, group, pool, part = args[-4:]
+        try:
+            value = s.failure_probe(int(run_id), int(group), pool, part)
+        except Exception as error:
+            raise subprocess.CalledProcessError(1, args) from error
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(value))
+
     def test_wait_recovers_status_on_the_original_attempt(self):
         path = "/actions/runs/123/attempts/1"
         date = "Sat, 28 Nov 2026 00:00:00 GMT"
@@ -1998,6 +2013,7 @@ class Progress(unittest.TestCase):
                      dict(id=123, status="completed", run_attempt=1, conclusion=conclusion)]), \
                  patch.object(s, "worker_progress", side_effect=OSError("do not print API details")), \
                  patch.object(s, "artifact", return_value=None), patch.object(s, "observe", return_value=None), \
+                 patch.object(s.subprocess, "run", side_effect=self.run_failure_probe_inline), \
                  patch.object(s.time, "sleep"), patch("builtins.print") as out:
                 if conclusion == "success":
                     s.wait()
@@ -2043,6 +2059,7 @@ class Progress(unittest.TestCase):
                      patch.object(s, "api", side_effect=[(dict(jobs=[target], total_count=1), 0),
                                                          (dict(artifacts=[artifact]), 0), redirect]) as api, \
                      patch.object(s.urllib.request, "urlopen", return_value=BytesIO(body)) as download, \
+                     patch.object(s.subprocess, "run", side_effect=self.run_failure_probe_inline), \
                      patch("builtins.print") as output:
                     with self.assertRaisesRegex(SystemExit, "1"):
                         s.wait()
@@ -2069,14 +2086,115 @@ class Progress(unittest.TestCase):
             with patch.dict(os.environ, dict(COVERAGE_CS_SCALE_SET="")), \
                  patch.object(s, "observe", return_value=target) as observe, \
                  patch.object(s, "artifact", return_value=status,
-                              side_effect=error), patch("builtins.print") as output:
-                s.report_worker_failure(123, 0, "idc", {})
-            observe.assert_called_once_with(123, dict(group=0, scale_set=None), "idc", cache={})
+                              side_effect=error), \
+                 patch.object(s.subprocess, "run", side_effect=self.run_failure_probe_inline), \
+                 patch("builtins.print") as output:
+                s.report_worker_failure(123, 0, "idc")
+            observe.assert_called_once_with(123, dict(group=0, scale_set=None), "idc")
             line = str(output.call_args_list)
             self.assertIn("Shanghai IDC", line)
             self.assertIn(expected, line)
             self.assertIn("runs/123/job/312", line)
             self.assertNotIn("credential-marker", line)
+
+    def test_slow_failure_diagnostics_cannot_delay_the_failed_result(self):
+        # Run the actual probe in a child against an HTTP body that keeps
+        # trickling bytes. A socket inactivity timeout alone cannot stop it.
+        child = '''
+import json, sys, urllib.error, urllib.request
+from scripts import coverage_standby as s
+url, part = sys.argv[1:]
+open_url = urllib.request.urlopen
+if part == "location":
+    def slow_api(*args, **kwargs):
+        with open_url(url, timeout=60) as response:
+            response.read()
+        return {"jobs": [], "total_count": 0}, 0
+    s.api = slow_api
+else:
+    name = "ut-coverage-status-group-1-attempt-1"
+    s.one = lambda path: {"artifacts": [{"id": 71, "name": name, "expired": False, "size_in_bytes": 256}]}
+    def redirect(path):
+        raise urllib.error.HTTPError(path, 302, "", {"Location": "https://example.invalid/credential-marker"}, None)
+    s.api = redirect
+    s.urllib.request.urlopen = lambda ignored, timeout: open_url(url, timeout=timeout)
+print(json.dumps(s.failure_probe(123, 1, "cs", part)))
+'''
+        target = {"id": 312, "runner_name": "cs-ruh-nc-n0-pr-v1-abc-runner-def"}
+        real_run = subprocess.run
+        archive = BytesIO()
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as writer:
+            writer.writestr("ut-coverage-status.json", json.dumps({"result": "failed", "phase_failure": [
+                "phase=cs_s3_smoke status=1",
+                "smoke_failed_test=TestS3FSFromSpecs/cs-s3/streaming_write",
+                "smoke_signal=deadline_exceeded",
+            ]}))
+        for child_part, slow in (("status", False), ("location", True), ("status", True)):
+            with self.subTest(child_part=child_part, slow=slow), tempfile.TemporaryDirectory() as directory:
+                started, stopped = threading.Event(), threading.Event()
+                disconnect = threading.Event()
+
+                class Trickle(BaseHTTPRequestHandler):
+                    def do_GET(self):
+                        self.send_response(200)
+                        self.send_header("Content-Length", "256" if slow else str(len(archive.getvalue())))
+                        self.end_headers()
+                        started.set()
+                        try:
+                            if not slow:
+                                self.wfile.write(archive.getvalue())
+                                return
+                            for _ in range(200):
+                                if stopped.wait(0.05):
+                                    break
+                                self.wfile.write(b"x")
+                                self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError):
+                            disconnect.set()
+
+                    def log_message(self, *args):
+                        pass
+
+                server = ThreadingHTTPServer(("127.0.0.1", 0), Trickle)
+                server.daemon_threads = True
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                calls = []
+
+                def execute(args, **kwargs):
+                    part = args[-1]
+                    calls.append(part)
+                    if part != child_part:
+                        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(target))
+                    url = f"http://127.0.0.1:{server.server_port}/status"
+                    return real_run([sys.executable, "-c", child, url, part], **kwargs)
+
+                summary = Path(directory) / "summary"
+                try:
+                    with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary),
+                                                  "COVERAGE_CS_SCALE_SET": "cs-ruh-nc-n0-pr-v1"}), \
+                         patch.object(s, "FAILURE_DIAGNOSTIC_SECONDS", 2), \
+                         patch.object(s.subprocess, "run", side_effect=execute), \
+                         patch("builtins.print") as output:
+                        start = time.monotonic()
+                        s.report_worker_failure(123, 1, "cs")
+                        elapsed = time.monotonic() - start
+                    self.assertTrue(started.is_set(), "the child must reach the slow HTTP response")
+                    self.assertLess(elapsed, 6, "a slow stream must not extend the diagnostic deadline")
+                    if slow:
+                        self.assertTrue(disconnect.wait(3), "the timed-out child must release the connection")
+                    self.assertEqual(calls, ["location"] if child_part == "location" else ["location", "status"])
+                    expected_url = s.run_url(123) + ("/job/312" if child_part == "status" else "")
+                    for content in (summary.read_text(), str(output.call_args_list)):
+                        self.assertIn("worker did not pass" if slow else "streaming_write", content)
+                        self.assertIn(expected_url, content)
+                        self.assertNotIn("credential-marker", content)
+                    self.assertEqual(output.call_count, 1)
+                finally:
+                    stopped.set()
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=2)
 
     def test_job_details_are_rate_limited_but_child_result_is_polled_each_time(self):
         now = 0
