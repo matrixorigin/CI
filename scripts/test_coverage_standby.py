@@ -2116,7 +2116,7 @@ class Progress(unittest.TestCase):
 import json, sys, urllib.error, urllib.request
 from scripts import coverage_standby as s
 url, part = sys.argv[1:]
-open_url = urllib.request.urlopen
+open_url = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 if part == "location":
     def slow_api(*args, **kwargs):
         with open_url(url, timeout=60) as response:
@@ -2179,12 +2179,17 @@ print(json.dumps(s.failure_probe(123, 1, "cs", part)))
                     if part != child_part:
                         return subprocess.CompletedProcess(args, 0, stdout=json.dumps(target))
                     url = f"http://127.0.0.1:{server.server_port}/status"
-                    return real_run([sys.executable, "-c", child, url, part], **kwargs)
+                    kwargs["stderr"] = subprocess.PIPE
+                    try:
+                        return real_run([sys.executable, "-c", child, url, part], **kwargs)
+                    except subprocess.CalledProcessError as error:
+                        raise AssertionError(f"fixture probe failed: {error.stderr}") from error
 
                 summary = Path(directory) / "summary"
                 try:
                     with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary),
-                                                  "COVERAGE_CS_SCALE_SET": "cs-ruh-nc-n0-pr-v1"}), \
+                                                  "COVERAGE_CS_SCALE_SET": "cs-ruh-nc-n0-pr-v1",
+                                                  "http_proxy": "http://127.0.0.1:1", "no_proxy": ""}), \
                          patch.object(s, "FAILURE_DIAGNOSTIC_SECONDS", 2), \
                          patch.object(s.subprocess, "run", side_effect=execute), \
                          patch("builtins.print") as output:
