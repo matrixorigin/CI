@@ -48,6 +48,7 @@ WORKER_READ_RECOVERY_SECONDS = 90
 RESULT_RATE_LIMIT_RECOVERY_SECONDS = 60 * 60
 PROGRESS_INTERVAL = 300
 FAILURE_DIAGNOSTIC_SECONDS = 10
+FAILURE_PROBE_DENIED = 75
 CANCEL_CONFIRM_SECONDS = 5 * 60
 DISPATCH_METADATA_POLLS = 24
 WORKER_METADATA_POLL_SECONDS = 5
@@ -1386,6 +1387,7 @@ def run_failure_probe(r, group, pool, part, deadline):
 def report_worker_failure(r, group, pool):
     scale_set = os.environ.get("COVERAGE_CS_SCALE_SET") or None
     target, detail = None, None
+    try_status = True
     deadline = time.monotonic() + FAILURE_DIAGNOSTIC_SECONDS
     # These reads are optional. A child process lets the parent enforce one
     # deadline even when a socket or DNS call keeps making slow progress.
@@ -1394,12 +1396,19 @@ def report_worker_failure(r, group, pool):
         if location is not None and not isinstance(location, dict):
             raise ValueError("invalid failure location")
         target = location
-        status = run_failure_probe(r, group, pool, "status", deadline)
-        if status is not None and not isinstance(status, str):
-            raise ValueError("invalid failure status")
-        detail = status
+    except subprocess.CalledProcessError as error:
+        # Do not add another request when GitHub denies or throttles access.
+        try_status = error.returncode != FAILURE_PROBE_DENIED
     except (OSError, ValueError, TypeError, subprocess.SubprocessError):
         pass
+    if try_status:
+        try:
+            status = run_failure_probe(r, group, pool, "status", deadline)
+            if status is not None and not isinstance(status, str):
+                raise ValueError("invalid failure status")
+            detail = status
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            pass
     runner = (target or {}).get("runner_name") or ""
     location = runner if isinstance(runner, str) and runner_matches_pool(runner, "cs") else scale_set
     site = "Shanghai IDC" if pool == "idc" else "CS"
@@ -1449,6 +1458,13 @@ def wait():
 if __name__ == "__main__":
     check(os.environ["GITHUB_REPOSITORY"] == REPO, "unexpected caller repository")
     if sys.argv[1] == "failure_probe":
-        print(json.dumps(failure_probe(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5])))
+        try:
+            value = failure_probe(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5])
+        except urllib.error.HTTPError as error:
+            if error.code in (401, 403, 429) or (error.headers or {}).get("Retry-After") is not None:
+                error.close()
+                raise SystemExit(FAILURE_PROBE_DENIED) from None
+            raise
+        print(json.dumps(value))
     else:
         {"choose": choose, "admit": admit, "wait": wait, "revoke": revoke}[sys.argv[1]]()
