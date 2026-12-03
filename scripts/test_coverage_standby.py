@@ -2126,7 +2126,11 @@ class GitHub:
         local = urllib.request.Request(base + path, headers=dict(request.header_items()))
         return open_local(local, timeout=timeout)
 urllib.request.build_opener = lambda *args, **kwargs: GitHub()
-urllib.request.urlopen = lambda url, timeout=None: open_local(base + "/download", timeout=timeout)
+def open_download(url, timeout=None):
+    headers = dict(url.header_items()) if isinstance(url, urllib.request.Request) else {}
+    local = urllib.request.Request(base + "/download", headers=headers)
+    return open_local(local, timeout=timeout)
+urllib.request.urlopen = open_download
 '''
         scale_set = "cs-ruh-nc-n0-pr-v1"
         target = dict(id=312, run_id=123, run_attempt=1, status="completed", runner_id=9,
@@ -2231,6 +2235,8 @@ urllib.request.urlopen = lambda url, timeout=None: open_local(base + "/download"
                         self.assertLess(completed_at - started_at[0], 8)
                         self.assertTrue(disconnect.wait(3), "the timed-out child must release the connection")
                     else:
+                        self.assertTrue(any(path.endswith("/attempts/1/jobs") and auth == "Bearer test-only"
+                                            for path, auth in requests))
                         self.assertIn(("/download", None), requests)
                     expected_url = s.run_url(123) + ("" if slow_part in ("location", "startup") else "/job/312")
                     for content in (summary.read_text(), str(output.call_args_list)):
