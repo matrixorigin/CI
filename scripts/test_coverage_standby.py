@@ -2109,31 +2109,29 @@ class Progress(unittest.TestCase):
         self.assertIn("Coverage setup failed", str(output.call_args_list))
         self.assertIn("runs/123/job/312", str(output.call_args_list))
 
-    def test_slow_failure_diagnostics_cannot_delay_the_failed_result(self):
-        # Run the actual probe in a child against an HTTP body that keeps
-        # trickling bytes. A socket inactivity timeout alone cannot stop it.
-        child = '''
-import json, sys, urllib.error, urllib.request
-from scripts import coverage_standby as s
-url, part = sys.argv[1:]
-open_url = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
-if part == "location":
-    def slow_api(*args, **kwargs):
-        with open_url(url, timeout=60) as response:
-            response.read()
-        return {"jobs": [], "total_count": 0}, 0
-    s.api = slow_api
-else:
-    name = "ut-coverage-status-group-1-attempt-1"
-    s.one = lambda path: {"artifacts": [{"id": 71, "name": name, "expired": False, "size_in_bytes": 256}]}
-    def redirect(path):
-        raise urllib.error.HTTPError(path, 302, "", {"Location": "https://example.invalid/credential-marker"}, None)
-    s.api = redirect
-    s.urllib.request.urlopen = lambda ignored, timeout: open_url(url, timeout=timeout)
-print(json.dumps(s.failure_probe(123, 1, "cs", part)))
+    def test_failure_diagnostic_cli_and_slow_responses(self):
+        # Only the HTTP transport is redirected. The production python -m
+        # entrypoint, JSON parsing, artifact validation and subprocess run.
+        sitecustomize = '''
+import os, time, urllib.error, urllib.parse, urllib.request
+time.sleep(float(os.environ.get("CI_TEST_CHILD_START_DELAY", "0")))
+base = os.environ["CI_TEST_ENDPOINT"]
+open_local = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+class GitHub:
+    def open(self, request, timeout=None):
+        parsed = urllib.parse.urlsplit(request.full_url)
+        if parsed.path.endswith("/actions/artifacts/71/zip"):
+            raise urllib.error.HTTPError(request.full_url, 302, "", {"Location": "https://example.invalid/credential-marker"}, None)
+        path = parsed.path + ("?" + parsed.query if parsed.query else "")
+        local = urllib.request.Request(base + path, headers=dict(request.header_items()))
+        return open_local(local, timeout=timeout)
+urllib.request.build_opener = lambda *args, **kwargs: GitHub()
+urllib.request.urlopen = lambda url, timeout=None: open_local(base + "/download", timeout=timeout)
 '''
-        target = {"id": 312, "runner_name": "cs-ruh-nc-n0-pr-v1-abc-runner-def"}
-        real_run = subprocess.run
+        scale_set = "cs-ruh-nc-n0-pr-v1"
+        target = dict(id=312, run_id=123, run_attempt=1, status="completed", runner_id=9,
+                      name="cs / Coverage reservation CS group 1", labels=[scale_set],
+                      runner_name=scale_set + "-abc-runner-def")
         archive = BytesIO()
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as writer:
             writer.writestr("ut-coverage-status.json", json.dumps({"result": "failed", "phase_failure": [
@@ -2141,22 +2139,40 @@ print(json.dumps(s.failure_probe(123, 1, "cs", part)))
                 "smoke_failed_test=TestS3FSFromSpecs/cs-s3/streaming_write",
                 "smoke_signal=deadline_exceeded",
             ]}))
-        for child_part, slow in (("status", False), ("location", True), ("status", True)):
-            with self.subTest(child_part=child_part, slow=slow), tempfile.TemporaryDirectory() as directory:
-                started, stopped = threading.Event(), threading.Event()
-                disconnect = threading.Event()
+        original_probe, original_popen = s.run_failure_probe, subprocess.Popen
+        for slow_part in (None, "location", "status", "startup"):
+            with self.subTest(slow_part=slow_part), tempfile.TemporaryDirectory() as directory:
+                started, stopped, disconnect = threading.Event(), threading.Event(), threading.Event()
+                started_at, requests = [], []
 
-                class Trickle(BaseHTTPRequestHandler):
+                class Fixture(BaseHTTPRequestHandler):
                     def do_GET(self):
+                        path = self.path.split("?", 1)[0]
+                        requests.append((path, self.headers.get("Authorization")))
+                        is_jobs = path.endswith("/attempts/1/jobs")
+                        is_download = path == "/download"
+                        if is_jobs:
+                            data = json.dumps({"jobs": [target], "total_count": 1}).encode()
+                        elif path.endswith("/runs/123/artifacts"):
+                            name = "ut-coverage-status-group-1-attempt-1"
+                            data = json.dumps({"artifacts": [{"id": 71, "name": name, "expired": False,
+                                                              "size_in_bytes": len(archive.getvalue())}]}).encode()
+                        elif is_download:
+                            data = archive.getvalue()
+                        else:
+                            self.send_error(404)
+                            return
+                        slow = (slow_part == "location" and is_jobs) or (slow_part == "status" and is_download)
                         self.send_response(200)
-                        self.send_header("Content-Length", "256" if slow else str(len(archive.getvalue())))
+                        self.send_header("Content-Length", "400" if slow else str(len(data)))
                         self.end_headers()
-                        started.set()
                         try:
                             if not slow:
-                                self.wfile.write(archive.getvalue())
+                                self.wfile.write(data)
                                 return
-                            for _ in range(200):
+                            started_at.append(time.monotonic())
+                            started.set()
+                            for _ in range(400):
                                 if stopped.wait(0.05):
                                     break
                                 self.wfile.write(b"x")
@@ -2167,43 +2183,58 @@ print(json.dumps(s.failure_probe(123, 1, "cs", part)))
                     def log_message(self, *args):
                         pass
 
-                server = ThreadingHTTPServer(("127.0.0.1", 0), Trickle)
+                server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
                 server.daemon_threads = True
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
-                calls = []
-
-                def execute(args, **kwargs):
-                    part = args[-1]
-                    calls.append(part)
-                    if part != child_part:
-                        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(target))
-                    url = f"http://127.0.0.1:{server.server_port}/status"
-                    kwargs["stderr"] = subprocess.PIPE
-                    try:
-                        return real_run([sys.executable, "-c", child, url, part], **kwargs)
-                    except subprocess.CalledProcessError as error:
-                        raise AssertionError(f"fixture probe failed: {error.stderr}") from error
-
+                Path(directory, "sitecustomize.py").write_text(sitecustomize)
                 summary = Path(directory) / "summary"
+                env = {"GITHUB_STEP_SUMMARY": str(summary), "GITHUB_REPOSITORY": s.REPO,
+                       "ACTIONS_TOKEN": "test-only", "COVERAGE_CS_SCALE_SET": scale_set,
+                       "CI_TEST_ENDPOINT": f"http://127.0.0.1:{server.server_port}",
+                       "PYTHONPATH": directory, "http_proxy": "http://127.0.0.1:1", "no_proxy": ""}
+                if slow_part == "startup":
+                    env["CI_TEST_CHILD_START_DELAY"] = "3"
+
+                def spawn_ready(*args, **kwargs):
+                    process = original_popen(*args, **kwargs)
+                    # Isolate stalled reads from startup; the separate startup
+                    # case exercises the real deadline without this handshake.
+                    if slow_part and args[0][-1] == slow_part:
+                        deadline = time.monotonic() + 30
+                        while not started.wait(0.05):
+                            if process.poll() is not None or time.monotonic() >= deadline:
+                                process.kill()
+                                process.communicate()
+                                raise AssertionError("the diagnostic subprocess did not reach the server")
+                    return process
+
+                def probe(r, group, pool, part, deadline):
+                    if slow_part == "status" and part == "location":
+                        return {"id": target["id"], "runner_name": target["runner_name"]}
+                    return original_probe(r, group, pool, part, deadline)
+
                 try:
-                    with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary),
-                                                  "COVERAGE_CS_SCALE_SET": "cs-ruh-nc-n0-pr-v1",
-                                                  "http_proxy": "http://127.0.0.1:1", "no_proxy": ""}), \
-                         patch.object(s, "FAILURE_DIAGNOSTIC_SECONDS", 2), \
-                         patch.object(s.subprocess, "run", side_effect=execute), \
+                    with patch.dict(os.environ, env), \
+                         patch.object(s, "FAILURE_DIAGNOSTIC_SECONDS", 1 if slow_part == "startup" else 2 if slow_part else 30), \
+                         patch.object(s, "run_failure_probe", side_effect=probe), \
+                         patch.object(s.subprocess, "Popen", side_effect=spawn_ready), \
                          patch("builtins.print") as output:
-                        start = time.monotonic()
+                        started_report = time.monotonic()
                         s.report_worker_failure(123, 1, "cs")
-                        elapsed = time.monotonic() - start
-                    self.assertTrue(started.is_set(), "the child must reach the slow HTTP response")
-                    self.assertLess(elapsed, 6, "a slow stream must not extend the diagnostic deadline")
-                    if slow:
+                        completed_at = time.monotonic()
+                    if slow_part == "startup":
+                        self.assertFalse(requests, "startup timeout must not require an HTTP response")
+                        self.assertLess(completed_at - started_report, 8)
+                    elif slow_part:
+                        self.assertTrue(started.is_set())
+                        self.assertLess(completed_at - started_at[0], 8)
                         self.assertTrue(disconnect.wait(3), "the timed-out child must release the connection")
-                    self.assertEqual(calls, ["location"] if child_part == "location" else ["location", "status"])
-                    expected_url = s.run_url(123) + ("/job/312" if child_part == "status" else "")
+                    else:
+                        self.assertIn(("/download", None), requests)
+                    expected_url = s.run_url(123) + ("" if slow_part in ("location", "startup") else "/job/312")
                     for content in (summary.read_text(), str(output.call_args_list)):
-                        self.assertIn("worker did not pass" if slow else "streaming_write", content)
+                        self.assertIn("worker did not pass" if slow_part else "streaming_write", content)
                         self.assertIn(expected_url, content)
                         self.assertNotIn("credential-marker", content)
                     self.assertEqual(output.call_count, 1)
