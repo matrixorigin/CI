@@ -2097,6 +2097,18 @@ class Progress(unittest.TestCase):
             self.assertIn("runs/123/job/312", line)
             self.assertNotIn("credential-marker", line)
 
+    def test_failure_probes_share_one_deadline(self):
+        target = {"id": 312, "runner_name": "cs-ruh-nc-n0-pr-v1-abc-runner-def"}
+        responses = [subprocess.CompletedProcess([], 0, stdout=json.dumps(value))
+                     for value in (target, "Coverage setup failed")]
+        with patch.object(s.time, "monotonic", side_effect=[0, 0, 7]), \
+             patch.object(s.subprocess, "run", side_effect=responses) as run, \
+             patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}), patch("builtins.print") as output:
+            s.report_worker_failure(123, 1, "cs")
+        self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], [10, 3])
+        self.assertIn("Coverage setup failed", str(output.call_args_list))
+        self.assertIn("runs/123/job/312", str(output.call_args_list))
+
     def test_slow_failure_diagnostics_cannot_delay_the_failed_result(self):
         # Run the actual probe in a child against an HTTP body that keeps
         # trickling bytes. A socket inactivity timeout alone cannot stop it.
