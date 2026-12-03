@@ -237,11 +237,15 @@ class CoverageFailureDisplayTest(unittest.TestCase):
         phases = "phase_start() {" + script.split("phase_start() {", 1)[1].split("\nphase_start discover_packages", 1)[0]
         for phase, code, display, command in (
                 ("cs_s3_smoke", 7, "CS S3 smoke (Coverage UT did not start)", "phase_start cs_s3_smoke; phase_end 7; exit 7"),
+                ("discover_packages", 1, "Go package discovery", "phase_start discover_packages; phase_end 1; exit 1"),
+                ("prepare_cgo", 2, "CGo build", "phase_start prepare_cgo; phase_end 2; exit 2"),
                 ("prepare_cgo", 124, "CGo build", "phase_start prepare_cgo; phase_end 124 30; exit 124"),
                 ("cs_s3_smoke", 1, "CS S3 smoke (Coverage UT did not start)", "phase_start cs_s3_smoke; phase_end 0; exit 1"),
                 ("configure_coverage", 1, "Coverage setup", "exit 1")):
             with self.subTest(phase=phase, code=code), tempfile.TemporaryDirectory() as directory:
                 temp = Path(directory)
+                (temp / "packages").write_text("private package error\n" * 45)
+                (temp / "cgo").write_text("private linker error " + "x" * 500 + "\n")
                 fixtures = ('phase_timing="$RUNNER_TEMP/timing"\n'
                             'timeout_diagnostics="$RUNNER_TEMP/timeout"\n'
                             'cgo_log="$RUNNER_TEMP/cgo"\npackage_error="$RUNNER_TEMP/packages"\n')
@@ -251,7 +255,10 @@ class CoverageFailureDisplayTest(unittest.TestCase):
                 self.assertEqual(failure.returncode, code, failure.stderr)
                 record = (temp / "ut-coverage-phase-failure.txt").read_text()
                 self.assertTrue(record.startswith(f"phase={phase} status={code}\n"), record)
-                self.assertIn(f"::error title=Coverage failure::{display} (exit {code})", self.run_failure_step(temp).stdout)
+                red = self.run_failure_step(temp)
+                self.assertEqual(red.returncode, 1)
+                self.assertIn(f"::error title=Coverage failure::{display} (exit {code})", red.stdout)
+                self.assertNotIn("private", red.stdout)
 
     def test_red_step_prefixes_and_bounds_log_output(self):
         with tempfile.TemporaryDirectory() as directory:

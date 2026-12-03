@@ -126,15 +126,17 @@ def smoke_lines(report):
 
 
 def safe_phase(lines):
-    if (not isinstance(lines, list) or not 1 <= len(lines) <= 32
-            or any(not isinstance(line, str) or len(line) > 256 for line in lines)):
+    if not isinstance(lines, list) or not lines or not isinstance(lines[0], str):
         return []
     header = re.fullmatch(r"phase=([a-z0-9_]+) status=([0-9]{1,3})", lines[0])
     if not header or header[1] not in PHASES or not 0 < int(header[2]) <= 255:
         return []
     safe = [lines[0]]
+    # Preparation failures append raw tool output after the phase header.
     if header[1] == "cs_s3_smoke":
-        for line in lines[1:]:
+        for line in lines[1:32]:
+            if not isinstance(line, str) or len(line) > 256:
+                continue
             key, _, value = line.partition("=")
             if key in ("smoke_failed_test", "smoke_missing_test_pass") and value in SMOKE_TESTS:
                 safe.append(line)

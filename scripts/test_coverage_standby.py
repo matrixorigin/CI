@@ -2021,36 +2021,41 @@ class Progress(unittest.TestCase):
                       name="cs / Coverage reservation CS group 1", labels=[scale_set],
                       runner_name=scale_set + "-abc-runner-def")
         archive = BytesIO()
+        member = "ut-coverage-status.json"
         filename = "ut-coverage-status-group-1-attempt-1"
-        with zipfile.ZipFile(archive, "w") as writer:
-            writer.writestr("ut-coverage-status.json", json.dumps(status))
-        archive.seek(0)
-        artifact = dict(id=71, name=filename, expired=False, size_in_bytes=len(archive.getbuffer()))
-        redirect = urllib.error.HTTPError("", 302, "", {"Location": "https://example.com/credential-marker"}, None)
-        with tempfile.TemporaryDirectory() as directory:
-            summary = Path(directory) / "summary"
-            with patch.dict(os.environ, dict(env, GITHUB_STEP_SUMMARY=str(summary))), \
-                 patch.object(s, "worker_attempt", return_value=dict(
-                     id=123, run_attempt=1, status="completed", conclusion="failure")), \
-                 patch.object(s, "api", side_effect=[(dict(jobs=[target], total_count=1), 0),
-                                                     (dict(artifacts=[artifact]), 0), redirect]) as api, \
-                 patch.object(s.urllib.request, "urlopen", return_value=archive) as download, \
-                 patch("builtins.print") as output:
-                with self.assertRaisesRegex(SystemExit, "1"):
-                    s.wait()
-            self.assertEqual([call.args[0] for call in api.call_args_list], [
-                "/actions/runs/123/attempts/1/jobs?per_page=100",
-                f"/actions/runs/123/artifacts?name={filename}&per_page=2", "/actions/artifacts/71/zip",
-            ])
-            self.assertGreater(download.call_args.kwargs["timeout"], 0)
-            self.assertLessEqual(download.call_args.kwargs["timeout"], 10)
-            saved = summary.read_text()
-            logged = str(output.call_args_list)
-            for content in (saved, logged):
-                for expected in ("RUH n0", "Coverage UT did not start", "streaming_write",
-                                 "file_service_test.go:943", "runs/123/job/312"):
-                    self.assertIn(expected, content)
-                self.assertNotIn("credential-marker", content)
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as writer:
+            writer.writestr(member, json.dumps(status))
+        valid = archive.getvalue()
+        # Keep the ZIP metadata intact and set an invalid DEFLATE block type.
+        payload_offset = 30 + len(member)  # Local file header and filename, without extra fields.
+        corrupted = valid[:payload_offset] + b"\x07" + valid[payload_offset + 1:]
+        for body, details in (
+            (valid, ("Coverage UT did not start", "streaming_write", "file_service_test.go:943")),
+            (corrupted, ("worker did not pass",)),
+        ):
+            with self.subTest(corrupted=body == corrupted), tempfile.TemporaryDirectory() as directory:
+                summary = Path(directory) / "summary"
+                artifact = dict(id=71, name=filename, expired=False, size_in_bytes=len(body))
+                redirect = urllib.error.HTTPError("", 302, "", {"Location": "https://example.com/credential-marker"}, None)
+                with patch.dict(os.environ, dict(env, GITHUB_STEP_SUMMARY=str(summary))), \
+                     patch.object(s, "worker_attempt", return_value=dict(
+                         id=123, run_attempt=1, status="completed", conclusion="failure")), \
+                     patch.object(s, "api", side_effect=[(dict(jobs=[target], total_count=1), 0),
+                                                         (dict(artifacts=[artifact]), 0), redirect]) as api, \
+                     patch.object(s.urllib.request, "urlopen", return_value=BytesIO(body)) as download, \
+                     patch("builtins.print") as output:
+                    with self.assertRaisesRegex(SystemExit, "1"):
+                        s.wait()
+                self.assertEqual([call.args[0] for call in api.call_args_list], [
+                    "/actions/runs/123/attempts/1/jobs?per_page=100",
+                    f"/actions/runs/123/artifacts?name={filename}&per_page=2", "/actions/artifacts/71/zip",
+                ])
+                self.assertGreater(download.call_args.kwargs["timeout"], 0)
+                self.assertLessEqual(download.call_args.kwargs["timeout"], 10)
+                for content in (summary.read_text(), str(output.call_args_list)):
+                    for expected in ("RUH n0", "runs/123/job/312", *details):
+                        self.assertIn(expected, content)
+                    self.assertNotIn("credential-marker", content)
 
     def test_missing_or_unreadable_failure_status_keeps_the_exact_link(self):
         target = dict(id=312, runner_name="amd64-mo-shanghai-ut-safe-abc-runner-def")

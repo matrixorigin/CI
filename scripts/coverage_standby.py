@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+import zlib
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -1067,7 +1068,11 @@ def artifact(parent, name, filename):
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         check(z.namelist() == [filename] and z.getinfo(filename).file_size <= 32768,
               "invalid control artifact payload")
-        return json.loads(z.read(filename))
+        try:
+            payload = z.read(filename)
+        except zlib.error as error:
+            raise zipfile.BadZipFile("invalid compressed control artifact member") from error
+        return json.loads(payload)
 
 
 def metadata_read_retry(error):
