@@ -2008,7 +2008,7 @@ class Progress(unittest.TestCase):
     def test_progress_is_best_effort_and_child_result_is_authoritative(self):
         env = dict(CHILD="123", GROUP="1", POOL="cs")
         for conclusion in ("success", "failure"):
-            with self.subTest(conclusion=conclusion), patch.dict(os.environ, env), \
+            with self.subTest(conclusion=conclusion), patch.dict(os.environ, dict(env, GITHUB_STEP_SUMMARY="")), \
                  patch.object(s, "worker_attempt", side_effect=[dict(id=123, run_attempt=1, status="in_progress"),
                      dict(id=123, status="completed", run_attempt=1, conclusion=conclusion)]), \
                  patch.object(s, "worker_progress", side_effect=OSError("do not print API details")), \
@@ -2083,7 +2083,7 @@ class Progress(unittest.TestCase):
             ({"result": "failed", "reason": "runner_build_dependencies_failure"},
              None, "Runner dependency setup failed before UT started"),
         ):
-            with patch.dict(os.environ, dict(COVERAGE_CS_SCALE_SET="")), \
+            with patch.dict(os.environ, dict(COVERAGE_CS_SCALE_SET="", GITHUB_STEP_SUMMARY="")), \
                  patch.object(s, "observe", return_value=target) as observe, \
                  patch.object(s, "artifact", return_value=status,
                               side_effect=error), \
