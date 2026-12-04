@@ -461,12 +461,15 @@ class ParentAdmission(unittest.TestCase):
                     self.assertEqual(artifact_reads, [])
                 else:
                     s.admit()
-                    self.assertEqual(now, 85)
-                    self.assertEqual(artifact_reads, [(75, 'coverage-admit-51'), (85, 'coverage-admit-51'),
-                                                      (85, s.proof_name(self.t))])
-                    self.assertEqual(selector_reads[-1], 85, 'grant must still be checked against a live selector')
+                    self.assertGreaterEqual(now, 85)
+                    self.assertLessEqual(now, 105)
+                    self.assertEqual(artifact_reads[-1], (now, s.proof_name(self.t)))
+                    self.assertEqual(selector_reads[-1], now, 'grant must still be checked against a live selector')
                 self.assertEqual(worker_reads[0], 0)
-                self.assertEqual(worker_reads[-1], 60 if fails else 75)
+                if fails:
+                    self.assertEqual(worker_reads[-1], 60)
+                else:
+                    self.assertGreaterEqual(worker_reads[-1], 75)
                 self.assertEqual(selector_reads[:3], [0, 30, 60])
 
     def test_first_cs_reservation_404_shares_the_dispatch_reconciliation_budget(self):
@@ -687,6 +690,39 @@ class ParentAdmission(unittest.TestCase):
         self.assertEqual(grants, list(range(0, 71, 10)))
         self.assertEqual(parents, [0, 0, 30, 60])
         self.assertEqual(selectors, [0, 30, 60])
+
+    def test_worker_waits_for_complete_identity_without_hot_polling(self):
+        ticket = dict(self.t, title_version=2)
+        worker = dict(self.worker, display_title='GROUP0')
+        marker = dict(run_id=51, run_attempt=1, status='completed', conclusion='skipped',
+                      name=s.title(ticket, 'cs') + s.IDENTITY_SUFFIX)
+        grant = dict(self.grant, ticket=ticket)
+        now = 0
+        reads, parents, grants = [], [], []
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def one(path):
+            self.assertEqual(path, '/actions/runs/51/attempts/1/jobs?per_page=100')
+            reads.append(now)
+            return {'total_count': 2 if now < 60 else 1, 'jobs': [marker]}
+
+        def artifact(*_):
+            grants.append(now)
+            return grant
+
+        with patch.object(s, 'parent_meta', side_effect=lambda *_: parents.append(now)), \
+             patch.object(s, 'selector_job', return_value=None), patch.object(s, 'run', return_value=worker), \
+             patch.object(s, 'one', side_effect=one), patch.object(s, 'admission_artifact', side_effect=artifact), \
+             patch.object(s.secrets, 'randbelow', return_value=0), \
+             patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+            s.wait_for_grant(ticket, 51, 'cs')
+        self.assertEqual(reads[:4], [0, 5, 10, 15])
+        self.assertLessEqual(len(reads), 7)
+        self.assertEqual(grants, [60])
+        self.assertEqual(parents[:3], [0, 30, 60])
 
     def test_admission_backoff_grows_until_read_succeeds(self):
         env = dict(TICKET=json.dumps(self.t), GROUP='0', HEAD=self.sha, SOURCE=self.src, POOL='cs',
@@ -1287,16 +1323,16 @@ class Queue(unittest.TestCase):
         def http(code):
             return urllib.error.HTTPError(jobs, code, 'unavailable', None, None)
 
-        for name, responses, polls, expected_error in (
-            ('404 recovers at 40s', [http(404) for _ in range(8)] + [[marker]], s.PARENT_POLLS, None),
-            ('identity indexes at 60s', [[]] * 12 + [[marker]], s.PARENT_POLLS, None),
-            ('503 then ready', [http(503), [marker]], 2, None),
-            ('persistent 404', [http(404), http(404)], 2, (TimeoutError, 'previous grant.*retry budget')),
-            ('permission denied', [http(403)], 2, (urllib.error.HTTPError, '403')),
-            ('wrong attempt', [[dict(marker, run_attempt=2)]], 2, (ValueError, 'invalid worker identity marker')),
+        for name, recovery, failure, polls, expected_error in (
+            ('404 recovers at 40s', 40, '404', s.PARENT_POLLS, None),
+            ('identity indexes at 60s', 60, 'unindexed', s.PARENT_POLLS, None),
+            ('503 then ready', 5, '503', 2, None),
+            ('persistent 404', None, '404', 2, (TimeoutError, 'previous grant.*retry budget')),
+            ('permission denied', None, '403', 2, (urllib.error.HTTPError, '403')),
+            ('wrong attempt', None, 'wrong attempt', 2, (ValueError, 'invalid worker identity marker')),
         ):
-            results = iter(responses)
             now = 0
+            reads = []
 
             def sleep_for(seconds):
                 nonlocal now
@@ -1308,9 +1344,15 @@ class Queue(unittest.TestCase):
                 if path == '/actions/runs/81/attempts/1':
                     return old
                 self.assertEqual(path, jobs)
-                result = next(results)
-                if isinstance(result, Exception):
-                    raise result
+                reads.append(now)
+                if recovery is not None and now >= recovery:
+                    result = [marker]
+                elif failure == 'unindexed':
+                    result = []
+                elif failure == 'wrong attempt':
+                    result = [dict(marker, run_attempt=2)]
+                else:
+                    raise http(int(failure))
                 return {'jobs': result, 'total_count': len(result)}
 
             with self.subTest(name=name), patch.object(s, 'one', side_effect=one) as read, \
@@ -1324,10 +1366,12 @@ class Queue(unittest.TestCase):
                         s.require_previous_grants_terminal(t)
                 self.assertEqual([c.args[0] for c in read.call_args_list], [
                     '/actions/runs/42/artifacts?per_page=100&page=1',
-                    *['/actions/runs/81/attempts/1', jobs] * len(responses),
+                    *['/actions/runs/81/attempts/1', jobs] * len(reads),
                 ])
-                self.assertEqual([c.args[0] for c in sleep.call_args_list],
-                                 [s.PARENT_POLL_SECONDS] * (len(responses) - 1))
+                self.assertEqual(len(sleep.call_args_list), len(reads) - 1)
+                if recovery is not None:
+                    self.assertGreaterEqual(reads[-1], recovery)
+                    self.assertLess(reads[-1], polls * s.PARENT_POLL_SECONDS)
 
     def test_failed_only_job_boundary(self):
         from pathlib import Path
@@ -2298,6 +2342,7 @@ class ShortWorkerTitle(unittest.TestCase):
         # These tests isolate identity reconciliation; the selector test above
         # exercises the real first attempt-jobs read and passes its snapshot onward.
         self.first_observation = {"status": "queued"}
+        self.real_observe = s.observe
         observation = patch.object(s, 'observe', return_value=self.first_observation)
         self.addCleanup(observation.stop)
         observation.start()
@@ -2403,6 +2448,170 @@ class ShortWorkerTitle(unittest.TestCase):
         self.assertEqual([call.args[0] for call in run.call_args_list], [51] * 3)
         post.assert_called_once()
         self.assertEqual([call.args for call in sleep.call_args_list], [(5,)] * 2)
+
+    def test_incomplete_jobs_recover_before_identity_or_observation_is_used(self):
+        reservation = dict(run_id=51, run_attempt=1, name='cs / Coverage reservation CS group 0',
+                           status='in_progress', conclusion=None, labels=[s.capacity.LABEL],
+                           runner_id=3, runner_name='cs-jed-nc-n1-pr-v1-abc-runner-def')
+        complete = {'total_count': 2, 'jobs': [self.marker, reservation]}
+        for stage in ('identity', 'observation'):
+            post, identity_reads, observation_reads = [], [], []
+
+            def one(path):
+                identity_reads.append(path)
+                if stage == 'identity' and len(identity_reads) == 1:
+                    return {'total_count': 2, 'jobs': [self.marker]}
+                return complete
+
+            def api(path, payload=None):
+                if payload is not None:
+                    post.append(path)
+                    return {'workflow_run_id': 51}, 0
+                observation_reads.append(path)
+                if stage == 'observation' and len(observation_reads) == 1:
+                    return {'total_count': 2, 'jobs': [reservation]}, 0
+                return complete, 0
+
+            with self.subTest(stage=stage), patch.object(s, 'parent_meta'), patch.object(s, 'api', side_effect=api), \
+                 patch.object(s, 'one', side_effect=one), patch.object(s, 'run', return_value=self.meta), \
+                 patch.object(s, 'observe', side_effect=self.real_observe), patch.object(s.time, 'sleep') as sleep:
+                self.assertEqual(self.dispatch(), (51, 'cs', reservation, ANY))
+            self.assertEqual(len(post), 1)
+            self.assertEqual(len(identity_reads), 2)
+            self.assertEqual(len(observation_reads), 1 if stage == 'identity' else 2)
+            sleep.assert_called_once_with(5)
+
+    def test_incomplete_or_invalid_jobs_never_establish_identity(self):
+        for jobs, count in (([self.marker], 2), ([self.marker], 0), ([], 1)):
+            with self.subTest(jobs=jobs, count=count), patch.object(s, 'one', return_value={
+                    'jobs': jobs, 'total_count': count}):
+                with self.assertRaisesRegex(s.WorkerIdentityPending, 'incomplete worker jobs response'):
+                    s.identity_title(51, self.meta)
+        for jobs, count in (([self.marker], 101), ([self.marker], -1), ([self.marker], True), ('bad', 1)):
+            with self.subTest(jobs=jobs, count=count), patch.object(s, 'one', return_value={
+                    'jobs': jobs, 'total_count': count}):
+                with self.assertRaisesRegex(ValueError, 'invalid or oversized') as raised:
+                    s.identity_title(51, self.meta)
+                self.assertNotIsInstance(raised.exception, s.WorkerIdentityPending)
+
+    def test_retry_backoff_respects_server_delay_and_parent_cancellation(self):
+        partial = {'total_count': 2, 'jobs': [self.marker]}
+        complete = {'total_count': 1, 'jobs': [self.marker]}
+        path = '/actions/runs/51/attempts/1/jobs?per_page=100'
+        unavailable = urllib.error.HTTPError(path, 503, 'unavailable', {'Retry-After': '40'}, None)
+        now = 0
+        sleeps = []
+
+        def sleep(seconds):
+            nonlocal now
+            sleeps.append(seconds)
+            now += seconds
+
+        with patch.object(s, 'parent_meta'), patch.object(s, 'api', return_value=({'workflow_run_id': 51}, 0)) as post, \
+             patch.object(s, 'one', side_effect=[partial] * 4 + [unavailable, complete]), \
+             patch.object(s, 'run', return_value=self.meta), patch.object(s.secrets, 'randbelow', return_value=0), \
+             patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+            self.assertEqual(self.dispatch(), (51, 'cs', self.first_observation, ANY))
+        self.assertEqual(sleeps, [5, 5, 5, 10, 40])
+        post.assert_called_once()
+
+        with patch.object(s, 'parent_meta', side_effect=[None, ValueError('parent ended')]), \
+             patch.object(s, 'api', return_value=({'workflow_run_id': 51}, 0)) as post, \
+             patch.object(s, 'one', return_value=partial), patch.object(s, 'run', return_value=self.meta), \
+             patch.object(s.time, 'sleep') as wait:
+            with self.assertRaisesRegex(ValueError, 'parent ended'):
+                self.dispatch()
+        post.assert_called_once()
+        wait.assert_called_once_with(5)
+
+    def test_persistent_incomplete_identity_is_bounded_and_cleanup_rechecks_ownership(self):
+        now, recovered = 0, False
+        reads, posts = [], []
+        with tempfile.TemporaryDirectory() as root:
+            env = dict(GITHUB_RUN_ID='42', GITHUB_RUN_ATTEMPT='1', GROUP='0', HEAD='a'*40,
+                       SOURCE='contributor/matrixone', PR='33174', COVERAGE_INITIAL_LABEL=s.capacity.LABEL,
+                       RUNNER_TEMP=root, GITHUB_OUTPUT=str(Path(root, 'outputs')),
+                       CHILD='', COVERAGE_API_RETRY_AT='0')
+
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            def one(path):
+                if path == '/git/ref/heads/main':
+                    return {'object': {'sha': 'b'*40}}
+                self.assertEqual(path, '/actions/runs/51/attempts/1/jobs?per_page=100')
+                reads.append(now)
+                if not recovered:
+                    return {'total_count': 2, 'jobs': [self.marker]}
+                receipt = json.loads(Path(root, 'reservation.json').read_text())
+                marker = dict(self.marker, name=s.title(receipt['ticket'], 'cs') + s.IDENTITY_SUFFIX)
+                return {'total_count': 1, 'jobs': [marker]}
+
+            def api(path, payload=None):
+                posts.append(path)
+                return ({'workflow_run_id': 51}, now) if path.endswith('/dispatches') else ({}, now)
+
+            with patch.dict(os.environ, env, clear=False), patch.object(s, 'parent_meta'), \
+                 patch.object(s, 'one', side_effect=one), patch.object(s, 'api', side_effect=api), \
+                 patch.object(s, 'run', return_value=dict(self.meta, status='queued')), \
+                 patch.object(s.secrets, 'randbelow', return_value=0), \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+                with self.assertRaisesRegex(ValueError, 'incomplete worker jobs response.*no worker granted'):
+                    s.choose()
+                self.assertLessEqual(len(reads), 9)
+                self.assertGreaterEqual(now, 110)
+                self.assertFalse(Path(root, 'grant.json').exists())
+                self.assertFalse(Path(root, 'outputs').exists())
+                self.assertTrue(Path(root, 'reservation.json').exists())
+                with self.assertRaisesRegex(TimeoutError, 'worker metadata did not recover'):
+                    s.revoke()
+                self.assertEqual(len(posts), 1)
+                self.assertLessEqual(len(reads), 17)
+                recovered = True
+                s.revoke()
+            self.assertTrue(posts[0].endswith('/dispatches'))
+            self.assertEqual(posts[1:], ['/actions/runs/51/cancel'])
+
+    def test_204_discovery_retries_the_same_incomplete_worker_without_redispatch(self):
+        jobs_read = []
+
+        def one(path):
+            if '/actions/workflows/' in path:
+                return {'workflow_runs': [self.meta]}
+            jobs_read.append(path)
+            return {'total_count': 2 if len(jobs_read) == 1 else 1, 'jobs': [self.marker]}
+
+        with patch.object(s, 'parent_meta'), patch.object(s, 'api', return_value=({}, 0)) as post, \
+             patch.object(s, 'one', side_effect=one), patch.object(s, 'run', return_value=self.meta), \
+             patch.object(s.time, 'sleep') as sleep:
+            self.assertEqual(self.dispatch(), (51, 'cs', self.first_observation, ANY))
+        post.assert_called_once()
+        self.remember.assert_called_once_with(51, 'cs')
+        self.assertEqual(len(jobs_read), 3)
+        sleep.assert_called_once_with(5)
+
+    def test_204_discovery_honors_retry_after_on_an_unindexed_candidate(self):
+        other = dict(self.meta, id=52)
+        for code in (404, 503):
+            requests = []
+
+            def one(path):
+                requests.append(path)
+                if '/actions/workflows/' in path:
+                    return {'workflow_runs': [other, self.meta]}
+                if '/52/' in path:
+                    if requests.count(path) == 1:
+                        raise urllib.error.HTTPError(path, code, 'unavailable', {'Retry-After': '40'}, None)
+                    return {'total_count': 0, 'jobs': []}
+                return {'total_count': 1, 'jobs': [self.marker]}
+
+            with self.subTest(code=code), patch.object(s, 'parent_meta'), \
+                 patch.object(s, 'api', return_value=({}, 0)) as post, patch.object(s, 'one', side_effect=one), \
+                 patch.object(s, 'run', return_value=self.meta), patch.object(s.time, 'sleep') as sleep:
+                self.assertEqual(self.dispatch(), (51, 'cs', self.first_observation, ANY))
+            post.assert_called_once()
+            sleep.assert_called_once_with(40)
 
     def test_selector_does_not_publish_a_grant_after_persistent_404_or_wrong_title(self):
         for problem in ("run 404", "wrong long title"):

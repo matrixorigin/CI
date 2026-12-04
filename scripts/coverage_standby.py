@@ -52,6 +52,7 @@ FAILURE_PROBE_DENIED = 75
 CANCEL_CONFIRM_SECONDS = 5 * 60
 DISPATCH_METADATA_POLLS = 24
 WORKER_METADATA_POLL_SECONDS = 5
+WORKER_JOBS_PER_PAGE = 100
 # One deadline for both identity and grant, inside the workflow's 20-minute step.
 WORKER_ADMISSION_SECONDS = 19 * 60
 ADMISSION_ARTIFACT_POLLS = 4
@@ -179,13 +180,32 @@ class WorkerReadThrottled(TimeoutError):
     pass
 
 
+def worker_jobs(data):
+    """Require one complete page before using any worker job as evidence."""
+    jobs, count = data["jobs"], data["total_count"]
+    check(isinstance(jobs, list) and type(count) is int and 0 <= count <= WORKER_JOBS_PER_PAGE
+          and len(jobs) <= WORKER_JOBS_PER_PAGE, "invalid or oversized worker jobs response")
+    if len(jobs) != count:
+        raise WorkerIdentityPending(f"incomplete worker jobs response ({len(jobs)}/{count})")
+    return jobs
+
+
+def metadata_poll_delay(minimum, attempts, remaining):
+    """Poll briefly at first, then spread persistent metadata retries across time."""
+    if attempts <= 3:
+        return minimum
+    backoff = min(30, WORKER_METADATA_POLL_SECONDS * 2 ** min(attempts - 3, 3))
+    delay = max(minimum, backoff + secrets.randbelow(3))
+    # Preserve time for a final read without shortening a server-provided delay.
+    return max(minimum, min(delay, remaining - WORKER_METADATA_POLL_SECONDS))
+
+
 def identity_title(r, m):
     display = m["display_title"]
     if not re.fullmatch(r"GROUP[01]", display):
         return display
-    data = one(f"/actions/runs/{r}/attempts/1/jobs?per_page=100")
-    check(len(data["jobs"]) == data["total_count"], "incomplete worker identity response")
-    marked = [j for j in data["jobs"] if j["name"].endswith(IDENTITY_SUFFIX)]
+    data = one(f"/actions/runs/{r}/attempts/1/jobs?per_page={WORKER_JOBS_PER_PAGE}")
+    marked = [j for j in worker_jobs(data) if j["name"].endswith(IDENTITY_SUFFIX)]
     if not marked:
         raise WorkerIdentityPending("worker identity is not indexed")
     check(len(marked) == 1, "ambiguous worker identity")
@@ -485,7 +505,7 @@ def reconcile_child_meta(r, t, pool, revision, *, wait_for_display_title):
     try:
         return child_meta(r, t, pool, revision)
     except urllib.error.HTTPError as error:
-        if error.code != 404:
+        if error.code != 404 or (error.headers or {}).get("Retry-After") is not None:
             raise
         # Either the run record or its attempt-jobs metadata can index late.
         resource = ("attempt jobs" if urlsplit(error.geturl() or "").path.endswith("/attempts/1/jobs")
@@ -536,14 +556,14 @@ def observe(r, t, pool, *, cache=None):
     site, scale_set = t.get("site"), t.get("scale_set")
     get = api if cache is None else partial(api, cache=cache)
     try:
-        data, _ = get(f"/actions/runs/{r}/attempts/1/jobs?per_page=100")
+        data, _ = get(f"/actions/runs/{r}/attempts/1/jobs?per_page={WORKER_JOBS_PER_PAGE}")
     except urllib.error.HTTPError as error:
         # A missing observation cannot establish that the runner is unassigned.
         if (scale_set is not None and (error.code in (404, 408) or 500 <= error.code <= 599)
                 and not (error.headers or {}).get("Retry-After")):
             error.close()
             return None
-        if error.code != 404:
+        if error.code != 404 or (error.headers or {}).get("Retry-After") is not None:
             raise
         error.close()
         raise WorkerIdentityPending("worker attempt jobs lookup returned HTTP 404") from error
@@ -551,9 +571,8 @@ def observe(r, t, pool, *, cache=None):
         if scale_set is not None:
             return None
         raise
-    check(len(data["jobs"]) == data["total_count"], "incomplete jobs response")
     target = []
-    for j in data["jobs"]:
+    for j in worker_jobs(data):
         check(j["run_id"] == r and j["run_attempt"] == 1, "wrong job identity")
         if j["name"].split(" / ")[-1] == f"Coverage reservation {pool.upper()} group {t['group']}":
             if not j.get("labels"):
@@ -595,7 +614,8 @@ def find_dispatched_worker(t, pool, recent):
                 if identity_title(candidate["id"], candidate) == title(t, pool):
                     ids.append(candidate["id"])
             except urllib.error.HTTPError as error:
-                if error.code not in (404, 408) and not 500 <= error.code <= 599:
+                if ((error.headers or {}).get("Retry-After") is not None
+                        or (error.code not in (404, 408) and not 500 <= error.code <= 599)):
                     raise
                 # This candidate may be another parent's worker. Only
                 # an exact ticket match can move discovery forward.
@@ -694,6 +714,7 @@ def dispatch(t, pick_label, revision, deadline, *, remember):
         if not throttled:
             rate_backoff = 0
             polls += 1
+            delay = metadata_poll_delay(delay, polls, indexing_deadline - time.monotonic())
         if polls == DISPATCH_METADATA_POLLS or time.monotonic() + delay >= indexing_deadline:
             break
         time.sleep(delay)
@@ -754,6 +775,7 @@ def read_worker(phase, read, *args, deadline, retry_pending=True):
     ordinary_deadline = None
     backoff = 0
     rate_backoff = 0
+    attempts = 0
     while True:
         if time.monotonic() >= deadline:
             raise TimeoutError(f"{phase}: phase deadline exceeded")
@@ -771,9 +793,10 @@ def read_worker(phase, read, *args, deadline, retry_pending=True):
                     print(f"{phase}: metadata temporarily unavailable; retrying read", flush=True)
                     ordinary_deadline = now + WORKER_READ_RECOVERY_SECONDS
                 retry_until = min(retry_until, ordinary_deadline)
-                # Indexing lag gets steady polls within the ordinary read budget.
+                attempts += 1
                 if isinstance(error, WorkerIdentityPending) or (
                         isinstance(error, urllib.error.HTTPError) and error.code == 404):
+                    delay = metadata_poll_delay(delay, attempts, retry_until - now)
                     backoff = 0
                 else:
                     delay = max(backoff, delay)
@@ -1086,7 +1109,7 @@ def metadata_read_retry(error):
             if hint is not None:
                 return hint, True
             if error.code == 404:
-                return PARENT_POLL_SECONDS, False
+                return retry_hint(error, error.headers or {}, rate_limited=False) or PARENT_POLL_SECONDS, False
             return parent_retry_delay(error), False
         finally:
             error.close()
@@ -1190,6 +1213,7 @@ def _wait_for_grant(t, r, pool, window):
     deadline = window.deadline
     identify = partial(reconcile_child_meta, r, t, pool, t["revision"], wait_for_display_title=True)
     verified = False
+    identity_attempts = 0
     next_liveness_check = 0
     while time.monotonic() < deadline:
         # The grant may arrive between liveness checks. Final admission
@@ -1205,7 +1229,7 @@ def _wait_for_grant(t, r, pool, window):
                 read_worker(f"worker {r} identity", required_admission_read, identify,
                             deadline=deadline, retry_pending=False)
             except WorkerIdentityPending:
-                pass
+                identity_attempts += 1
             else:
                 verified = True
                 parent_meta(t)
@@ -1218,7 +1242,9 @@ def _wait_for_grant(t, r, pool, window):
         now = time.monotonic()
         if now >= deadline:
             break
-        interval = GRANT_POLL_SECONDS if verified else WORKER_METADATA_POLL_SECONDS
+        interval = (GRANT_POLL_SECONDS if verified else metadata_poll_delay(
+            WORKER_METADATA_POLL_SECONDS, identity_attempts, deadline - now))
+        cooldown = False
         if check_liveness:
             delay, cooldown = check_grant_selector(t)
             if cooldown:
@@ -1228,6 +1254,8 @@ def _wait_for_grant(t, r, pool, window):
                 window.backoff = 0
             now = time.monotonic()
             next_liveness_check = now + min(max(delay, GRANT_SELECTOR_POLL_SECONDS), deadline - now)
+        if not cooldown:
+            interval = min(interval, max(0, next_liveness_check - time.monotonic()))
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(interval, remaining))
