@@ -56,7 +56,7 @@ WORKER_METADATA_POLL_SECONDS = 5
 DISPATCH_DISCOVERY_PAGE_SIZE = 100
 # Never evict an unexpired server cooldown. Bound retained candidates by the
 # number of entries in the normal, bounded discovery polls instead.
-MAX_CANDIDATE_COOLDOWNS = DISPATCH_METADATA_POLLS * DISPATCH_DISCOVERY_PAGE_SIZE
+MAX_DISCOVERY_RECORDS = DISPATCH_METADATA_POLLS * DISPATCH_DISCOVERY_PAGE_SIZE
 WORKER_JOBS_PER_PAGE = 100
 # One deadline for both identity and grant, inside the workflow's 20-minute step.
 WORKER_ADMISSION_SECONDS = 19 * 60
@@ -457,6 +457,16 @@ def confirmed_rate_limit_hint(error):
     return None
 
 
+def preserve_api_cooldown(minimum):
+    # Cleanup runs in another Actions step on this same worker reservation.
+    if env := os.environ.get("GITHUB_ENV"):
+        retry_at = max(time.time() + minimum, float(os.environ.get("COVERAGE_API_RETRY_AT", 0)))
+        with open(env, "a") as output:
+            print(f"COVERAGE_API_RETRY_AT={retry_at}", file=output)
+        # Later reads in this step must not shorten an earlier server deadline.
+        os.environ["COVERAGE_API_RETRY_AT"] = str(retry_at)
+
+
 def rate_limit_pause(hint, previous, *, remaining):
     initial = min(hint, RATE_LIMIT_INITIAL_BACKOFF_SECONDS) if hint else RATE_LIMIT_FALLBACK_SECONDS
     backoff = min(RATE_LIMIT_MAX_BACKOFF_SECONDS, max(initial, previous * 2))
@@ -466,11 +476,8 @@ def rate_limit_pause(hint, previous, *, remaining):
     # shortening GitHub's cooldown (or the no-hint fallback).
     if minimum < remaining <= delay:
         delay = max(minimum, remaining / 2)
-    # Cleanup runs in a separate Actions step. Preserve the server's minimum
-    # cooldown, not this reader's longer client backoff.
-    if env := os.environ.get("GITHUB_ENV"):
-        with open(env, "a") as output:
-            print(f"COVERAGE_API_RETRY_AT={time.time() + minimum}", file=output)
+    # Preserve the server's minimum cooldown, not this reader's longer backoff.
+    preserve_api_cooldown(minimum)
     # A server-directed wait longer than our cap already spans a full cooldown.
     return delay, 0 if hint and hint > RATE_LIMIT_MAX_BACKOFF_SECONDS else backoff
 
@@ -482,6 +489,18 @@ def admission_cooldown(window, hint):
             "GitHub cooldown exceeds the remaining admission budget; no PR code executed")
     print(f"GitHub admission metadata is cooling down for {delay:.0f}s", flush=True)
     time.sleep(delay)
+
+
+def wait_for_worker_cooldown(t, delay, deadline):
+    """Honor this worker's cooldown while checking the independent parent."""
+    ready_at = time.monotonic() + delay
+    while True:
+        remaining = ready_at - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(remaining, GRANT_SELECTOR_POLL_SECONDS))
+        if time.monotonic() < ready_at:
+            parent_meta(t, deadline=deadline)
 
 
 def required_admission_read(read, *args, **kwargs):
@@ -753,15 +772,11 @@ def find_dispatched_worker(t, pool, recent, scan):
     candidates = scan["candidates"]
     candidate_retry_until, identities = scan["retry_until"], scan["identities"]
     deferred = scan["deferred"]
-    present = {candidate.get("id") for candidate in candidates}
     for candidate_id, retry_at in tuple(candidate_retry_until.items()):
         if retry_at <= now:
             del candidate_retry_until[candidate_id]
     # A temporarily absent run may reappear before its cooldown expires.
     next_candidate = min(candidate_retry_until.values(), default=None)
-    for candidate_id in tuple(identities):
-        if candidate_id not in present:
-            del identities[candidate_id]
     for candidate in candidates:
         admission_remaining()
         display = candidate.get("display_title")
@@ -781,7 +796,9 @@ def find_dispatched_worker(t, pool, recent, scan):
                 if canonical is None:
                     canonical = identity_title(candidate_id, candidate)
                     # A completed skipped identity marker is immutable for
-                    # this attempt. Reuse it only during this dispatch.
+                    # this attempt, even if the run disappears from a page.
+                    check(len(identities) < MAX_DISCOVERY_RECORDS,
+                          "too many verified candidate identities; no worker granted")
                     identities[candidate_id] = canonical
                     scan["consecutive_5xx"] = 0
                 if canonical == title(t, pool):
@@ -803,7 +820,7 @@ def find_dispatched_worker(t, pool, recent, scan):
                 deferred.add(candidate_id)
                 if delay is not None:
                     check(candidate_id in candidate_retry_until or
-                          len(candidate_retry_until) < MAX_CANDIDATE_COOLDOWNS,
+                          len(candidate_retry_until) < MAX_DISCOVERY_RECORDS,
                           "too many active candidate cooldowns; no worker granted")
                     retry_at = time.monotonic() + delay
                     candidate_retry_until[candidate_id] = retry_at
@@ -896,6 +913,7 @@ def dispatch(t, pick_label, revision, deadline, *, remember):
         next_candidate = None
         latest_retry_at = None
         probe_delay = None
+        worker_cooldown = False
         previously_known, previously_deferred = len(scan["identities"]), len(scan["deferred"])
         undiscovered = r is None
         try:
@@ -907,6 +925,7 @@ def dispatch(t, pick_label, revision, deadline, *, remember):
                         scan["retry_until"].clear()
                         scan["identities"].clear()
                         polls = 0  # Identity revalidation has its own retry attempts.
+                        cooldown_credit = 0
                     elif next_candidate is not None:
                         pending = "worker candidate identity is not indexed"
                         # Credit the longest outstanding server cooldown once.
@@ -914,7 +933,10 @@ def dispatch(t, pick_label, revision, deadline, *, remember):
                         latest_retry_at = max((at for at in scan["retry_until"].values() if at < deadline),
                                                default=None)
                         if latest_retry_at is not None:
-                            credit = max(0, latest_retry_at - time.monotonic())
+                            # The ID is unknown: no single unrelated candidate
+                            # can add more than one indexing window of waiting.
+                            credit = min(max(0, latest_retry_at - time.monotonic()),
+                                         DISPATCH_METADATA_POLLS * WORKER_METADATA_POLL_SECONDS)
                             if credit > cooldown_credit:
                                 indexing_deadline = min(deadline, indexing_deadline + credit - cooldown_credit)
                                 cooldown_credit = credit
@@ -954,6 +976,17 @@ def dispatch(t, pick_label, revision, deadline, *, remember):
                 indexing_deadline = min(deadline, indexing_deadline + delay)
                 print(f"GitHub throttled dispatch metadata; retrying in {delay:.0f}s", flush=True)
             else:
+                if (r is not None and isinstance(error, urllib.error.HTTPError)
+                        and (error.headers or {}).get("Retry-After") is not None):
+                    # This is a cooldown for the known worker, not a global
+                    # throttle. The next cleanup step must still respect it.
+                    preserve_api_cooldown(delay)
+                    worker_cooldown = True
+                    credit = min(delay, WORKER_ADMISSION_SECONDS -
+                                 DISPATCH_METADATA_POLLS * WORKER_METADATA_POLL_SECONDS)
+                    if credit > cooldown_credit:
+                        indexing_deadline = min(deadline, indexing_deadline + credit - cooldown_credit)
+                        cooldown_credit = credit
                 if isinstance(error, WorkerIdentityPending):
                     pending = str(error)
                 elif isinstance(error, urllib.error.HTTPError):
@@ -972,7 +1005,12 @@ def dispatch(t, pick_label, revision, deadline, *, remember):
                     delay = min(delay, max(WORKER_METADATA_POLL_SECONDS, latest_retry_at - time.monotonic()))
         if time.monotonic() + delay >= indexing_deadline:
             break
-        time.sleep(delay)
+        if worker_cooldown:
+            ready_at = time.monotonic() + delay
+            wait_for_worker_cooldown(t, delay, deadline)
+            indexing_deadline = min(deadline, indexing_deadline + max(0, time.monotonic() - ready_at))
+        else:
+            time.sleep(delay)
         if time.monotonic() >= indexing_deadline:
             break
         before_parent = time.monotonic()
