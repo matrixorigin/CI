@@ -300,6 +300,11 @@ def selector_active(t, *, reject_stopped=False):
         reject_stopped_selector(t, selector)
     if selector is None:
         return False
+    # Diagnostic lookup includes skipped grants to detect failed selectors.
+    # They still cannot prove that a selector is active for authorization.
+    if reject_stopped and not any(step["name"] == GRANT_STEP and step.get("conclusion") in (None, "success")
+                                  for step in selector["steps"]):
+        return False
     waits = [step for step in selector["steps"] if step["name"] == WAIT_STEP]
     return (selector["status"] == "in_progress"
             and selector["conclusion"] is None

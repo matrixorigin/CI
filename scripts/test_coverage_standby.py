@@ -154,6 +154,19 @@ class ParentAdmission(unittest.TestCase):
             self.assertEqual(read.call_count, 3)
             sleep.assert_called_once_with(s.PARENT_POLL_SECONDS)
 
+    def test_final_authorization_never_accepts_a_skipped_grant_step(self):
+        selector = self.selector(steps=[
+            {'name': s.GRANT_STEP, 'status': 'completed', 'conclusion': 'skipped'},
+            {'name': s.WAIT_STEP, 'status': 'pending', 'conclusion': None},
+            {'name': s.REVOKE_STEP, 'status': 'pending', 'conclusion': None},
+        ])
+        with patch.object(s, 'PARENT_POLLS', 2), patch.object(s, 'run', return_value=self.p), \
+             patch.object(s, 'one', return_value={'jobs': [selector]}), patch.object(s.time, 'sleep') as sleep, \
+             s.admission_window(ticket=self.t):
+            with self.assertRaisesRegex(ValueError, 'still not active'):
+                s.parent_meta(self.t, require_selector=True)
+        sleep.assert_called_once_with(s.PARENT_POLL_SECONDS)
+
     def test_parent_metadata_errors_retry_only_when_transient(self):
         def http(code, headers=None):
             return urllib.error.HTTPError('https://api.github.com', code, 'injected', headers, None)
