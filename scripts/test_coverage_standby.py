@@ -1035,6 +1035,79 @@ class ParentAdmission(unittest.TestCase):
             self.assertLessEqual(now, 150)
             self.assertEqual(reads[-1], ('identity', now))
 
+    def test_final_authorization_makes_progress_with_a_narrow_quota(self):
+        # A full selector lookup and the following parent read must fit into
+        # one quota window. The initial parent read need not be repeated.
+        for pages in (1, 2):
+            for stopped in (None, 'parent', 'selector', 'rerun'):
+                now, counts, reads = 0, {}, []
+                others = [self.selector(group=1, id=i) for i in range(100)]
+
+                def request(phase):
+                    period = int(now // 5)
+                    counts[period] = counts.get(period, 0) + 1
+                    limited = counts[period] > pages + 1
+                    reads.append((now, phase, limited))
+                    if limited:
+                        raise urllib.error.HTTPError('/actions', 429, 'limited', {'Retry-After': '5'}, None)
+
+                def parent(_):
+                    request('parent')
+                    if stopped == 'rerun' and now >= 5:
+                        return dict(self.p, run_attempt=2)
+                    return (dict(self.p, status='completed', conclusion='cancelled')
+                            if stopped == 'parent' and now >= 5 else self.p)
+
+                def one(path):
+                    request('selector')
+                    selector = (self.selector(status='completed', conclusion='cancelled')
+                                if stopped == 'selector' and now >= 5 else self.selector())
+                    return {'jobs': others if pages == 2 and path.endswith('page=1') else [selector]}
+
+                def sleep(seconds):
+                    nonlocal now
+                    now += seconds
+
+                with self.subTest(pages=pages, stopped=stopped), \
+                     patch.object(s, 'run', side_effect=parent), patch.object(s, 'one', side_effect=one), \
+                     patch.object(s.time, 'monotonic', side_effect=lambda: now), \
+                     patch.object(s.time, 'sleep', side_effect=sleep), s.admission_window(deadline=400, ticket=self.t):
+                    if stopped:
+                        with self.assertRaisesRegex(ValueError, 'parent ' if stopped == 'rerun' else f'{stopped} '):
+                            s.parent_meta(self.t, require_selector=True)
+                    else:
+                        self.assertEqual(s.parent_meta(self.t, require_selector=True), self.p)
+                        self.assertLess(now, 100)
+                        self.assertEqual(reads[-pages - 1:], [(now, 'selector', False)] * pages + [(now, 'parent', False)])
+
+    def test_final_authorization_fails_closed_if_a_fresh_pair_cannot_fit(self):
+        now, counts = 0, {}
+
+        def request():
+            period = int(now // 5)
+            counts[period] = counts.get(period, 0) + 1
+            if counts[period] > 1:
+                raise urllib.error.HTTPError('/actions', 429, 'limited', {'Retry-After': '5'}, None)
+
+        def parent(_):
+            request()
+            return self.p
+
+        def selector(*_args, **_kwargs):
+            request()
+            return self.selector()
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        with patch.object(s, 'run', side_effect=parent), patch.object(s, 'selector_job', side_effect=selector), \
+             patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep), \
+             s.admission_window(deadline=30, ticket=self.t):
+            with self.assertRaises(s.AdmissionDeadlineExceeded):
+                s.parent_meta(self.t, require_selector=True)
+        self.assertLessEqual(now, 30)
+
     def test_throttled_liveness_probe_does_not_starve_the_other_probe(self):
         for blocked, status in (('selector', 429), ('selector', 503), ('parent', 429),
                                 ('parent-after-selector', 429), ('selector-after-parent', 429)):
@@ -1358,6 +1431,156 @@ class ParentAdmission(unittest.TestCase):
                     expected.append((selector_path, 1137, 3))
                 self.assertEqual(late_reads, expected)
                 self.assertEqual(artifact_reads, [0, 1130])
+
+    def test_admission_deadline_interrupts_trickling_http_response(self):
+        # Exercise the real urllib read in an isolated client. The server keeps
+        # the connection active until the deadline closes it.
+        code = '''
+import os, signal, time, urllib.error, urllib.request
+from unittest.mock import patch
+from scripts import coverage_standby as s
+endpoint = os.environ['CI_TEST_ENDPOINT']
+s.API = endpoint
+previous_handler = signal.getsignal(signal.SIGALRM)
+try:
+    target = os.environ['CI_TEST_TARGET']
+    deadline = time.monotonic() + 0.8
+    if target == 'worker':
+        s.read_worker('worker', s.one, '/slow', deadline=deadline)
+    elif target.startswith('dispatch'):
+        with patch.object(s, 'parent_meta'):
+            s.dispatch({}, lambda _retry: (s.capacity.LABEL, time.monotonic() + 10), 'a' * 40,
+                       deadline, remember=lambda *_args: None)
+    else:
+        with s.admission_window(deadline=deadline):
+            if target == 'api':
+                s.find_dispatched_worker({}, 'cs', '2026-01-01T00:00:00Z', {})
+            elif target == 'error':
+                s.required_admission_read(s.one, '/slow')
+            else:
+                listing = {'artifacts': [{'id': 7, 'name': 'grant', 'expired': False, 'size_in_bytes': 1}]}
+                redirect = urllib.error.HTTPError('/artifacts/7/zip', 302, 'redirect',
+                                                  {'Location': 'https://example.invalid/signed'}, None)
+                open_local = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+                with patch.object(s, 'one', return_value=listing), patch.object(s, 'api', side_effect=redirect), \\
+                     patch.object(s.urllib.request, 'urlopen', side_effect=lambda _url, timeout: open_local(endpoint + '/signed', timeout=timeout)):
+                    s.artifact(42, 'grant', 'grant.json')
+except (s.AdmissionDeadlineExceeded, TimeoutError) as error:
+    assert isinstance(error, TimeoutError if target == 'worker' else s.AdmissionDeadlineExceeded)
+    assert signal.getsignal(signal.SIGALRM) == previous_handler
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+    print('deadline exceeded')
+else:
+    raise SystemExit('slow response unexpectedly completed')
+'''
+        for target in ('api', 'error', 'artifact', 'worker', 'dispatch-error', 'dispatch-response'):
+            with self.subTest(target=target):
+                started, stopped, disconnected = threading.Event(), threading.Event(), threading.Event()
+                requests = []
+
+                class Fixture(BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def do_GET(self):
+                        requests.append(self.command)
+                        self.send_response(403 if target in ('error', 'dispatch-error') else 200)
+                        self.send_header('Content-Length', '1000000')
+                        self.end_headers()
+                        started.set()
+                        try:
+                            while not stopped.wait(0.05):
+                                self.wfile.write(b' ')
+                                self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError):
+                            disconnected.set()
+
+                    do_POST = do_GET
+
+                server = ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
+                server.daemon_threads = True
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                env = dict(os.environ, ACTIONS_TOKEN='test-only', CI_TEST_TARGET=target,
+                           CI_TEST_ENDPOINT=f'http://127.0.0.1:{server.server_port}',
+                           NO_PROXY='127.0.0.1,localhost', no_proxy='127.0.0.1,localhost')
+                process = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, text=True, env=env)
+                try:
+                    self.assertTrue(started.wait(5), 'client did not reach the response body')
+                    output, error = process.communicate(timeout=4)
+                    self.assertEqual(process.returncode, 0, error)
+                    self.assertIn('deadline exceeded', output)
+                    self.assertTrue(disconnected.wait(3), 'deadline must release the connection')
+                    if target.startswith('dispatch'):
+                        self.assertEqual(requests, ['POST'], 'an ambiguous dispatch must not be repeated')
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
+                    stopped.set()
+                    server.shutdown()
+                    server.server_close()
+                    thread.join()
+
+    def test_http_deadline_does_not_overwrite_an_existing_timer(self):
+        code = '''
+import signal
+from scripts import coverage_standby as s
+def existing(_signum, _frame):
+    pass
+signal.signal(signal.SIGALRM, existing)
+signal.setitimer(signal.ITIMER_REAL, 30)
+try:
+    try:
+        with s.http_deadline():
+            raise AssertionError('an existing timer was overwritten')
+    except RuntimeError as error:
+        assert 'another SIGALRM timer is active' in str(error)
+    assert signal.getsignal(signal.SIGALRM) is existing
+    assert signal.getitimer(signal.ITIMER_REAL)[0] > 0
+finally:
+    signal.setitimer(signal.ITIMER_REAL, 0)
+'''
+        subprocess.run([sys.executable, '-c', code], check=True, timeout=5)
+
+    def test_nested_admission_window_restores_the_outer_deadline(self):
+        with patch.object(s.time, 'monotonic', return_value=10), s.admission_window(deadline=100, ticket=self.t) as outer:
+            outer.backoff = 7
+            with self.assertRaisesRegex(ValueError, 'expected'), s.admission_window(deadline=20) as inner:
+                self.assertIs(inner, outer)
+                self.assertEqual(s.admission_remaining(), 10)
+                raise ValueError('expected')
+            self.assertEqual(s.admission_remaining(), 90)
+            self.assertEqual(outer.backoff, 7)
+
+    def test_worker_read_cannot_sleep_past_an_outer_admission_deadline(self):
+        limited = urllib.error.HTTPError('/actions', 429, 'limited', {'Retry-After': '60'}, None)
+        with patch.object(s.time, 'monotonic', return_value=0), patch.object(s.time, 'sleep') as sleep, \
+             s.admission_window(deadline=10):
+            with self.assertRaisesRegex(s.WorkerReadThrottled, 'cooldown .* exceeds'):
+                s.read_worker('worker', Mock(side_effect=limited), deadline=100)
+        sleep.assert_not_called()
+
+    def test_worker_read_rejects_success_after_its_recovery_deadline(self):
+        now, attempts = 0, 0
+
+        def read():
+            nonlocal now, attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError('connection reset')
+            now = 91
+            return 'too late'
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        with patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+            with self.assertRaisesRegex(TimeoutError, 'worker: phase deadline exceeded'):
+                s.read_worker('worker', read, deadline=1000)
+        self.assertEqual(attempts, 2)
 
     def test_final_parent_validation_rechecks_selector_after_throttle(self):
         now = 0
@@ -2545,8 +2768,14 @@ class Progress(unittest.TestCase):
                 self.assertEqual([call.args for call in read.call_args_list], [(path,)] * (len(expected_sleep) + 1))
 
     def test_worker_read_rejects_response_after_handoff_deadline(self):
-        with patch.object(s.time, "monotonic", side_effect=[0, 11]), \
-             patch.object(s, "one", return_value={"status": "completed"}) as read, \
+        now = [0]
+
+        def response(_path):
+            now[0] = 11
+            return {"status": "completed"}
+
+        with patch.object(s.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(s, "one", side_effect=response) as read, \
              patch.object(s.time, "sleep") as sleep:
             with self.assertRaisesRegex(TimeoutError, "handoff: phase deadline exceeded"):
                 s.read_worker("handoff", s.one, "/runs/123", deadline=10)

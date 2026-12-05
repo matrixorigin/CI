@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import time
@@ -103,7 +104,13 @@ def admission_window(deadline=None, *, ticket=None):
     window = ADMISSION_WINDOW.get()
     if window is not None:
         check(ticket is None or ticket == window.ticket, "admission ticket changed")
-        yield window
+        previous_deadline = window.deadline
+        if deadline is not None:
+            window.deadline = min(previous_deadline, deadline)
+        try:
+            yield window
+        finally:
+            window.deadline = previous_deadline
         return
     if deadline is None:
         deadline = time.monotonic() + WORKER_ADMISSION_SECONDS
@@ -118,6 +125,30 @@ def admission_window(deadline=None, *, ticket=None):
 def admission_remaining():
     window = ADMISSION_WINDOW.get()
     return window.remaining() if window is not None else float("inf")
+
+
+@contextmanager
+def http_deadline():
+    """Bound the whole synchronous HTTP operation, including a streaming body."""
+    remaining = admission_remaining()
+    timeout = min(30, remaining)
+    # These helpers run in single-threaded Linux CLI steps. A socket timeout
+    # only bounds idle reads, so use one scoped process timer for the full I/O.
+    if any(signal.getitimer(signal.ITIMER_REAL)):
+        raise RuntimeError("cannot use the HTTP deadline while another SIGALRM timer is active")
+
+    def expired(_signum, _frame):
+        if remaining <= 30:
+            raise AdmissionDeadlineExceeded("admission deadline exceeded; no PR code executed")
+        raise TimeoutError("GitHub HTTP request timed out")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, timeout)
+        yield timeout
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -136,26 +167,27 @@ def api(path, data=None, *, cache=None):
         headers["If-None-Match"] = cached[0]
     req = urllib.request.Request(API + path, headers=headers,
         data=None if data is None else json.dumps(data).encode())
-    try:
-        response = urllib.request.build_opener(NoRedirect()).open(req, timeout=min(30, admission_remaining()))
-    except urllib.error.HTTPError as error:
-        if error.code != 304 or cached is None:
-            raise
-        with error:
+    with http_deadline() as timeout:
+        try:
+            response = urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout)
+        except urllib.error.HTTPError as error:
+            if error.code != 304 or cached is None:
+                raise
+            with error:
+                admission_remaining()
+                return cached[1], parsedate_to_datetime(error.headers["Date"]).timestamp()
+        with response as res:
             admission_remaining()
-            return cached[1], parsedate_to_datetime(error.headers["Date"]).timestamp()
-    with response as res:
-        admission_remaining()
-        raw = res.read()
-        admission_remaining()
-        payload = json.loads(raw) if raw else {}
-        if cache is not None:
-            etag = res.headers.get("ETag")
-            if etag:
-                cache[path] = (etag, payload)
-            else:
-                cache.pop(path, None)
-        return payload, parsedate_to_datetime(res.headers["Date"]).timestamp()
+            raw = res.read()
+            admission_remaining()
+            payload = json.loads(raw) if raw else {}
+            if cache is not None:
+                etag = res.headers.get("ETag")
+                if etag:
+                    cache[path] = (etag, payload)
+                else:
+                    cache.pop(path, None)
+            return payload, parsedate_to_datetime(res.headers["Date"]).timestamp()
 
 
 def one(path):
@@ -404,8 +436,11 @@ def confirmed_rate_limit_hint(error):
         # Only use the documented error message, never log the response body.
         admission_remaining()
         try:
-            raw = error.read(4097)
+            with http_deadline():
+                raw = error.read(4097)
             payload = json.loads(raw) if len(raw) <= 4096 else None
+        except TimeoutError:
+            raise
         except (OSError, ValueError):
             return None
         admission_remaining()
@@ -454,7 +489,11 @@ def required_admission_read(read, *args, **kwargs):
         try:
             result = read(*args, **kwargs)
         except urllib.error.HTTPError as error:
-            hint = confirmed_rate_limit_hint(error)
+            try:
+                hint = confirmed_rate_limit_hint(error)
+            except BaseException:
+                error.close()
+                raise
             if hint is None:
                 raise
             error.close()
@@ -488,12 +527,23 @@ def required_admission_read(read, *args, **kwargs):
 
 def parent_meta(t, require_selector=False, *, deadline=None):
     """Validate the identity and liveness of the parent attempt."""
-    # A throttle can interrupt the parent re-read after selector validation.
-    # Retry the whole check so a stale selector cannot authorize checkout.
     if deadline is None:
-        return required_admission_read(_parent_meta, t, require_selector)
+        return _parent_meta(t, require_selector)
     with admission_window(deadline):
-        return required_admission_read(_parent_meta, t, require_selector)
+        return _parent_meta(t, require_selector)
+
+
+def active_selector_parent(t):
+    """Keep selector and final parent validation together across retries."""
+    window = ADMISSION_WINDOW.get()
+    if not selector_active(t, reject_stopped=window is not None and window.ticket == t):
+        return None
+    p = run(t["parent"])
+    parent_identity(t, p)
+    check("conclusion" in p and p["conclusion"] is None
+          and p.get("status") in ("in_progress", "queued", "pending", "requested", "waiting"),
+          f"parent {t['parent']} not active after selector check")
+    return p
 
 
 def _parent_meta(t, require_selector):
@@ -504,7 +554,7 @@ def _parent_meta(t, require_selector):
         error = None
         delay = PARENT_POLL_SECONDS
         try:
-            p = run(t["parent"])
+            p = required_admission_read(run, t["parent"])
             parent_identity(t, p)
             status, conclusion = p.get("status"), p.get("conclusion")
             check("conclusion" in p and conclusion is None,
@@ -516,13 +566,8 @@ def _parent_meta(t, require_selector):
             # GitHub can report a queued run while one of its jobs is executing.
             # The selector stays active until its worker finishes, so it proves
             # that this group is still live without trusting another group's job.
-            window = ADMISSION_WINDOW.get()
-            if selector_active(t, reject_stopped=window is not None and window.ticket == t):
-                p = run(t["parent"])
-                parent_identity(t, p)
-                check("conclusion" in p and p["conclusion"] is None
-                      and p.get("status") in ("in_progress", "queued", "pending", "requested", "waiting"),
-                      f"parent {t['parent']} not active after selector check")
+            p = required_admission_read(active_selector_parent, t)
+            if p is not None:
                 return p
         except OSError as exc:
             if (ADMISSION_WINDOW.get() is not None and isinstance(exc, urllib.error.HTTPError)
@@ -765,15 +810,16 @@ def dispatch(t, pick_label, revision, deadline, *, remember):
         payload = {"ref": WORKER_REF, "return_run_details": True,
                    "inputs": {"ticket": json.dumps(t, separators=(",", ":")), "pool": pool}}
         try:
-            body, dispatched_at = api(f"/actions/workflows/{WORKER}/dispatches", payload)
+            with admission_window(deadline):
+                body, dispatched_at = api(f"/actions/workflows/{WORKER}/dispatches", payload)
             queued_at = time.monotonic()
             break
         except urllib.error.HTTPError as error:
             # Only a confirmed throttle proves the POST was rejected.
-            hint = confirmed_rate_limit_hint(error)
-            if hint is None:
-                raise
-            error.close()
+            with error, admission_window(deadline):
+                hint = confirmed_rate_limit_hint(error)
+                if hint is None:
+                    raise
             delay, backoff = rate_limit_pause(hint, backoff or 0, remaining=deadline - time.monotonic())
             if time.monotonic() + delay >= deadline:
                 raise WorkerReadThrottled("dispatch cooldown exceeds the remaining selection budget") from error
@@ -892,6 +938,14 @@ def reserve(t, pick_label, deadline):
 
 def read_worker(phase, read, *args, deadline):
     """Honor GitHub cooldowns up to the caller's deadline and limit ordinary retries."""
+    try:
+        with admission_window(deadline) as window:
+            return _read_worker(phase, read, *args, deadline=window.deadline)
+    except AdmissionDeadlineExceeded:
+        raise TimeoutError(f"{phase}: phase deadline exceeded") from None
+
+
+def _read_worker(phase, read, *args, deadline):
     ordinary_deadline = None
     backoff = 0
     rate_backoff = 0
@@ -900,9 +954,13 @@ def read_worker(phase, read, *args, deadline):
         if time.monotonic() >= deadline:
             raise TimeoutError(f"{phase}: phase deadline exceeded")
         try:
-            result = read(*args)
+            with admission_window(ordinary_deadline):
+                admission_remaining()
+                result = read(*args)
+                admission_remaining()
         except (OSError, WorkerIdentityPending) as error:
-            delay, rate_limited = metadata_read_retry(error)
+            with admission_window(ordinary_deadline):
+                delay, rate_limited = metadata_read_retry(error)
             now = time.monotonic()
             retry_until = deadline
             if rate_limited:
@@ -1205,10 +1263,11 @@ def artifact(parent, name, filename):
         raise ValueError("unexpected artifact response")
     check(urlsplit(url).scheme == "https", "unsafe download")
     # Fresh request with NO authorization header; do not print the signed URL.
-    with urllib.request.urlopen(url, timeout=min(30, admission_remaining())) as res:
-        admission_remaining()
-        raw = res.read(65537)
-        admission_remaining()
+    with http_deadline() as timeout:
+        with urllib.request.urlopen(url, timeout=timeout) as res:
+            admission_remaining()
+            raw = res.read(65537)
+            admission_remaining()
     check(len(raw) <= 65536, "control artifact too large")
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         check(z.namelist() == [filename] and z.getinfo(filename).file_size <= 32768,
