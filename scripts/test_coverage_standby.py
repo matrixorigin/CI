@@ -174,6 +174,8 @@ class ParentAdmission(unittest.TestCase):
                  (http(429, {'Retry-After':'7'}), 7), (http(429), 60),
                  (http(429, {'Retry-After':'Thu, 01 Jan 1970 00:16:47 GMT'}), 7),
                  (http(403, {'X-RateLimit-Remaining':'0', 'X-RateLimit-Reset':'1007'}), 7),
+                 (http(429, {'Retry-After':'5', 'X-RateLimit-Remaining':'0', 'X-RateLimit-Reset':'1040'}), 40),
+                 (http(503, {'Retry-After':'40', 'X-RateLimit-Remaining':'0', 'X-RateLimit-Reset':'1005'}), 40),
                  (http(403, {'X-RateLimit-Remaining':'0', 'X-RateLimit-Reset':'invalid'}), None),
                  (http(503, {'Retry-After':'7'}), 7), (http(429, {'Retry-After':'300'}), None),
                  (http(429, {'Retry-After':'invalid'}), None))
@@ -190,6 +192,27 @@ class ParentAdmission(unittest.TestCase):
                         s.parent_meta(self.t, require_selector=True)
                     jobs.assert_called_once()
                     sleep.assert_not_called()
+
+    def test_exhausted_quota_does_not_retry_invalid_or_unauthorized_requests(self):
+        for code in (400, 401):
+            now = 0
+
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            def read():
+                raise urllib.error.HTTPError('/actions', code, 'permanent',
+                    {'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': '1040'}, None)
+
+            with self.subTest(code=code), patch.object(s.time, 'time', side_effect=lambda: 1000 + now), \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep), \
+                 s.admission_window(deadline=100):
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    s.required_admission_read(read)
+                self.assertEqual(raised.exception.code, code)
+                raised.exception.close()
+            self.assertEqual(now, 0)
 
     def test_persistent_parent_metadata_error_stops_at_poll_bound(self):
         error = urllib.error.HTTPError('https://api.github.com', 503, 'unavailable', None, None)
@@ -922,6 +945,106 @@ class ParentAdmission(unittest.TestCase):
         self.assertEqual(requests, [('identity', 0), ('selector', 60)])
         artifact.assert_not_called()
 
+    def test_secondary_limit_rechecks_liveness_when_it_stops_after_first_probe(self):
+        for stopped, stopped_at, expected_time in (
+                ('selector', 61, 420), ('selector', 421, 900),
+                ('parent', 61, 420), ('parent', 421, 900)):
+            now, selector_reads, parent_reads = 0, [], []
+
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            def identity(*_, **__):
+                raise urllib.error.HTTPError('/actions/runs/51', 403, 'limited', {},
+                    BytesIO(b'{"message":"You have exceeded a secondary rate limit."}'))
+
+            def parent(_):
+                parent_reads.append(now)
+                return (dict(self.p, status='completed', conclusion='cancelled')
+                        if stopped == 'parent' and now >= stopped_at else self.p)
+
+            def selector(*_, **__):
+                selector_reads.append(now)
+                return (self.selector(status='completed', conclusion='failure')
+                        if stopped == 'selector' and now >= stopped_at else self.selector())
+
+            with self.subTest(stopped=stopped, stopped_at=stopped_at), \
+                 patch.object(s, 'run', side_effect=parent), patch.object(s, 'reconcile_child_meta', side_effect=identity), \
+                 patch.object(s, 'selector_job', side_effect=selector), patch.object(s, 'admission_artifact') as grant, \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+                with self.assertRaisesRegex(ValueError, f'{stopped} .*no PR code executed'):
+                    s.wait_for_grant(self.t, 51, 'cs')
+            self.assertEqual(now, expected_time)
+            self.assertEqual(selector_reads[:2], [60, 420])
+            self.assertIn(60, parent_reads)
+            grant.assert_not_called()
+
+    def test_liveness_checks_do_not_starve_recovering_required_read(self):
+        for quota in (1, 2):
+            now, reads = 0, []
+
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            def request(phase):
+                reads.append((phase, now))
+                used = sum(1 for _, at in reads if at == now)
+                if phase == 'identity' and now == 0 or used > quota:
+                    raise urllib.error.HTTPError('/actions', 429, 'limited', {'Retry-After': '5'}, None)
+
+            def identity(*_, **__):
+                request('identity')
+
+            def selector(*_, **__):
+                request('selector')
+                return self.selector()
+
+            def parent(_):
+                request('parent')
+                return self.p
+
+            with self.subTest(quota=quota), patch.object(s, 'parent_meta'), \
+                 patch.object(s, 'reconcile_child_meta', side_effect=identity), patch.object(s, 'run', side_effect=parent), \
+                 patch.object(s, 'selector_job', side_effect=selector), patch.object(s, 'admission_artifact', return_value=self.grant), \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+                s.wait_for_grant(self.t, 51, 'cs')
+            self.assertEqual(now, 10)
+            self.assertEqual(reads[-1], ('identity', 10))
+
+    def test_endpoint_throttle_limits_liveness_poll_frequency(self):
+        for limit, stopped_at, expected in ((130, None, [5, 35, 65, 95, 125]),
+                                             (119, 96, [5, 35, 65, 95, 115])):
+            now, selectors, parents = 0, [], []
+
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            def identity(*_, **__):
+                raise urllib.error.HTTPError('/actions/runs/51', 429, 'limited', {'Retry-After': '5'}, None)
+
+            def selector(*_, **__):
+                selectors.append(now)
+                return (self.selector(status='completed', conclusion='failure')
+                        if stopped_at is not None and now >= stopped_at else self.selector())
+
+            def parent(_):
+                parents.append(now)
+                return self.p
+
+            with self.subTest(limit=limit), patch.object(s, 'WORKER_ADMISSION_SECONDS', limit), \
+                 patch.object(s, 'run', side_effect=parent), patch.object(s, 'reconcile_child_meta', side_effect=identity), \
+                 patch.object(s, 'selector_job', side_effect=selector), patch.object(s, 'admission_artifact') as grant, \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+                failure = s.AdmissionDeadlineExceeded if stopped_at is None else ValueError
+                with self.assertRaisesRegex(failure, 'no PR code executed'):
+                    s.wait_for_grant(self.t, 51, 'cs')
+            self.assertEqual(selectors, expected)
+            self.assertEqual(parents, [0, *(selectors if stopped_at is None else selectors[:-1])])
+            grant.assert_not_called()
+
     def test_parent_probe_requires_the_right_run_and_never_rejects_a_stale_attempt(self):
         for parent in (dict(self.p, run_attempt=2, head_sha='c'*40),
                        dict(self.p, run_attempt=0, status='completed', conclusion='failure'),
@@ -1045,7 +1168,9 @@ class ParentAdmission(unittest.TestCase):
                 else:
                     s.admit()
                     self.assertEqual(now, 240)
-                    self.assertEqual(parent_reads, [0, 0, 60, 180, 240, 240])
+                    self.assertEqual(parent_reads[:3], [0, 0, 60])
+                    self.assertIn(180, parent_reads)
+                    self.assertEqual(parent_reads[-1], 240)
                     self.assertEqual(selector_reads, [0, 180, 240, 240])
                     self.assertEqual(sleeps, [60, 120, 60])
 
@@ -2864,27 +2989,155 @@ class ShortWorkerTitle(unittest.TestCase):
         self.assertEqual(len(jobs_read), 3)
         sleep.assert_called_once_with(5)
 
-    def test_204_discovery_honors_retry_after_on_an_unindexed_candidate(self):
+    def test_204_unindexed_candidate_does_not_block_other_workers(self):
         other = dict(self.meta, id=52)
-        for code in (404, 503):
+        for code, hint, persistent in ((404, '40', False), (404, '40', True),
+                                       (404, 'invalid', True), (503, '40', False)):
             requests = []
+            self.remember.reset_mock()
 
             def one(path):
                 requests.append(path)
                 if '/actions/workflows/' in path:
                     return {'workflow_runs': [other, self.meta]}
                 if '/52/' in path:
-                    if requests.count(path) == 1:
-                        raise urllib.error.HTTPError(path, code, 'unavailable', {'Retry-After': '40'}, None)
+                    if persistent or requests.count(path) == 1:
+                        raise urllib.error.HTTPError(path, code, 'unavailable', {'Retry-After': hint}, None)
                     return {'total_count': 0, 'jobs': []}
                 return {'total_count': 1, 'jobs': [self.marker]}
 
-            with self.subTest(code=code), patch.object(s, 'parent_meta'), \
+            with self.subTest(code=code, hint=hint, persistent=persistent), patch.object(s, 'parent_meta'), \
                  patch.object(s, 'api', return_value=({}, 0)) as post, patch.object(s, 'one', side_effect=one), \
                  patch.object(s, 'run', return_value=self.meta), patch.object(s.time, 'sleep') as sleep:
                 self.assertEqual(self.dispatch(), (51, 'cs', self.first_observation, ANY))
             post.assert_called_once()
-            sleep.assert_called_once_with(40)
+            self.remember.assert_called_once_with(51, 'cs')
+            if code == 404:
+                sleep.assert_not_called()
+                self.assertEqual(sum('/52/' in path for path in requests), 1)
+            else:
+                sleep.assert_called_once_with(40)
+
+    def test_204_keeps_candidate_cooldown_through_a_global_throttle(self):
+        others = [dict(self.meta, id=52), dict(self.meta, id=53)]
+        now, reads = 0, []
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def one(path):
+            reads.append((now, path))
+            if '/actions/workflows/' in path:
+                return {'workflow_runs': others + [self.meta]}
+            if '/52/' in path:
+                raise urllib.error.HTTPError(path, 404, 'unavailable', {'Retry-After': '40'}, None)
+            if '/53/' in path:
+                if now == 0:
+                    raise urllib.error.HTTPError(path, 429, 'limited', {'Retry-After': '5'}, None)
+                return {'total_count': 0, 'jobs': []}
+            return {'total_count': 1, 'jobs': [self.marker]}
+
+        with patch.object(s, 'parent_meta'), patch.object(s, 'api', return_value=({}, 0)) as post, \
+             patch.object(s, 'one', side_effect=one), patch.object(s, 'run', return_value=self.meta), \
+             patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+            self.assertEqual(self.dispatch(), (51, 'cs', self.first_observation, ANY))
+        self.assertEqual([at for at, path in reads if '/52/' in path], [0])
+        self.assertEqual([at for at, path in reads if '/53/' in path], [0, 5])
+        self.assertEqual(now, 5)
+        post.assert_called_once()
+
+    def test_204_treats_exhausted_quota_on_a_404_as_global(self):
+        other = dict(self.meta, id=52)
+        for headers, delay in (({'Retry-After': '40', 'X-RateLimit-Remaining': '0'}, 40),
+                               ({'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': '1040'}, 40),
+                               ({'Retry-After': '5', 'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': '1040'}, 40),
+                               ({'Retry-After': 'invalid', 'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': '1040'}, 60),
+                               ({'Retry-After': '40', 'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': 'invalid'}, 60)):
+            now, reads = 0, []
+
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            def one(path):
+                reads.append((now, path))
+                if '/actions/workflows/' in path:
+                    return {'workflow_runs': [other, self.meta]}
+                if '/52/' in path:
+                    if now == 0:
+                        raise urllib.error.HTTPError(path, 404, 'unavailable', headers, None)
+                    return {'total_count': 0, 'jobs': []}
+                return {'total_count': 1, 'jobs': [self.marker]}
+
+            with self.subTest(headers=headers), tempfile.TemporaryDirectory() as tmp, \
+                 patch.dict(os.environ, {'GITHUB_ENV': str(Path(tmp, 'env'))}), patch.object(s, 'parent_meta'), \
+                 patch.object(s, 'api', return_value=({}, 0)) as post, \
+                 patch.object(s, 'one', side_effect=one), patch.object(s, 'run', return_value=self.meta), \
+                 patch.object(s.time, 'time', side_effect=lambda: 1000 + now), \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+                self.assertEqual(self.dispatch(), (51, 'cs', self.first_observation, ANY))
+                self.assertEqual(float(Path(tmp, 'env').read_text().strip().split('=', 1)[1]), 1000 + delay)
+            self.assertEqual([at for at, path in reads if '/52/' in path], [0, delay])
+            self.assertTrue(all(at >= delay for at, path in reads if '/51/' in path))
+            post.assert_called_once()
+
+    def test_204_candidate_retry_after_is_relative_to_each_response(self):
+        others = [dict(self.meta, id=52), dict(self.meta, id=53)]
+        now, reads = 0, []
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def one(path):
+            nonlocal now
+            if '/actions/workflows/' in path:
+                return {'workflow_runs': others + ([self.meta] if now >= 130 else [])}
+            if '/52/' in path:
+                reads.append((now, 52))
+                if now == 0:
+                    raise urllib.error.HTTPError(path, 404, 'unavailable',
+                                                 {'Retry-After': 'Thu, 01 Jan 1970 00:18:40 GMT'}, None)
+                return {'total_count': 0, 'jobs': []}
+            if '/53/' in path:
+                if now == 0:
+                    now = 20  # The second HTTP response took 20 seconds.
+                reads.append((now, 53))
+                if now < 130:
+                    raise urllib.error.HTTPError(path, 404, 'unavailable', {'Retry-After': '110'}, None)
+                return {'total_count': 0, 'jobs': []}
+            return {'total_count': 1, 'jobs': [self.marker]}
+
+        with patch.object(s, 'parent_meta'), patch.object(s, 'api', return_value=({}, 0)), \
+             patch.object(s, 'one', side_effect=one), patch.object(s, 'run', return_value=self.meta), \
+             patch.object(s, 'DISPATCH_METADATA_POLLS', 40), patch.object(s.secrets, 'randbelow', return_value=0), \
+             patch.object(s.time, 'time', side_effect=lambda: 1000 + now), \
+             patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+            self.assertEqual(self.dispatch(deadline=300), (51, 'cs', self.first_observation, ANY))
+        self.assertEqual([at for at, candidate in reads if candidate == 52], [0, 120, 130])
+        self.assertEqual([at for at, candidate in reads if candidate == 53], [20, 130])
+
+    def test_204_candidate_scan_stops_at_the_reconciliation_deadline(self):
+        others = [dict(self.meta, id=candidate) for candidate in (52, 53, 54, 55)]
+        now, reads = 0, []
+
+        def one(path):
+            nonlocal now
+            if '/actions/workflows/' in path:
+                return {'workflow_runs': others + [self.meta]}
+            reads.append((now, path))
+            now += 30
+            raise urllib.error.HTTPError(path, 404, 'unavailable', {'Retry-After': '40'}, None)
+
+        with patch.object(s, 'parent_meta'), patch.object(s, 'api', return_value=({}, 0)) as post, \
+             patch.object(s, 'one', side_effect=one), patch.object(s.time, 'monotonic', side_effect=lambda: now):
+            with self.assertRaisesRegex(s.AdmissionDeadlineExceeded, 'deadline exceeded'):
+                self.dispatch(deadline=300)
+        self.assertEqual(now, 120)
+        self.assertFalse(any('/51/' in path for _, path in reads))
+        self.remember.assert_not_called()
+        post.assert_called_once()
 
     def test_selector_does_not_publish_a_grant_after_persistent_404_or_wrong_title(self):
         for problem in ("run 404", "wrong long title"):

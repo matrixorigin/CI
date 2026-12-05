@@ -77,6 +77,7 @@ class AdmissionWindow:
         self.deadline = deadline
         self.backoff = 0
         self.ticket = ticket
+        self.next_liveness_check = 0
 
     def remaining(self):
         remaining = self.deadline - time.monotonic()
@@ -340,27 +341,36 @@ def sibling_needs_runner(t, deadline):
 
 def retry_hint(error, headers, *, rate_limited):
     retry_after = headers.get("Retry-After")
+    primary_exhausted = rate_limited and headers.get("X-RateLimit-Remaining") == "0"
+    reset = headers.get("X-RateLimit-Reset") if primary_exhausted else None
+    delays = []
+    invalid = False
     if retry_after is not None:
         try:
-            delay = int(retry_after)
+            delays.append(int(retry_after))
         except (TypeError, ValueError):
             try:
-                delay = parsedate_to_datetime(retry_after).timestamp() - time.time()
-            except (TypeError, ValueError, OverflowError):
-                raise error
-    elif rate_limited and headers.get("X-RateLimit-Remaining") == "0":
+                delays.append(parsedate_to_datetime(retry_after).timestamp() - time.time())
+            except (AttributeError, OSError, TypeError, ValueError, OverflowError):
+                invalid = True
+    if reset is not None:
         try:
-            delay = int(headers["X-RateLimit-Reset"]) - time.time()
-        except (KeyError, TypeError, ValueError, OverflowError):
+            delays.append(int(reset) - time.time())
+        except (TypeError, ValueError, OverflowError):
+            invalid = True
+    if not delays:
+        if invalid or primary_exhausted:
             raise error
-    else:
         return None
-    return max(PARENT_POLL_SECONDS, delay)
+    if invalid:
+        delays.append(RATE_LIMIT_FALLBACK_SECONDS)
+    return max(PARENT_POLL_SECONDS, *delays)
 
 
 def throttle_headers(error, headers):
-    return error.code == 429 or (error.code == 403 and
-           (headers.get("Retry-After") is not None or headers.get("X-RateLimit-Remaining") == "0"))
+    retryable = error.code in (403, 404, 408) or 500 <= error.code <= 599
+    return (error.code == 429 or (retryable and headers.get("X-RateLimit-Remaining") == "0")
+            or (error.code == 403 and headers.get("Retry-After") is not None))
 
 
 def parent_retry_delay(error):
@@ -426,7 +436,6 @@ def required_admission_read(read, *args, **kwargs):
     if window is None:
         return read(*args, **kwargs)
     probe_after_cooldown = True
-    probe_parent = False
     while True:
         window.remaining()
         try:
@@ -438,16 +447,20 @@ def required_admission_read(read, *args, **kwargs):
             error.close()
             try:
                 admission_cooldown(window, hint)
-                if window.ticket is not None and probe_after_cooldown:
-                    # A cooldown can outlast the selector. Probe only after it
-                    # expires, alternating probes with the required read so
-                    # optional checks cannot monopolize a recovering quota.
-                    probe = check_parent_stopped if probe_parent else check_grant_selector
-                    probe_parent = not probe_parent
-                    delay, throttled = probe(window.ticket)
+                # Give a throttled required read a turn without optional probes,
+                # unless another cooldown would consume the remaining budget.
+                last_retry = (hint or window.backoff * 2) >= window.remaining()
+                if (window.ticket is not None and (time.monotonic() >= window.next_liveness_check or last_retry)
+                        and (probe_after_cooldown or last_retry)):
+                    delay, throttled = check_grant_selector(window.ticket)
+                    if not throttled:
+                        delay, throttled = check_parent_stopped(window.ticket)
                     if throttled:
                         admission_cooldown(window, delay)
-                probe_after_cooldown = not probe_after_cooldown
+                    window.next_liveness_check = time.monotonic() + GRANT_SELECTOR_POLL_SECONDS
+                    probe_after_cooldown = False
+                elif not probe_after_cooldown:
+                    probe_after_cooldown = True
             except AdmissionDeadlineExceeded as deadline:
                 raise deadline from error
         else:
@@ -497,7 +510,7 @@ def _parent_meta(t, require_selector):
                 return p
         except OSError as exc:
             if (ADMISSION_WINDOW.get() is not None and isinstance(exc, urllib.error.HTTPError)
-                    and exc.code in (403, 429)):
+                    and (exc.code == 403 or throttle_headers(exc, exc.headers or {}))):
                 raise  # The admission window owns throttle recovery.
             error = exc
             delay = parent_retry_delay(exc)
@@ -555,7 +568,8 @@ def reconcile_child_meta(r, t, pool, revision, *, wait_for_display_title):
     try:
         return child_meta(r, t, pool, revision)
     except urllib.error.HTTPError as error:
-        if error.code != 404 or (error.headers or {}).get("Retry-After") is not None:
+        headers = error.headers or {}
+        if error.code != 404 or headers.get("Retry-After") is not None or throttle_headers(error, headers):
             raise
         # Either the run record or its attempt-jobs metadata can index late.
         resource = ("attempt jobs" if urlsplit(error.geturl() or "").path.endswith("/attempts/1/jobs")
@@ -608,6 +622,8 @@ def observe(r, t, pool, *, cache=None):
     try:
         data, _ = get(f"/actions/runs/{r}/attempts/1/jobs?per_page={WORKER_JOBS_PER_PAGE}")
     except urllib.error.HTTPError as error:
+        if throttle_headers(error, error.headers or {}):
+            raise
         # A missing observation cannot establish that the runner is unassigned.
         if (scale_set is not None and (error.code in (404, 408) or 500 <= error.code <= 599)
                 and not (error.headers or {}).get("Retry-After")):
@@ -650,20 +666,48 @@ def observe(r, t, pool, *, cache=None):
     return job
 
 
-def find_dispatched_worker(t, pool, recent):
+def find_dispatched_worker(t, pool, recent, candidate_retry_until):
     # Only a full ticket identifies a run when GitHub returns 204.
     page = one(f"/actions/workflows/{WORKER}/runs?" + urlencode(
         dict(event="workflow_dispatch", branch=WORKER_REF, created=f">={recent}", per_page=100)))
+    admission_remaining()
     ids = []
+    next_candidate = None
+    now = time.monotonic()
+    for candidate_id, retry_at in tuple(candidate_retry_until.items()):
+        if retry_at <= now:
+            del candidate_retry_until[candidate_id]
     for candidate in page["workflow_runs"]:
+        admission_remaining()
         display = candidate.get("display_title")
         if display == title(t, pool):
             ids.append(candidate["id"])
         elif t.get("title_version") == 2 and display == short_title(t):
+            candidate_id = candidate["id"]
+            retry_at = candidate_retry_until.get(candidate_id, 0)
+            if time.monotonic() < retry_at:
+                next_candidate = retry_at if next_candidate is None else min(next_candidate, retry_at)
+                continue
+            candidate_retry_until.pop(candidate_id, None)
             try:
-                if identity_title(candidate["id"], candidate) == title(t, pool):
-                    ids.append(candidate["id"])
+                if identity_title(candidate_id, candidate) == title(t, pool):
+                    ids.append(candidate_id)
             except urllib.error.HTTPError as error:
+                if throttle_headers(error, error.headers or {}):
+                    raise
+                if error.code == 404 and (error.headers or {}).get("Retry-After") is not None:
+                    # The missing run is only a discovery candidate. Defer
+                    # that endpoint while still checking the other candidates.
+                    try:
+                        delay = retry_hint(error, error.headers, rate_limited=False)
+                    except urllib.error.HTTPError:
+                        delay = RATE_LIMIT_FALLBACK_SECONDS
+                    finally:
+                        error.close()
+                    retry_at = time.monotonic() + delay
+                    candidate_retry_until[candidate_id] = retry_at
+                    next_candidate = retry_at if next_candidate is None else min(next_candidate, retry_at)
+                    continue
                 if ((error.headers or {}).get("Retry-After") is not None
                         or (error.code not in (404, 408) and not 500 <= error.code <= 599)):
                     raise
@@ -675,8 +719,11 @@ def find_dispatched_worker(t, pool, recent):
                 # unindexed run on this scan; it cannot block an exact
                 # ticket match or receive a grant by itself.
                 continue
+    admission_remaining()
     check(len(ids) <= 1, "duplicate dispatch; refusing to select")
-    return ids[0] if ids else None
+    if ids:
+        return ids[0], None
+    return None, next_candidate
 
 
 def dispatch(t, pick_label, revision, deadline, *, remember):
@@ -727,15 +774,21 @@ def dispatch(t, pick_label, revision, deadline, *, remember):
     check(time.monotonic() < indexing_deadline, "dispatch metadata window elapsed; no worker granted")
     pending = None
     reported = set()
+    candidate_retry_until = {}
     polls = rate_backoff = 0
     while polls < DISPATCH_METADATA_POLLS:
         delay = WORKER_METADATA_POLL_SECONDS
         throttled = False
+        next_candidate = None
         try:
             if r is None:
-                r = find_dispatched_worker(t, pool, recent)
+                with admission_window(indexing_deadline):
+                    r, next_candidate = find_dispatched_worker(t, pool, recent, candidate_retry_until)
                 if r is not None:
                     remember(r, pool)
+                    candidate_retry_until.clear()
+                elif next_candidate is not None:
+                    pending = "worker candidate identity is not indexed"
             if r is not None:
                 reconcile_child_meta(r, t, pool, revision, wait_for_display_title=(r == returned_id))
                 first_observation = observe(r, t, pool)
@@ -765,6 +818,8 @@ def dispatch(t, pick_label, revision, deadline, *, remember):
             rate_backoff = 0
             polls += 1
             delay = metadata_poll_delay(delay, polls, indexing_deadline - time.monotonic())
+            if next_candidate is not None:
+                delay = min(delay, max(WORKER_METADATA_POLL_SECONDS, next_candidate - time.monotonic()))
         if polls == DISPATCH_METADATA_POLLS or time.monotonic() + delay >= indexing_deadline:
             break
         time.sleep(delay)
@@ -1186,7 +1241,8 @@ def liveness_read_error(error):
     # Honor explicit Retry-After on other responses as well, since the next
     # required read may use the same endpoint.
     cooldown = (isinstance(error, urllib.error.HTTPError)
-                and (error.code in (403, 429) or (error.headers or {}).get("Retry-After") is not None))
+                and (error.code == 403 or throttle_headers(error, error.headers or {})
+                     or (error.headers or {}).get("Retry-After") is not None))
     try:
         delay, _ = metadata_read_retry(error)
     except urllib.error.HTTPError:
@@ -1290,11 +1346,10 @@ def _wait_for_grant(t, r, pool, window):
     # Identity retry hints and selector liveness have independent schedules.
     identity_not_before = 0
     identity_error_until = None
-    next_liveness_check = 0
     while time.monotonic() < deadline:
         # The grant may arrive between liveness checks. Final admission
         # revalidates the parent and selector before any PR checkout.
-        check_liveness = time.monotonic() >= next_liveness_check
+        check_liveness = time.monotonic() >= window.next_liveness_check
         if check_liveness:
             parent_meta(t)
         if time.monotonic() >= deadline:
@@ -1342,7 +1397,7 @@ def _wait_for_grant(t, r, pool, window):
         if not verified:
             interval = max(interval, identity_not_before - now)
         cooldown = False
-        if check_liveness:
+        if check_liveness and time.monotonic() >= window.next_liveness_check:
             delay, cooldown = check_grant_selector(t)
             if cooldown:
                 interval = delay = max(interval, window.rate_backoff(delay))
@@ -1350,9 +1405,9 @@ def _wait_for_grant(t, r, pool, window):
             else:
                 window.backoff = 0
             now = time.monotonic()
-            next_liveness_check = now + min(max(delay, GRANT_SELECTOR_POLL_SECONDS), deadline - now)
+            window.next_liveness_check = now + min(max(delay, GRANT_SELECTOR_POLL_SECONDS), deadline - now)
         if not cooldown:
-            interval = min(interval, max(0, next_liveness_check - time.monotonic()))
+            interval = min(interval, max(0, window.next_liveness_check - time.monotonic()))
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(interval, remaining))
