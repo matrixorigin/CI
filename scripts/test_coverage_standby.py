@@ -17,8 +17,19 @@ from scripts import coverage_standby as s
 from scripts.coverage_pr_entry import RELEASE_BASE
 
 
-class ParentAdmission(unittest.TestCase):
+class IsolatedActionsTestCase(unittest.TestCase):
     def setUp(self):
+        super().setUp()
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('GITHUB_ENV', None)
+        os.environ.pop('COVERAGE_API_RETRY_AT', None)
+
+
+class ParentAdmission(IsolatedActionsTestCase):
+    def setUp(self):
+        super().setUp()
         self.sha = '3b95c0878f88b3da58bf3e65c369b7ef4d13104e'
         self.src = 'Ariznawlll/matrixone'
         self.t = dict(parent=42, attempt=1, group=0, pr=32922, source=self.src, head=self.sha,
@@ -1975,8 +1986,9 @@ finally:
                     self.assertEqual(artifact.call_args.args[1], s.proof_name(t))
 
 
-class Queue(unittest.TestCase):
+class Queue(IsolatedActionsTestCase):
     def setUp(self):
+        super().setUp()
         self.active = {"status": "in_progress", "runner_id": 1,
                        "runner_name": "cs-jed-nc-n1-pr-v1-abc-runner-def"}
 
@@ -2234,7 +2246,7 @@ class Queue(unittest.TestCase):
 
 
 
-class QueueRecovery(unittest.TestCase):
+class QueueRecovery(IsolatedActionsTestCase):
     primary = "cs-mty-nc-n1-pr-v1"
     alternate = "cs-ruh-nc-n0-pr-v1"
 
@@ -2789,7 +2801,7 @@ class QueueRecovery(unittest.TestCase):
                               error=(urllib.error.HTTPError, "429"), cleanup=True)
 
 
-class Progress(unittest.TestCase):
+class Progress(IsolatedActionsTestCase):
     @staticmethod
     def run_failure_probe_inline(args, **kwargs):
         # Exercise the same probe and parent parsing with the mocked Actions API.
@@ -3172,8 +3184,9 @@ urllib.request.urlopen = open_download
         self.assertEqual(details.call_count, 2)
 
 
-class ShortWorkerTitle(unittest.TestCase):
+class ShortWorkerTitle(IsolatedActionsTestCase):
     def setUp(self):
+        super().setUp()
         self.ticket = dict(pr=33174, parent=42, attempt=1, group=0, head="a"*40,
                            key="c"*64, title_version=2)
         self.meta = dict(id=51, repository={"full_name": s.REPO}, run_attempt=1,
