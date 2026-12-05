@@ -724,6 +724,81 @@ class ParentAdmission(unittest.TestCase):
         self.assertEqual(grants, [60])
         self.assertEqual(parents[:3], [0, 30, 60])
 
+    def test_worker_checks_selector_while_respecting_identity_retry_after(self):
+        for code, retry_after, selector_failure, recovery in ((404, 5, 0, None), (404, 5, 30, None),
+                (404, 60, 30, None), (404, 60, None, 60), (503, 5, 30, None),
+                (503, 60, 30, None), (503, 60, None, 60)):
+            now = 0
+            reads, selectors, grants = [], [], []
+
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            def run(_):
+                reads.append(now)
+                if recovery is not None and now >= recovery:
+                    return self.worker
+                raise urllib.error.HTTPError('/actions/runs/51', code, 'unavailable',
+                                             {'Retry-After': str(retry_after)}, None)
+
+            def selector(*_, **__):
+                selectors.append(now)
+                return ({'status': 'completed', 'conclusion': 'failure'}
+                        if selector_failure is not None and now >= selector_failure else None)
+
+            def artifact(*_):
+                grants.append(now)
+                return self.grant
+
+            with self.subTest(code=code, retry_after=retry_after, failure=selector_failure), \
+                 patch.object(s, 'parent_meta'), patch.object(s, 'selector_job', side_effect=selector), \
+                 patch.object(s, 'run', side_effect=run), patch.object(s, 'admission_artifact', side_effect=artifact), \
+                 patch.object(s.secrets, 'randbelow', return_value=0), \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+                if selector_failure is None:
+                    s.wait_for_grant(self.t, 51, 'cs')
+                    self.assertEqual(grants, [recovery])
+                else:
+                    with self.assertRaisesRegex(ValueError, 'selector completed \\(failure\\).*no PR code executed'):
+                        s.wait_for_grant(self.t, 51, 'cs')
+                    self.assertEqual(now, selector_failure)
+                    self.assertEqual(grants, [])
+            check_until = now + 1 if selector_failure is not None else now
+            self.assertEqual(selectors, list(range(0, check_until, 30)))
+            self.assertTrue(all(b - a >= retry_after for a, b in zip(reads, reads[1:])))
+
+    def test_worker_bounds_transient_identity_errors_and_rejects_permission_errors(self):
+        for code in (503, 403, 'network'):
+            now = 0
+            reads, selectors = [], []
+
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            def run(_):
+                reads.append(now)
+                if code == 'network':
+                    raise OSError('transport unavailable')
+                raise urllib.error.HTTPError('/actions/runs/51', code, 'unavailable', None, None)
+
+            with self.subTest(code=code), patch.object(s, 'WORKER_ADMISSION_SECONDS', 180), \
+                 patch.object(s, 'parent_meta'), patch.object(s, 'run', side_effect=run), \
+                 patch.object(s, 'selector_job', side_effect=lambda *_, **__: selectors.append(now)), \
+                 patch.object(s, 'admission_artifact') as artifact, patch.object(s.secrets, 'randbelow', return_value=0), \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+                if code != 403:
+                    with self.assertRaisesRegex(TimeoutError, 'identity.*retry budget'):
+                        s.wait_for_grant(self.t, 51, 'cs')
+                    self.assertLessEqual(now, s.WORKER_READ_RECOVERY_SECONDS)
+                    self.assertEqual(selectors, [0, 30, 60])
+                else:
+                    with self.assertRaises(urllib.error.HTTPError):
+                        s.wait_for_grant(self.t, 51, 'cs')
+                    self.assertEqual((now, reads), (0, [0]))
+                artifact.assert_not_called()
+
     def test_admission_backoff_grows_until_read_succeeds(self):
         env = dict(TICKET=json.dumps(self.t), GROUP='0', HEAD=self.sha, SOURCE=self.src, POOL='cs',
                    GITHUB_RUN_ATTEMPT='1', GITHUB_RUN_ID='51')
@@ -2523,6 +2598,23 @@ class ShortWorkerTitle(unittest.TestCase):
                 self.dispatch()
         post.assert_called_once()
         wait.assert_called_once_with(5)
+
+    def test_returned_worker_404_respects_retry_after(self):
+        path = '/actions/runs/51/attempts/1/jobs?per_page=100'
+        for hint in ('40', 'invalid'):
+            missing = urllib.error.HTTPError(path, 404, 'unindexed', {'Retry-After': hint}, None)
+            with self.subTest(hint=hint), patch.object(s, 'parent_meta'), \
+                 patch.object(s, 'api', return_value=({'workflow_run_id': 51}, 0)) as post, \
+                 patch.object(s, 'one', side_effect=[missing, {'total_count': 1, 'jobs': [self.marker]}]), \
+                 patch.object(s, 'run', return_value=self.meta), patch.object(s.time, 'sleep') as sleep:
+                if hint == '40':
+                    self.assertEqual(self.dispatch(), (51, 'cs', self.first_observation, ANY))
+                    sleep.assert_called_once_with(40)
+                else:
+                    with self.assertRaises(urllib.error.HTTPError):
+                        self.dispatch()
+                    sleep.assert_not_called()
+                post.assert_called_once()
 
     def test_persistent_incomplete_identity_is_bounded_and_cleanup_rechecks_ownership(self):
         now, recovered = 0, False

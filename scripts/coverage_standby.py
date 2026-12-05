@@ -190,11 +190,11 @@ def worker_jobs(data):
     return jobs
 
 
-def metadata_poll_delay(minimum, attempts, remaining):
+def metadata_poll_delay(minimum, attempts, remaining, *, fast_polls=3):
     """Poll briefly at first, then spread persistent metadata retries across time."""
-    if attempts <= 3:
+    if attempts <= fast_polls:
         return minimum
-    backoff = min(30, WORKER_METADATA_POLL_SECONDS * 2 ** min(attempts - 3, 3))
+    backoff = min(30, WORKER_METADATA_POLL_SECONDS * 2 ** min(attempts - fast_polls, 3))
     delay = max(minimum, backoff + secrets.randbelow(3))
     # Preserve time for a final read without shortening a server-provided delay.
     return max(minimum, min(delay, remaining - WORKER_METADATA_POLL_SECONDS))
@@ -769,9 +769,8 @@ def reserve(t, pick_label, deadline):
     raise ValueError("workflow revision kept changing; no worker granted")
 
 
-def read_worker(phase, read, *args, deadline, retry_pending=True):
+def read_worker(phase, read, *args, deadline):
     """Honor GitHub cooldowns up to the caller's deadline and limit ordinary retries."""
-    retryable = (OSError, WorkerIdentityPending) if retry_pending else OSError
     ordinary_deadline = None
     backoff = 0
     rate_backoff = 0
@@ -781,7 +780,7 @@ def read_worker(phase, read, *args, deadline, retry_pending=True):
             raise TimeoutError(f"{phase}: phase deadline exceeded")
         try:
             result = read(*args)
-        except retryable as error:
+        except (OSError, WorkerIdentityPending) as error:
             delay, rate_limited = metadata_read_retry(error)
             now = time.monotonic()
             retry_until = deadline
@@ -1214,6 +1213,9 @@ def _wait_for_grant(t, r, pool, window):
     identify = partial(reconcile_child_meta, r, t, pool, t["revision"], wait_for_display_title=True)
     verified = False
     identity_attempts = 0
+    # Identity retry hints and selector liveness have independent schedules.
+    identity_not_before = 0
+    identity_error_until = None
     next_liveness_check = 0
     while time.monotonic() < deadline:
         # The grant may arrive between liveness checks. Final admission
@@ -1223,13 +1225,32 @@ def _wait_for_grant(t, r, pool, window):
             parent_meta(t)
         if time.monotonic() >= deadline:
             break
-        if not verified:
+        if not verified and time.monotonic() >= identity_not_before:
             try:
-                # An unindexed worker goes through the selector liveness check below.
-                read_worker(f"worker {r} identity", required_admission_read, identify,
-                            deadline=deadline, retry_pending=False)
-            except WorkerIdentityPending:
+                # Keep ordinary metadata retries in this loop so selector
+                # liveness can still be checked while the identity is pending.
+                required_admission_read(identify)
+            except (OSError, WorkerIdentityPending) as error:
+                delay, _ = metadata_read_retry(error)
+                now = time.monotonic()
                 identity_attempts += 1
+                if identity_attempts == 1:
+                    print(f"worker {r} identity not ready; retrying while checking selector", flush=True)
+                if isinstance(error, WorkerIdentityPending):
+                    identity_error_until = None
+                    identity_not_before = 0
+                elif isinstance(error, urllib.error.HTTPError) and error.code == 404:
+                    identity_error_until = None
+                    identity_not_before = now + delay
+                else:
+                    if identity_error_until is None:
+                        identity_error_until = now + WORKER_READ_RECOVERY_SECONDS
+                    retry_until = min(deadline, identity_error_until)
+                    delay = metadata_poll_delay(delay, identity_attempts, retry_until - now, fast_polls=1)
+                    if now + delay >= retry_until:
+                        raise TimeoutError(f"worker {r} identity: worker metadata did not recover "
+                                           "within the retry budget") from error
+                    identity_not_before = now + delay
             else:
                 verified = True
                 parent_meta(t)
@@ -1244,6 +1265,8 @@ def _wait_for_grant(t, r, pool, window):
             break
         interval = (GRANT_POLL_SECONDS if verified else metadata_poll_delay(
             WORKER_METADATA_POLL_SECONDS, identity_attempts, deadline - now))
+        if not verified:
+            interval = max(interval, identity_not_before - now)
         cooldown = False
         if check_liveness:
             delay, cooldown = check_grant_selector(t)
