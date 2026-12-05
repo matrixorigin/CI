@@ -60,6 +60,11 @@ ADMISSION_ARTIFACT_WINDOW_SECONDS = 30
 GRANT_POLL_SECONDS = 10
 GRANT_SELECTOR_POLL_SECONDS = 30
 RATE_LIMIT_FALLBACK_SECONDS = 60
+# Explicit server waits are a minimum, not the seed for an unbounded backoff.
+RATE_LIMIT_INITIAL_BACKOFF_SECONDS = 30
+# Bound our own backoff so admission can still observe recovery. A longer
+# server-provided cooldown always takes precedence.
+RATE_LIMIT_MAX_BACKOFF_SECONDS = 120
 ADMISSION_WINDOW = ContextVar("coverage_worker_admission", default=None)
 
 
@@ -78,6 +83,7 @@ class AdmissionWindow:
         self.backoff = 0
         self.ticket = ticket
         self.next_liveness_check = 0
+        self.probe_parent_first = False
 
     def remaining(self):
         remaining = self.deadline - time.monotonic()
@@ -86,7 +92,7 @@ class AdmissionWindow:
         return remaining
 
     def rate_backoff(self, hint):
-        delay, self.backoff = rate_limit_pause(hint, self.backoff)
+        delay, self.backoff = rate_limit_pause(hint, self.backoff, remaining=self.remaining())
         return delay
 
 
@@ -411,14 +417,21 @@ def confirmed_rate_limit_hint(error):
     return None
 
 
-def rate_limit_pause(hint, previous):
-    backoff = 0 if hint else max(RATE_LIMIT_FALLBACK_SECONDS, previous * 2)
-    delay = hint or backoff
+def rate_limit_pause(hint, previous, *, remaining):
+    initial = min(hint, RATE_LIMIT_INITIAL_BACKOFF_SECONDS) if hint else RATE_LIMIT_FALLBACK_SECONDS
+    backoff = min(RATE_LIMIT_MAX_BACKOFF_SECONDS, max(initial, previous * 2))
+    minimum = hint or RATE_LIMIT_FALLBACK_SECONDS
+    delay = max(minimum, backoff)
+    # Preserve a bounded recovery opportunity near the deadline, without
+    # shortening GitHub's cooldown (or the no-hint fallback).
+    if minimum < remaining <= delay:
+        delay = max(minimum, remaining / 2)
     # Cleanup runs in a separate Actions step, even if this one is interrupted.
     if env := os.environ.get("GITHUB_ENV"):
         with open(env, "a") as output:
             print(f"COVERAGE_API_RETRY_AT={time.time() + delay}", file=output)
-    return delay, backoff
+    # A server-directed wait longer than our cap already spans a full cooldown.
+    return delay, 0 if hint and hint > RATE_LIMIT_MAX_BACKOFF_SECONDS else backoff
 
 
 def admission_cooldown(window, hint):
@@ -435,7 +448,6 @@ def required_admission_read(read, *args, **kwargs):
     window = ADMISSION_WINDOW.get()
     if window is None:
         return read(*args, **kwargs)
-    probe_after_cooldown = True
     while True:
         window.remaining()
         try:
@@ -447,20 +459,18 @@ def required_admission_read(read, *args, **kwargs):
             error.close()
             try:
                 admission_cooldown(window, hint)
-                # Give a throttled required read a turn without optional probes,
-                # unless another cooldown would consume the remaining budget.
-                last_retry = (hint or window.backoff * 2) >= window.remaining()
-                if (window.ticket is not None and (time.monotonic() >= window.next_liveness_check or last_retry)
-                        and (probe_after_cooldown or last_retry)):
-                    delay, throttled = check_grant_selector(window.ticket)
-                    if not throttled:
-                        delay, throttled = check_parent_stopped(window.ticket)
-                    if throttled:
-                        admission_cooldown(window, delay)
+                # A required read gets a turn between probe rounds. Rotate the
+                # first probe after throttling so either can use a narrow quota.
+                if window.ticket is not None and time.monotonic() >= window.next_liveness_check:
+                    probes = ((check_parent_stopped, check_grant_selector) if window.probe_parent_first
+                              else (check_grant_selector, check_parent_stopped))
+                    for probe in probes:
+                        delay, throttled = probe(window.ticket)
+                        if throttled:
+                            window.probe_parent_first = not window.probe_parent_first
+                            admission_cooldown(window, delay)
+                            break
                     window.next_liveness_check = time.monotonic() + GRANT_SELECTOR_POLL_SECONDS
-                    probe_after_cooldown = False
-                elif not probe_after_cooldown:
-                    probe_after_cooldown = True
             except AdmissionDeadlineExceeded as deadline:
                 raise deadline from error
         else:
@@ -758,7 +768,7 @@ def dispatch(t, pick_label, revision, deadline, *, remember):
             if hint is None:
                 raise
             error.close()
-            delay, backoff = rate_limit_pause(hint, backoff or 0)
+            delay, backoff = rate_limit_pause(hint, backoff or 0, remaining=deadline - time.monotonic())
             if time.monotonic() + delay >= deadline:
                 raise WorkerReadThrottled("dispatch cooldown exceeds the remaining selection budget") from error
             print(f"GitHub throttled worker dispatch; retrying in {delay:.0f}s", flush=True)
@@ -798,7 +808,7 @@ def dispatch(t, pick_label, revision, deadline, *, remember):
         except (OSError, WorkerIdentityPending) as error:
             delay, throttled = metadata_read_retry(error)
             if throttled:
-                delay, rate_backoff = rate_limit_pause(delay, rate_backoff)
+                delay, rate_backoff = rate_limit_pause(delay, rate_backoff, remaining=deadline - time.monotonic())
                 if time.monotonic() + delay >= deadline:
                     raise WorkerReadThrottled("worker metadata cooldown exceeds the remaining selection budget") from error
                 # GitHub has accepted the dispatch. Resume the same lookup after its cooldown.
@@ -891,7 +901,7 @@ def read_worker(phase, read, *args, deadline):
             retry_until = deadline
             if rate_limited:
                 ordinary_deadline = None
-                delay, rate_backoff = rate_limit_pause(delay, rate_backoff)
+                delay, rate_backoff = rate_limit_pause(delay, rate_backoff, remaining=deadline - now)
             else:
                 if ordinary_deadline is None:
                     print(f"{phase}: metadata temporarily unavailable; retrying read", flush=True)
@@ -943,7 +953,7 @@ def request_cancellation(r, verify, deadline, *, confirming=False, may_cancel=No
                         return True
                     hint = confirmed_rate_limit_hint(error)
                     if hint is not None:
-                        delay, rate_backoff = rate_limit_pause(hint, rate_backoff)
+                        delay, rate_backoff = rate_limit_pause(hint, rate_backoff, remaining=deadline - time.monotonic())
                     elif error.code not in (408, 409) and error.code < 500:
                         raise
                 finally:
@@ -1343,6 +1353,7 @@ def _wait_for_grant(t, r, pool, window):
     identify = partial(reconcile_child_meta, r, t, pool, t["revision"], wait_for_display_title=True)
     verified = False
     identity_attempts = 0
+    selector_backoff = 0
     # Identity retry hints and selector liveness have independent schedules.
     identity_not_before = 0
     identity_error_until = None
@@ -1400,10 +1411,12 @@ def _wait_for_grant(t, r, pool, window):
         if check_liveness and time.monotonic() >= window.next_liveness_check:
             delay, cooldown = check_grant_selector(t)
             if cooldown:
-                interval = delay = max(interval, window.rate_backoff(delay))
+                window.probe_parent_first = True
+                delay, selector_backoff = rate_limit_pause(delay, selector_backoff, remaining=window.remaining())
+                interval = delay = max(interval, delay)
                 print(f"worker {r}: selector lookup requested a cooldown; pausing admission reads", flush=True)
             else:
-                window.backoff = 0
+                selector_backoff = 0
             now = time.monotonic()
             window.next_liveness_check = now + min(max(delay, GRANT_SELECTOR_POLL_SECONDS), deadline - now)
         if not cooldown:

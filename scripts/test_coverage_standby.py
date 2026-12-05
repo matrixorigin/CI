@@ -722,9 +722,9 @@ class ParentAdmission(unittest.TestCase):
              patch.object(s.time, 'sleep', side_effect=sleep):
             with self.assertRaisesRegex(ValueError, '^no grant; no PR code executed$'):
                 s.wait_for_grant(self.t, 51, 'cs')
-            self.assertEqual(selector_reads, [0, 60])
-            self.assertEqual(grant.call_count, 2)
-            self.assertEqual(sleeps, [60, 70])
+            self.assertEqual(selector_reads, [0, 60, 120])
+            self.assertEqual(grant.call_count, 3)
+            self.assertEqual(sleeps, [60, 60, 10])
             self.assertEqual(now, 130)
 
     def test_grant_polling_checks_parent_at_selector_cadence(self):
@@ -747,6 +747,27 @@ class ParentAdmission(unittest.TestCase):
         self.assertEqual(grants, list(range(0, 71, 10)))
         self.assertEqual(parents, [0, 0, 30, 60])
         self.assertEqual(selectors, [0, 30, 60])
+
+    def test_selector_throttling_keeps_its_backoff_when_other_reads_succeed(self):
+        now, selectors = 0, []
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def selector(*_, **__):
+            selectors.append(now)
+            raise urllib.error.HTTPError('/jobs', 429, 'limited', {'Retry-After': '5'}, None)
+
+        with patch.object(s, 'WORKER_ADMISSION_SECONDS', 350), patch.object(s, 'parent_meta'), \
+             patch.object(s, 'reconcile_child_meta'), patch.object(s, 'admission_artifact', return_value=None) as grant, \
+             patch.object(s, 'selector_job', side_effect=selector), \
+             patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+            with self.assertRaisesRegex(ValueError, '^no grant; no PR code executed$'):
+                s.wait_for_grant(self.t, 51, 'cs')
+        self.assertEqual(selectors[:6], [0, 30, 60, 90, 130, 210])
+        self.assertGreater(grant.call_count, len(selectors))
+        self.assertEqual(now, 350)
 
     def test_worker_waits_for_complete_identity_without_hot_polling(self):
         ticket = dict(self.t, title_version=2)
@@ -915,7 +936,7 @@ class ParentAdmission(unittest.TestCase):
                     expected = 'selector' if stopped == 'selector' else 'parent'
                     with self.assertRaisesRegex(ValueError, f'{expected} .*no PR code executed'):
                         s.admit()
-                self.assertLessEqual(now, 50)
+                self.assertLessEqual(now, 300)
                 for (when, _, throttled), (following, _, _) in zip(requests, requests[1:]):
                     if throttled:
                         self.assertGreaterEqual(following - when, 5, requests)
@@ -947,8 +968,8 @@ class ParentAdmission(unittest.TestCase):
 
     def test_secondary_limit_rechecks_liveness_when_it_stops_after_first_probe(self):
         for stopped, stopped_at, expected_time in (
-                ('selector', 61, 420), ('selector', 421, 900),
-                ('parent', 61, 420), ('parent', 421, 900)):
+                ('selector', 61, 180), ('selector', 421, 540),
+                ('parent', 61, 180), ('parent', 421, 540)):
             now, selector_reads, parent_reads = 0, [], []
 
             def sleep(seconds):
@@ -976,7 +997,7 @@ class ParentAdmission(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f'{stopped} .*no PR code executed'):
                     s.wait_for_grant(self.t, 51, 'cs')
             self.assertEqual(now, expected_time)
-            self.assertEqual(selector_reads[:2], [60, 420])
+            self.assertEqual(selector_reads[:2], [60, 180])
             self.assertIn(60, parent_reads)
             grant.assert_not_called()
 
@@ -1010,12 +1031,129 @@ class ParentAdmission(unittest.TestCase):
                  patch.object(s, 'selector_job', side_effect=selector), patch.object(s, 'admission_artifact', return_value=self.grant), \
                  patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
                 s.wait_for_grant(self.t, 51, 'cs')
-            self.assertEqual(now, 10)
-            self.assertEqual(reads[-1], ('identity', 10))
+            self.assertEqual(now, 15)
+            self.assertEqual(reads[-1], ('identity', 15))
+
+    def test_throttled_liveness_probe_does_not_starve_the_other_probe(self):
+        for blocked, status in (('selector', 429), ('selector', 503), ('parent', 429),
+                                ('parent-after-selector', 429), ('selector-after-parent', 429)):
+            now, reads = 0, []
+
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            def identity(*_, **__):
+                reads.append(('identity', now, True))
+                raise urllib.error.HTTPError('/identity', 429, 'limited', {'Retry-After': '5'}, None)
+
+            def parent(_):
+                limited = ((blocked == 'parent' and now > 0)
+                           or (blocked == 'parent-after-selector'
+                               and any(name == 'selector' and when == now and not failed
+                                       for name, when, failed in reads)))
+                reads.append(('parent', now, limited))
+                if limited:
+                    raise urllib.error.HTTPError('/parent', status, 'limited', {'Retry-After': '5'}, None)
+                return (dict(self.p, status='completed', conclusion='cancelled')
+                        if blocked in ('selector', 'parent-after-selector') and now >= 6 else self.p)
+
+            def selector(*_, **__):
+                limited = (blocked == 'selector' or (blocked == 'selector-after-parent'
+                           and (now == 5 or any(name == 'parent' and when == now and not failed
+                                               for name, when, failed in reads))))
+                reads.append(('selector', now, limited))
+                if limited:
+                    raise urllib.error.HTTPError('/selector', status, 'limited', {'Retry-After': '5'}, None)
+                return (self.selector(status='completed', conclusion='failure')
+                        if now >= 6 else self.selector())
+
+            with self.subTest(blocked=blocked, status=status), patch.object(s, 'run', side_effect=parent), \
+                 patch.object(s, 'selector_job', side_effect=selector), \
+                 patch.object(s, 'reconcile_child_meta', side_effect=identity), \
+                 patch.object(s, 'admission_artifact') as grant, \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+                expected = 'parent' if blocked in ('selector', 'parent-after-selector') else 'selector'
+                with self.assertRaisesRegex(ValueError, f'{expected} .*no PR code executed'):
+                    s.wait_for_grant(self.t, 51, 'cs')
+            self.assertLessEqual(now, 300)
+            for (_, when, limited), (_, following, _) in zip(reads, reads[1:]):
+                if limited:
+                    self.assertGreaterEqual(following - when, 5, reads)
+            grant.assert_not_called()
+
+    def test_rate_limited_reads_can_recover_near_the_deadline(self):
+        for phase in ('admission', 'worker'):
+            now, reads = 0, []
+
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            def read():
+                reads.append(now)
+                if now < 100:
+                    raise urllib.error.HTTPError('/read', 429, 'limited', {'Retry-After': '5'}, None)
+                return 'recovered'
+
+            with self.subTest(phase=phase), patch.object(s.time, 'monotonic', side_effect=lambda: now), \
+                 patch.object(s.time, 'sleep', side_effect=sleep):
+                if phase == 'admission':
+                    with s.admission_window(deadline=130):
+                        self.assertEqual(s.required_admission_read(read), 'recovered')
+                else:
+                    self.assertEqual(s.read_worker('test', read, deadline=130), 'recovered')
+            self.assertEqual(reads, [0, 5, 15, 35, 75, 102.5])
+
+    def test_liveness_probe_order_survives_intermittent_required_reads(self):
+        for blocked in ('selector', 'parent'):
+            now, artifact_reads = 0, 0
+
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            def parent(_):
+                if blocked == 'parent' and now > 0:
+                    raise urllib.error.HTTPError('/parent', 429, 'limited', {'Retry-After': '5'}, None)
+                return (dict(self.p, status='completed', conclusion='cancelled')
+                        if blocked == 'selector' and now > 0 else self.p)
+
+            def selector(*_, **__):
+                if blocked == 'selector':
+                    raise urllib.error.HTTPError('/selector', 429, 'limited', {'Retry-After': '5'}, None)
+                return (self.selector(status='completed', conclusion='failure')
+                        if now >= 6 else self.selector())
+
+            def artifact(*_):
+                nonlocal artifact_reads
+                artifact_reads += 1
+                if artifact_reads % 2:
+                    raise urllib.error.HTTPError('/artifact', 429, 'limited', {'Retry-After': '5'}, None)
+                return None
+
+            with self.subTest(blocked=blocked), patch.object(s, 'WORKER_ADMISSION_SECONDS', 200), \
+                 patch.object(s, 'run', side_effect=parent), patch.object(s, 'selector_job', side_effect=selector), \
+                 patch.object(s, 'reconcile_child_meta'), patch.object(s, 'artifact', side_effect=artifact), \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+                expected = 'parent' if blocked == 'selector' else 'selector'
+                with self.assertRaisesRegex(ValueError, f'{expected} .*no PR code executed'):
+                    s.wait_for_grant(self.t, 51, 'cs')
+            self.assertLess(now, 150)
+            self.assertGreater(artifact_reads, 2)
+
+    def test_cleanup_inherits_the_actual_cooldown_near_a_deadline(self):
+        for hint, remaining, expected in ((70, 100, 70), (150, 100, 150)):
+            with self.subTest(hint=hint), tempfile.TemporaryDirectory() as tmp, \
+                 patch.dict(os.environ, {'GITHUB_ENV': str(Path(tmp, 'env'))}), \
+                 patch.object(s.time, 'time', return_value=1000):
+                delay, _ = s.rate_limit_pause(hint, 120, remaining=remaining)
+                self.assertEqual(delay, expected)
+                self.assertEqual(Path(tmp, 'env').read_text().strip(), f'COVERAGE_API_RETRY_AT={1000 + expected}')
 
     def test_endpoint_throttle_limits_liveness_poll_frequency(self):
-        for limit, stopped_at, expected in ((130, None, [5, 35, 65, 95, 125]),
-                                             (119, 96, [5, 35, 65, 95, 115])):
+        for limit, stopped_at, expected in ((130, None, [5, 35, 75, 116.25]),
+                                             (119, 96, [5, 35, 75, 108])):
             now, selectors, parents = 0, [], []
 
             def sleep(seconds):
@@ -1055,7 +1193,7 @@ class ParentAdmission(unittest.TestCase):
                 self.assertEqual(s.check_parent_stopped(ticket), (s.GRANT_SELECTOR_POLL_SECONDS, False))
 
     def test_liveness_probe_throttle_does_not_starve_the_required_read(self):
-        for code, hint, pause in ((429, 5, 5), (503, 60, 60), (404, 60, 60), (403, None, 60)):
+        for code, hint, pause in ((429, 5, 10), (503, 60, 60), (404, 60, 60), (403, None, 60)):
             now = 0
             reads = []
 
@@ -1100,7 +1238,7 @@ class ParentAdmission(unittest.TestCase):
              patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
             with self.assertRaisesRegex(s.AdmissionDeadlineExceeded, 'no PR code executed'):
                 s.wait_for_grant(self.t, 51, 'cs')
-        self.assertEqual(reads, [0, 5, 10, 15, 20])
+        self.assertEqual(reads, [0, 5, 15, 20])
         artifact.assert_not_called()
 
     def test_admission_backoff_grows_until_read_succeeds(self):
@@ -1171,8 +1309,8 @@ class ParentAdmission(unittest.TestCase):
                     self.assertEqual(parent_reads[:3], [0, 0, 60])
                     self.assertIn(180, parent_reads)
                     self.assertEqual(parent_reads[-1], 240)
-                    self.assertEqual(selector_reads, [0, 180, 240, 240])
-                    self.assertEqual(sleeps, [60, 120, 60])
+                    self.assertEqual(selector_reads, [0, 120, 180, 240, 240])
+                    self.assertEqual(sleeps, [60, 60, 60, 60])
 
     def test_admission_deadline_bounds_parent_and_selector_io_during_artifact_retry(self):
         parent_path = '/actions/runs/42'
