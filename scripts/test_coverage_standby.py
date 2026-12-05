@@ -1487,7 +1487,7 @@ try:
         with s.admission_window(deadline=deadline):
             if target == 'api':
                 s.find_dispatched_worker({}, 'cs', '2026-01-01T00:00:00Z',
-                                         dict(candidates=None, retry_until={}, identities={}))
+                                         dict(candidates=None, retry_until={}, identities={}, deferred=set()))
             elif target == 'error':
                 s.required_admission_read(s.one, '/slow')
             else:
@@ -3537,6 +3537,55 @@ class ShortWorkerTitle(unittest.TestCase):
         self.remember.assert_called_once_with(51, 'cs')
         post.assert_called_once()
 
+    def test_204_advances_past_unready_candidates_with_a_narrow_quota(self):
+        for state in ('empty', 'incomplete', 'pending marker', '404'):
+            now, counts, reads = [0], {}, []
+            other_ids = range(52, 64) if state == 'empty' else (52, 53)
+            others = [dict(self.meta, id=n) for n in other_ids]
+            self.remember.reset_mock()
+
+            def request(name):
+                period = int(now[0] // 5)
+                counts[period] = counts.get(period, 0) + 1
+                if counts[period] > 2:
+                    raise urllib.error.HTTPError('/actions', 429, 'limited', {'Retry-After': '5'}, None)
+                reads.append(name)
+
+            def one(path):
+                if '/actions/workflows/' in path:
+                    request('list')
+                    return {'workflow_runs': others + [self.meta]}
+                candidate = int(path.split('/')[3])
+                request(candidate)
+                if candidate == 51:
+                    return {'total_count': 1, 'jobs': [self.marker]}
+                if state == '404':
+                    raise urllib.error.HTTPError(path, 404, 'not yet indexed', None, None)
+                if state == 'empty':
+                    return {'total_count': 0, 'jobs': []}
+                if state == 'incomplete':
+                    return {'total_count': 1, 'jobs': []}
+                marker = dict(self.marker, run_id=candidate, status='queued', conclusion=None)
+                return {'total_count': 1, 'jobs': [marker]}
+
+            def parent(*_args, **_kwargs):
+                request('parent')
+
+            def run(_candidate):
+                request('worker')
+                return self.meta
+
+            with self.subTest(state=state), patch.object(s, 'parent_meta', side_effect=parent), \
+                 patch.object(s, 'api', return_value=({}, 0)) as post, patch.object(s, 'one', side_effect=one), \
+                 patch.object(s, 'run', side_effect=run), \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now[0]), \
+                 patch.object(s.time, 'sleep', side_effect=lambda delay: now.__setitem__(0, now[0] + delay)):
+                self.assertEqual(self.dispatch(deadline=100), (51, 'cs', self.first_observation, ANY))
+            self.assertTrue(all(reads.count(n) == 1 for n in other_ids))
+            self.assertEqual(reads.count(51), 2)
+            self.remember.assert_called_once_with(51, 'cs')
+            post.assert_called_once()
+
     def test_204_scans_many_candidates_with_a_narrow_quota(self):
         now, counts, reads = [0], {}, []
         others = [dict(self.meta, id=n) for n in range(52, 64)]
@@ -3606,6 +3655,105 @@ class ShortWorkerTitle(unittest.TestCase):
         self.assertEqual([at for at, path in reads if '/53/' in path], [0, 5])
         self.assertEqual(now, 5)
         post.assert_called_once()
+
+    def test_204_keeps_candidate_cooldown_if_the_run_disappears_and_reappears(self):
+        now, reads, pages = [0], [], []
+        other = dict(self.meta, id=52)
+
+        def one(path):
+            if '/actions/workflows/' in path:
+                pages.append(now[0])
+                return {'workflow_runs': [other] if now[0] != 5 else []}
+            reads.append(now[0])
+            if now[0] < 40:
+                raise urllib.error.HTTPError(path, 404, 'unavailable', {'Retry-After': '40'}, None)
+            marker = dict(self.marker, run_id=52)
+            return {'total_count': 1, 'jobs': [marker]}
+
+        scan = {'candidates': None, 'retry_until': {}, 'identities': {}, 'deferred': set()}
+        with patch.object(s, 'one', side_effect=one), patch.object(s.time, 'monotonic', side_effect=lambda: now[0]):
+            for now[0] in (0, 5, 10):
+                self.assertIsNone(s.find_dispatched_worker(self.ticket, 'cs', 'recent', scan)[0])
+            self.assertEqual(scan['retry_until'], {52: 40})
+            now[0] = 40
+            self.assertEqual(s.find_dispatched_worker(self.ticket, 'cs', 'recent', scan)[0], 52)
+        self.assertEqual(pages, [0, 5, 10, 40])
+        self.assertEqual(reads, [0, 40])
+
+    def test_204_candidate_cooldown_capacity_fails_closed(self):
+        scan = {'candidates': [dict(self.meta, id=52)], 'retry_until': {53: 40, 54: 40},
+                'identities': {}, 'deferred': set()}
+        error = urllib.error.HTTPError('/jobs', 404, 'unavailable', {'Retry-After': '40'}, None)
+        with patch.object(s, 'MAX_CANDIDATE_COOLDOWNS', 2), patch.object(s, 'one', side_effect=error), \
+             patch.object(s.time, 'monotonic', return_value=0):
+            with self.assertRaisesRegex(ValueError, 'too many active candidate cooldowns; no worker granted'):
+                s.find_dispatched_worker(self.ticket, 'cs', 'recent', scan)
+        self.assertEqual(scan['retry_until'], {53: 40, 54: 40})
+
+    def test_204_multiple_service_errors_pause_probes_and_check_parent(self):
+        others = [dict(self.meta, id=n) for n in (52, 53)]
+        cases = ((('40', '60'), 0, 60, False), (('40', '60'), 0, 60, True),
+                 ((None, None), 0, 5, False), (('invalid', None), 0, 60, False),
+                 (('60', '10'), 20, 60, False))
+        for hints, second_latency, ready_at, stopped in cases:
+            now, reads = [0], []
+            self.remember.reset_mock()
+
+            def one(path):
+                if '/actions/workflows/' in path:
+                    return {'workflow_runs': others + [self.meta]}
+                candidate = int(path.split('/')[3])
+                reads.append((now[0], candidate))
+                if candidate in (52, 53):
+                    if candidate == 53:
+                        now[0] += second_latency
+                    hint = hints[candidate - 52]
+                    raise urllib.error.HTTPError(path, 503, 'unavailable',
+                                                 {'Retry-After': hint} if hint else None, None)
+                return {'total_count': 1, 'jobs': [self.marker]}
+
+            def parent(*_args, **_kwargs):
+                if stopped and now[0] > 0:
+                    raise ValueError('parent stopped')
+
+            with self.subTest(hints=hints, latency=second_latency, stopped=stopped), \
+                 patch.object(s, 'parent_meta', side_effect=parent), \
+                 patch.object(s, 'api', return_value=({}, 0)) as post, patch.object(s, 'one', side_effect=one), \
+                 patch.object(s, 'run', return_value=self.meta), patch.object(s.time, 'monotonic', side_effect=lambda: now[0]), \
+                 patch.object(s.time, 'sleep', side_effect=lambda delay: now.__setitem__(0, now[0] + delay)):
+                if stopped:
+                    with self.assertRaisesRegex(ValueError, 'parent stopped'):
+                        self.dispatch(deadline=200)
+                    self.remember.assert_not_called()
+                else:
+                    self.assertEqual(self.dispatch(deadline=200), (51, 'cs', self.first_observation, ANY))
+                    self.remember.assert_called_once_with(51, 'cs')
+            self.assertEqual(reads[:2], [(0, 52), (0, 53)])
+            self.assertTrue(all(at >= ready_at for at, candidate in reads if candidate == 51))
+            self.assertEqual(now[0], ready_at)
+            post.assert_called_once()
+
+    def test_204_successful_probe_prevents_unnecessary_service_pause(self):
+        others = [dict(self.meta, id=n) for n in (52, 53, 54)]
+        reads = []
+
+        def one(path):
+            if '/actions/workflows/' in path:
+                return {'workflow_runs': others + [self.meta]}
+            candidate = int(path.split('/')[3])
+            reads.append(candidate)
+            if candidate in (52, 54):
+                raise urllib.error.HTTPError(path, 503, 'unavailable', {'Retry-After': '60'}, None)
+            return {'total_count': 1, 'jobs': [self.marker]} if candidate == 51 else {'total_count': 0, 'jobs': []}
+
+        with patch.object(s, 'parent_meta'), patch.object(s, 'api', return_value=({}, 0)) as post, \
+             patch.object(s, 'one', side_effect=one), patch.object(s, 'run', return_value=self.meta), \
+             patch.object(s.time, 'sleep') as sleep:
+            self.assertEqual(self.dispatch(), (51, 'cs', self.first_observation, ANY))
+        self.assertEqual(reads, [52, 53, 54, 51, 51])
+        self.remember.assert_called_once_with(51, 'cs')
+        post.assert_called_once()
+        sleep.assert_not_called()
 
     def test_204_treats_exhausted_quota_on_a_404_as_global(self):
         other = dict(self.meta, id=52)
