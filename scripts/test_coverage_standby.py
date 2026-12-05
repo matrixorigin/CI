@@ -1216,14 +1216,46 @@ class ParentAdmission(unittest.TestCase):
             self.assertLess(now, 150)
             self.assertGreater(artifact_reads, 2)
 
-    def test_cleanup_inherits_the_actual_cooldown_near_a_deadline(self):
-        for hint, remaining, expected in ((70, 100, 70), (150, 100, 150)):
+    def test_cleanup_inherits_the_server_cooldown_not_the_client_backoff(self):
+        for hint, remaining, expected, cleanup in ((0, 100, 60, 60), (5, 100, 50, 5),
+                                                   (70, 100, 70, 70), (150, 100, 150, 150)):
             with self.subTest(hint=hint), tempfile.TemporaryDirectory() as tmp, \
                  patch.dict(os.environ, {'GITHUB_ENV': str(Path(tmp, 'env'))}), \
                  patch.object(s.time, 'time', return_value=1000):
                 delay, _ = s.rate_limit_pause(hint, 120, remaining=remaining)
                 self.assertEqual(delay, expected)
-                self.assertEqual(Path(tmp, 'env').read_text().strip(), f'COVERAGE_API_RETRY_AT={1000 + expected}')
+                self.assertEqual(Path(tmp, 'env').read_text().strip(), f'COVERAGE_API_RETRY_AT={1000 + cleanup}')
+
+    def test_interrupted_client_backoff_still_allows_worker_cleanup(self):
+        now, sleeps = [1000], []
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            root.joinpath('reservation.json').write_text(json.dumps(dict(
+                ticket=self.t, child=51, pool='cs', nonce='test-nonce')))
+            env = dict(RUNNER_TEMP=tmp, GITHUB_ENV=str(root / 'env'), GITHUB_RUN_ID='42',
+                       GITHUB_RUN_ATTEMPT='1', GROUP='0', PR='32922', HEAD=self.sha, SOURCE=self.src, CHILD='')
+
+            def sleep(seconds):
+                sleeps.append(seconds)
+                if len(sleeps) == 6:
+                    raise SystemExit('selector cancelled during backoff')
+                now[0] += seconds
+
+            def throttled():
+                raise urllib.error.HTTPError('/actions', 429, 'limited', {'Retry-After': '5'}, None)
+
+            with patch.dict(os.environ, env), patch.object(s.time, 'time', side_effect=lambda: now[0]), \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now[0]), patch.object(s.time, 'sleep', side_effect=sleep), \
+                 patch.object(s, 'reconcile_child_meta', return_value={'status': 'queued'}), \
+                 patch.object(s, 'request_cancellation', return_value=True) as cancel:
+                with self.assertRaises(SystemExit):
+                    s.read_worker('selected worker', throttled, deadline=2000)
+                self.assertEqual(sleeps, [5, 10, 20, 40, 80, 120])
+                # The Actions runner applies GITHUB_ENV after the interrupted step.
+                os.environ.update(line.split('=', 1) for line in root.joinpath('env').read_text().splitlines())
+                s.revoke()
+            self.assertEqual(sleeps[-1], 5)
+            cancel.assert_called_once()
 
     def test_endpoint_throttle_limits_liveness_poll_frequency(self):
         for limit, stopped_at, expected in ((130, None, [5, 35, 102.5]),
@@ -1454,7 +1486,8 @@ try:
     else:
         with s.admission_window(deadline=deadline):
             if target == 'api':
-                s.find_dispatched_worker({}, 'cs', '2026-01-01T00:00:00Z', {})
+                s.find_dispatched_worker({}, 'cs', '2026-01-01T00:00:00Z',
+                                         dict(candidates=None, retry_until={}, identities={}))
             elif target == 'error':
                 s.required_admission_read(s.one, '/slow')
             else:
@@ -1919,7 +1952,7 @@ class Queue(unittest.TestCase):
             self.assertEqual(events, ['dispatch','cancel','confirmed','dispatch'])
             self.assertEqual((r,s.digest(nonce)),(102,dispatched[1]['key']))
             self.assertNotEqual(dispatched[0]['key'],dispatched[1]['key'])
-            observe.assert_called_once_with(102, t, pools[1])
+            observe.assert_called_once_with(102, t, pools[1], jobs=ANY)
             self.assertIsNone(job)
 
     def test_revision_retry_fails_closed(self):
@@ -3203,31 +3236,24 @@ class ShortWorkerTitle(unittest.TestCase):
                            status='in_progress', conclusion=None, labels=[s.capacity.LABEL],
                            runner_id=3, runner_name='cs-jed-nc-n1-pr-v1-abc-runner-def')
         complete = {'total_count': 2, 'jobs': [self.marker, reservation]}
-        for stage in ('identity', 'observation'):
-            post, identity_reads, observation_reads = [], [], []
+        for partial in ([self.marker], [reservation]):
+            post, reads = [], []
 
             def one(path):
-                identity_reads.append(path)
-                if stage == 'identity' and len(identity_reads) == 1:
-                    return {'total_count': 2, 'jobs': [self.marker]}
-                return complete
+                reads.append(path)
+                return {'total_count': 2, 'jobs': partial} if len(reads) == 1 else complete
 
             def api(path, payload=None):
-                if payload is not None:
-                    post.append(path)
-                    return {'workflow_run_id': 51}, 0
-                observation_reads.append(path)
-                if stage == 'observation' and len(observation_reads) == 1:
-                    return {'total_count': 2, 'jobs': [reservation]}, 0
-                return complete, 0
+                self.assertIsNotNone(payload)
+                post.append(path)
+                return {'workflow_run_id': 51}, 0
 
-            with self.subTest(stage=stage), patch.object(s, 'parent_meta'), patch.object(s, 'api', side_effect=api), \
+            with self.subTest(partial=partial), patch.object(s, 'parent_meta'), patch.object(s, 'api', side_effect=api), \
                  patch.object(s, 'one', side_effect=one), patch.object(s, 'run', return_value=self.meta), \
                  patch.object(s, 'observe', side_effect=self.real_observe), patch.object(s.time, 'sleep') as sleep:
                 self.assertEqual(self.dispatch(), (51, 'cs', reservation, ANY))
             self.assertEqual(len(post), 1)
-            self.assertEqual(len(identity_reads), 2)
-            self.assertEqual(len(observation_reads), 1 if stage == 'identity' else 2)
+            self.assertEqual(len(reads), 2)
             sleep.assert_called_once_with(5)
 
     def test_incomplete_or_invalid_jobs_never_establish_identity(self):
@@ -3357,10 +3383,45 @@ class ShortWorkerTitle(unittest.TestCase):
         self.assertEqual(len(jobs_read), 3)
         sleep.assert_called_once_with(5)
 
+    def test_reservation_storage_failure_never_grants_or_redispatches(self):
+        for returned_id, operation in ((False, 'write'), (False, 'replace'), (True, 'write'), (True, 'replace')):
+            ticket = dict(self.ticket)
+            original_write, original_replace = Path.write_text, Path.replace
+
+            def one(path):
+                if path == '/git/ref/heads/main':
+                    return {'object': {'sha': 'b' * 40}}
+                if '/actions/workflows/' in path:
+                    return {'workflow_runs': [self.meta]}
+                marker = dict(self.marker, name=s.title(ticket, 'cs') + s.IDENTITY_SUFFIX)
+                return {'total_count': 1, 'jobs': [marker]}
+
+            def write(path, *args, **kwargs):
+                if operation == 'write' and path.name == 'reservation.tmp':
+                    raise OSError('injected disk failure')
+                return original_write(path, *args, **kwargs)
+
+            def replace(path, *args, **kwargs):
+                if operation == 'replace' and path.name == 'reservation.tmp':
+                    raise OSError('injected disk failure')
+                return original_replace(path, *args, **kwargs)
+
+            response = {'workflow_run_id': 51} if returned_id else {}
+            with self.subTest(returned_id=returned_id, operation=operation), tempfile.TemporaryDirectory() as root, \
+                 patch.dict(os.environ, {'RUNNER_TEMP': root}), patch.object(s, 'parent_meta'), \
+                 patch.object(s, 'api', return_value=(response, 0)) as post, patch.object(s, 'one', side_effect=one), \
+                 patch.object(Path, 'write_text', new=write), patch.object(Path, 'replace', new=replace):
+                with self.assertRaisesRegex(RuntimeError, 'persist worker reservation; no worker granted') as error:
+                    s.reserve(ticket, lambda _: (s.capacity.LABEL, float('inf')), float('inf'))
+                self.assertIsInstance(error.exception.__cause__, OSError)
+                self.assertFalse(Path(root, 'reservation.json').exists())
+                self.assertFalse(Path(root, 'grant.json').exists())
+            post.assert_called_once()
+
     def test_204_unindexed_candidate_does_not_block_other_workers(self):
         other = dict(self.meta, id=52)
         for code, hint, persistent in ((404, '40', False), (404, '40', True),
-                                       (404, 'invalid', True), (503, '40', False)):
+                (404, 'invalid', True), (408, '40', True), (503, '40', False), (503, '40', True)):
             requests = []
             self.remember.reset_mock()
 
@@ -3380,11 +3441,142 @@ class ShortWorkerTitle(unittest.TestCase):
                 self.assertEqual(self.dispatch(), (51, 'cs', self.first_observation, ANY))
             post.assert_called_once()
             self.remember.assert_called_once_with(51, 'cs')
-            if code == 404:
-                sleep.assert_not_called()
-                self.assertEqual(sum('/52/' in path for path in requests), 1)
-            else:
-                sleep.assert_called_once_with(40)
+            sleep.assert_not_called()
+            self.assertEqual(sum('/52/' in path for path in requests), 1)
+
+    def test_204_narrow_quota_preserves_scan_progress_and_revalidates_the_worker(self):
+        reservation = dict(run_id=51, run_attempt=1, name='cs / Coverage reservation CS group 0',
+                           status='queued', conclusion=None, labels=[s.capacity.LABEL], runner_id=0, runner_name='')
+        for quota, target_first, outcome in ((2, False, 'success'), (2, True, 'success'),
+                (3, False, 'success'), (2, True, 'duplicate'), (2, False, 'parent stopped')):
+            now, counts, reads = [0], {}, []
+            other = dict(self.meta, id=52)
+            other_ticket = self.ticket if outcome == 'duplicate' else dict(self.ticket, parent=43)
+            other_marker = dict(self.marker, run_id=52, name=s.title(other_ticket, 'cs') + s.IDENTITY_SUFFIX)
+            candidates = [self.meta, other] if target_first else [other, self.meta]
+            self.remember.reset_mock()
+
+            def request(kind):
+                period = int(now[0] // 5)
+                counts[period] = counts.get(period, 0) + 1
+                status = 200 if counts[period] <= quota else 429
+                reads.append((now[0], kind, status))
+                if status == 429:
+                    raise urllib.error.HTTPError('/actions', 429, 'limited', {'Retry-After': '5'}, None)
+
+            def one(path):
+                if '/actions/workflows/' in path:
+                    request('list')
+                    return {'workflow_runs': candidates}
+                if '/52/' in path:
+                    request('other jobs')
+                    return {'total_count': 1, 'jobs': [other_marker]}
+                request('selected jobs')
+                return {'total_count': 2, 'jobs': [self.marker, reservation]}
+
+            def parent(*_args, **_kwargs):
+                request('parent')
+                if outcome == 'parent stopped' and now[0] >= 10:
+                    raise ValueError('parent stopped')
+
+            def run(_):
+                request('selected run')
+                return self.meta
+
+            def sleep(seconds):
+                now[0] += seconds
+
+            with self.subTest(quota=quota, target_first=target_first, outcome=outcome), \
+                 patch.object(s, 'parent_meta', side_effect=parent), patch.object(s, 'api', return_value=({}, 0)) as post, \
+                 patch.object(s, 'one', side_effect=one), patch.object(s, 'run', side_effect=run), \
+                 patch.object(s, 'observe', side_effect=self.real_observe), patch.object(s.secrets, 'randbelow', return_value=0), \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now[0]), patch.object(s.time, 'sleep', side_effect=sleep):
+                if outcome == 'success':
+                    self.assertEqual(self.dispatch(deadline=1000), (51, 'cs', reservation, ANY))
+                    self.remember.assert_called_once_with(51, 'cs')
+                    # Discovery and final revalidation use distinct snapshots;
+                    # identity and observation share the latter.
+                    self.assertEqual(sum(kind == 'selected jobs' and status == 200 for _, kind, status in reads), 2)
+                    self.assertLessEqual(now[0], 60)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'duplicate dispatch' if outcome == 'duplicate' else outcome):
+                        self.dispatch(deadline=1000)
+                    if outcome == 'duplicate':
+                        self.remember.assert_not_called()
+                    else:
+                        # The discovered worker remains owned by cleanup;
+                        # dispatch never returns it for admission.
+                        self.remember.assert_called_once_with(51, 'cs')
+            post.assert_called_once()
+            self.assertLess(now[0], 1000)
+            for (at, _, status), (next_at, _, _) in zip(reads, reads[1:]):
+                if status == 429:
+                    self.assertGreaterEqual(next_at - at, 5, reads)
+
+    def test_204_refreshes_the_page_after_a_throttled_scan_completes(self):
+        now, listings = [0], []
+        other = dict(self.meta, id=52)
+        marker = dict(self.marker, run_id=52, name=s.title(dict(self.ticket, parent=43), 'cs') + s.IDENTITY_SUFFIX)
+
+        def one(path):
+            if '/actions/workflows/' in path:
+                listings.append(now[0])
+                return {'workflow_runs': [other] + ([self.meta] if now[0] >= 5 else [])}
+            if '/52/' in path:
+                if now[0] == 0:
+                    raise urllib.error.HTTPError(path, 429, 'limited', {'Retry-After': '5'}, None)
+                return {'total_count': 1, 'jobs': [marker]}
+            return {'total_count': 1, 'jobs': [self.marker]}
+
+        with patch.object(s, 'parent_meta'), patch.object(s, 'api', return_value=({}, 0)) as post, \
+             patch.object(s, 'one', side_effect=one), patch.object(s, 'run', return_value=self.meta), \
+             patch.object(s.time, 'monotonic', side_effect=lambda: now[0]), \
+             patch.object(s.time, 'sleep', side_effect=lambda delay: now.__setitem__(0, now[0] + delay)):
+            self.assertEqual(self.dispatch(deadline=100), (51, 'cs', self.first_observation, ANY))
+        self.assertEqual(listings, [0, 10])
+        self.remember.assert_called_once_with(51, 'cs')
+        post.assert_called_once()
+
+    def test_204_scans_many_candidates_with_a_narrow_quota(self):
+        now, counts, reads = [0], {}, []
+        others = [dict(self.meta, id=n) for n in range(52, 64)]
+
+        def request(kind):
+            period = int(now[0] // 5)
+            counts[period] = counts.get(period, 0) + 1
+            status = 200 if counts[period] <= 2 else 429
+            reads.append((now[0], kind, status))
+            if status == 429:
+                raise urllib.error.HTTPError('/actions', 429, 'limited', {'Retry-After': '5'}, None)
+
+        def one(path):
+            if '/actions/workflows/' in path:
+                request('list')
+                return {'workflow_runs': others + [self.meta]}
+            run_id = int(path.split('/')[3])
+            request(f'jobs {run_id}')
+            ticket = self.ticket if run_id == 51 else dict(self.ticket, parent=run_id)
+            marker = dict(self.marker, run_id=run_id, name=s.title(ticket, 'cs') + s.IDENTITY_SUFFIX)
+            return {'total_count': 1, 'jobs': [marker]}
+
+        def parent(*_args, **_kwargs):
+            request('parent')
+
+        def run(_):
+            request('worker')
+            return self.meta
+
+        with patch.object(s, 'parent_meta', side_effect=parent), patch.object(s, 'api', return_value=({}, 0)) as post, \
+             patch.object(s, 'one', side_effect=one), patch.object(s, 'run', side_effect=run), \
+             patch.object(s.time, 'monotonic', side_effect=lambda: now[0]), \
+             patch.object(s.time, 'sleep', side_effect=lambda delay: now.__setitem__(0, now[0] + delay)):
+            self.assertEqual(self.dispatch(deadline=600), (51, 'cs', self.first_observation, ANY))
+        self.assertLess(now[0], 120)
+        self.assertEqual(sum(kind == 'list' and status == 200 for _, kind, status in reads), 1)
+        self.assertEqual(sum(kind.startswith('jobs ') and kind != 'jobs 51' and status == 200
+                             for _, kind, status in reads), 12)
+        self.remember.assert_called_once_with(51, 'cs')
+        post.assert_called_once()
 
     def test_204_keeps_candidate_cooldown_through_a_global_throttle(self):
         others = [dict(self.meta, id=52), dict(self.meta, id=53)]

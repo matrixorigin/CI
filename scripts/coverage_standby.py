@@ -241,11 +241,12 @@ def metadata_poll_delay(minimum, attempts, remaining, *, fast_polls=3):
     return max(minimum, min(delay, remaining - WORKER_METADATA_POLL_SECONDS))
 
 
-def identity_title(r, m):
+def identity_title(r, m, *, jobs=None):
     display = m["display_title"]
     if not re.fullmatch(r"GROUP[01]", display):
         return display
-    data = one(f"/actions/runs/{r}/attempts/1/jobs?per_page={WORKER_JOBS_PER_PAGE}")
+    data = (one(f"/actions/runs/{r}/attempts/1/jobs?per_page={WORKER_JOBS_PER_PAGE}")
+            if jobs is None else jobs())
     marked = [j for j in worker_jobs(data) if j["name"].endswith(IDENTITY_SUFFIX)]
     if not marked:
         raise WorkerIdentityPending("worker identity is not indexed")
@@ -461,10 +462,11 @@ def rate_limit_pause(hint, previous, *, remaining):
     # shortening GitHub's cooldown (or the no-hint fallback).
     if minimum < remaining <= delay:
         delay = max(minimum, remaining / 2)
-    # Cleanup runs in a separate Actions step, even if this one is interrupted.
+    # Cleanup runs in a separate Actions step. Preserve the server's minimum
+    # cooldown, not this reader's longer client backoff.
     if env := os.environ.get("GITHUB_ENV"):
         with open(env, "a") as output:
-            print(f"COVERAGE_API_RETRY_AT={time.time() + delay}", file=output)
+            print(f"COVERAGE_API_RETRY_AT={time.time() + minimum}", file=output)
     # A server-directed wait longer than our cap already spans a full cooldown.
     return delay, 0 if hint and hint > RATE_LIMIT_MAX_BACKOFF_SECONDS else backoff
 
@@ -602,7 +604,7 @@ def is_worker_run(r, m):
             and m["head_branch"] == WORKER_REF)
 
 
-def child_meta(r, t, pool, revision):
+def child_meta(r, t, pool, revision, *, jobs=None):
     """Read the exact worker and require its workflow revision when supplied."""
     m = run(r)
     check(is_worker_run(r, m), "dedicated worker identity mismatch")
@@ -610,7 +612,7 @@ def child_meta(r, t, pool, revision):
     if display is None:
         raise WorkerDisplayTitleMismatch("dedicated worker identity mismatch: display title is missing")
     check(isinstance(display, str), "invalid worker display title")
-    canonical = identity_title(r, m)
+    canonical = identity_title(r, m, jobs=jobs)
     expected = title(t, pool)
     if canonical == display and canonical != expected:
         raise WorkerDisplayTitleMismatch("dedicated worker identity mismatch: display title differs from ticket")
@@ -624,10 +626,10 @@ def child_meta(r, t, pool, revision):
     return m
 
 
-def reconcile_child_meta(r, t, pool, revision, *, wait_for_display_title):
+def reconcile_child_meta(r, t, pool, revision, *, wait_for_display_title, jobs=None):
     """Classify only retryable read failures, without accepting partial identity."""
     try:
-        return child_meta(r, t, pool, revision)
+        return child_meta(r, t, pool, revision, jobs=jobs)
     except urllib.error.HTTPError as error:
         headers = error.headers or {}
         if error.code != 404 or headers.get("Retry-After") is not None or throttle_headers(error, headers):
@@ -677,11 +679,14 @@ def unassigned(job):
             and "runner_name" in job and job["runner_name"] in (None, ""))
 
 
-def observe(r, t, pool, *, cache=None):
+def observe(r, t, pool, *, cache=None, jobs=None):
     site, scale_set = t.get("site"), t.get("scale_set")
     get = api if cache is None else partial(api, cache=cache)
     try:
-        data, _ = get(f"/actions/runs/{r}/attempts/1/jobs?per_page={WORKER_JOBS_PER_PAGE}")
+        if jobs is None:
+            data, _ = get(f"/actions/runs/{r}/attempts/1/jobs?per_page={WORKER_JOBS_PER_PAGE}")
+        else:
+            data = jobs()
     except urllib.error.HTTPError as error:
         if throttle_headers(error, error.headers or {}):
             raise
@@ -727,18 +732,28 @@ def observe(r, t, pool, *, cache=None):
     return job
 
 
-def find_dispatched_worker(t, pool, recent, candidate_retry_until):
+def find_dispatched_worker(t, pool, recent, scan):
     # Only a full ticket identifies a run when GitHub returns 204.
-    page = one(f"/actions/workflows/{WORKER}/runs?" + urlencode(
-        dict(event="workflow_dispatch", branch=WORKER_REF, created=f">={recent}", per_page=100)))
+    if scan["candidates"] is None:
+        page = one(f"/actions/workflows/{WORKER}/runs?" + urlencode(
+            dict(event="workflow_dispatch", branch=WORKER_REF, created=f">={recent}", per_page=100)))
+        candidates = page["workflow_runs"]
+        check(isinstance(candidates, list) and len(candidates) <= 100, "invalid dispatch discovery page")
+        scan["candidates"] = candidates
     admission_remaining()
     ids = []
     next_candidate = None
     now = time.monotonic()
+    candidates = scan["candidates"]
+    candidate_retry_until, identities = scan["retry_until"], scan["identities"]
+    present = {candidate.get("id") for candidate in candidates}
     for candidate_id, retry_at in tuple(candidate_retry_until.items()):
-        if retry_at <= now:
+        if candidate_id not in present or retry_at <= now:
             del candidate_retry_until[candidate_id]
-    for candidate in page["workflow_runs"]:
+    for candidate_id in tuple(identities):
+        if candidate_id not in present:
+            del identities[candidate_id]
+    for candidate in candidates:
         admission_remaining()
         display = candidate.get("display_title")
         if display == title(t, pool):
@@ -751,30 +766,32 @@ def find_dispatched_worker(t, pool, recent, candidate_retry_until):
                 continue
             candidate_retry_until.pop(candidate_id, None)
             try:
-                if identity_title(candidate_id, candidate) == title(t, pool):
+                canonical = identities.get(candidate_id)
+                if canonical is None:
+                    canonical = identity_title(candidate_id, candidate)
+                    # A completed skipped identity marker is immutable for
+                    # this attempt. Reuse it only during this dispatch.
+                    identities[candidate_id] = canonical
+                if canonical == title(t, pool):
                     ids.append(candidate_id)
             except urllib.error.HTTPError as error:
                 if throttle_headers(error, error.headers or {}):
                     raise
-                if error.code == 404 and (error.headers or {}).get("Retry-After") is not None:
-                    # The missing run is only a discovery candidate. Defer
-                    # that endpoint while still checking the other candidates.
-                    try:
-                        delay = retry_hint(error, error.headers, rate_limited=False)
-                    except urllib.error.HTTPError:
-                        delay = RATE_LIMIT_FALLBACK_SECONDS
-                    finally:
-                        error.close()
+                if error.code not in (404, 408) and not 500 <= error.code <= 599:
+                    raise
+                # This candidate may be another parent's worker. Only
+                # an exact ticket match can move discovery forward. Honor an
+                # endpoint cooldown without blocking the other candidates.
+                try:
+                    delay = retry_hint(error, error.headers or {}, rate_limited=False)
+                except urllib.error.HTTPError:
+                    delay = RATE_LIMIT_FALLBACK_SECONDS
+                finally:
+                    error.close()
+                if delay is not None:
                     retry_at = time.monotonic() + delay
                     candidate_retry_until[candidate_id] = retry_at
                     next_candidate = retry_at if next_candidate is None else min(next_candidate, retry_at)
-                    continue
-                if ((error.headers or {}).get("Retry-After") is not None
-                        or (error.code not in (404, 408) and not 500 <= error.code <= 599)):
-                    raise
-                # This candidate may be another parent's worker. Only
-                # an exact ticket match can move discovery forward.
-                error.close()
             except WorkerIdentityPending:
                 # A display name cannot identify a worker. Ignore an
                 # unindexed run on this scan; it cannot block an exact
@@ -782,6 +799,9 @@ def find_dispatched_worker(t, pool, recent, candidate_retry_until):
                 continue
     admission_remaining()
     check(len(ids) <= 1, "duplicate dispatch; refusing to select")
+    # An incomplete scan survives throttling; a completed scan must refresh
+    # its page on the next poll so newly indexed workers can appear.
+    scan["candidates"] = None
     if ids:
         return ids[0], None
     return None, next_candidate
@@ -836,30 +856,43 @@ def dispatch(t, pick_label, revision, deadline, *, remember):
     check(time.monotonic() < indexing_deadline, "dispatch metadata window elapsed; no worker granted")
     pending = None
     reported = set()
-    candidate_retry_until = {}
+    scan = {"candidates": None, "retry_until": {}, "identities": {}}
     polls = rate_backoff = 0
+    checked_parent_after_throttle = False
     while polls < DISPATCH_METADATA_POLLS:
         delay = WORKER_METADATA_POLL_SECONDS
         throttled = False
         next_candidate = None
+        previously_known, undiscovered = len(scan["identities"]), r is None
         try:
-            if r is None:
-                with admission_window(indexing_deadline):
-                    r, next_candidate = find_dispatched_worker(t, pool, recent, candidate_retry_until)
+            with admission_window(indexing_deadline):
+                if r is None:
+                    r, next_candidate = find_dispatched_worker(t, pool, recent, scan)
+                    if r is not None:
+                        remember(r, pool)
+                        scan["retry_until"].clear()
+                        scan["identities"].clear()
+                    elif next_candidate is not None:
+                        pending = "worker candidate identity is not indexed"
                 if r is not None:
-                    remember(r, pool)
-                    candidate_retry_until.clear()
-                elif next_candidate is not None:
-                    pending = "worker candidate identity is not indexed"
-            if r is not None:
-                reconcile_child_meta(r, t, pool, revision, wait_for_display_title=(r == returned_id))
-                first_observation = observe(r, t, pool)
-                check(time.monotonic() < indexing_deadline, "dispatch metadata window elapsed; no worker granted")
-                print(f"{pool} group {t['group']}: https://github.com/{REPO}/actions/runs/{r}", flush=True)
-                return r, pool, first_observation, queued_at
+                    snapshot = None
+
+                    def jobs():
+                        nonlocal snapshot
+                        if snapshot is None:
+                            snapshot = one(f"/actions/runs/{r}/attempts/1/jobs?per_page={WORKER_JOBS_PER_PAGE}")
+                        return snapshot
+
+                    reconcile_child_meta(r, t, pool, revision, wait_for_display_title=(r == returned_id), jobs=jobs)
+                    first_observation = observe(r, t, pool, jobs=jobs)
+                    check(time.monotonic() < indexing_deadline, "dispatch metadata window elapsed; no worker granted")
+                    print(f"{pool} group {t['group']}: https://github.com/{REPO}/actions/runs/{r}", flush=True)
+                    return r, pool, first_observation, queued_at
         except (OSError, WorkerIdentityPending) as error:
             delay, throttled = metadata_read_retry(error)
             if throttled:
+                if len(scan["identities"]) > previously_known or (undiscovered and r is not None):
+                    rate_backoff = 0  # A newly verified identity is useful progress.
                 delay, rate_backoff = rate_limit_pause(delay, rate_backoff, remaining=deadline - time.monotonic())
                 if time.monotonic() + delay >= deadline:
                     raise WorkerReadThrottled("worker metadata cooldown exceeds the remaining selection budget") from error
@@ -888,7 +921,13 @@ def dispatch(t, pick_label, revision, deadline, *, remember):
         if time.monotonic() >= indexing_deadline:
             break
         before_parent = time.monotonic()
-        parent_meta(t, deadline=deadline)
+        # Alternate liveness checks with reconciliation after consecutive
+        # throttles so a narrow quota can make progress on both.
+        if throttled and checked_parent_after_throttle:
+            checked_parent_after_throttle = False
+        else:
+            parent_meta(t, deadline=deadline)
+            checked_parent_after_throttle = throttled
         indexing_deadline = min(deadline, indexing_deadline + time.monotonic() - before_parent)
         if time.monotonic() >= indexing_deadline:
             break
@@ -920,8 +959,11 @@ def reserve(t, pick_label, deadline):
             # Only grant.json can be published to authorize a worker.
             receipt = Path(os.environ["RUNNER_TEMP"], "reservation.json")
             staged = receipt.with_suffix(".tmp")
-            staged.write_text(json.dumps(dict(ticket=t, child=child, pool=pool, nonce=nonce)))
-            staged.replace(receipt)
+            try:
+                staged.write_text(json.dumps(dict(ticket=t, child=child, pool=pool, nonce=nonce)))
+                staged.replace(receipt)
+            except OSError as error:
+                raise RuntimeError("failed to persist worker reservation; no worker granted") from error
 
         try:
             r, pool, job, queued_at = dispatch(t, pick_label, rev, deadline, remember=remember)
