@@ -1557,6 +1557,7 @@ def _wait_for_grant(t, r, pool, window):
     # Identity retry hints and selector liveness have independent schedules.
     identity_not_before = 0
     identity_error_until = None
+    identity_cooldown_credit = 0
     while time.monotonic() < deadline:
         # The grant may arrive between liveness checks. Final admission
         # revalidates the parent and selector before any PR checkout.
@@ -1578,16 +1579,26 @@ def _wait_for_grant(t, r, pool, window):
                     print(f"worker {r} identity not ready; retrying while checking selector", flush=True)
                 if isinstance(error, WorkerIdentityPending):
                     identity_error_until = None
+                    identity_cooldown_credit = 0
                     identity_not_before = 0
                 elif isinstance(error, urllib.error.HTTPError) and error.code == 404:
                     identity_error_until = None
+                    identity_cooldown_credit = 0
                     identity_not_before = now + delay
                 else:
                     if identity_error_until is None:
                         identity_error_until = now + WORKER_READ_RECOVERY_SECONDS
+                    if (isinstance(error, urllib.error.HTTPError)
+                            and (error.headers or {}).get("Retry-After") is not None):
+                        # Allow one server-directed cooldown without allowing
+                        # repeated transient failures to extend the budget forever.
+                        credit = min(delay, WORKER_ADMISSION_SECONDS)
+                        if credit > identity_cooldown_credit:
+                            identity_error_until += credit - identity_cooldown_credit
+                            identity_cooldown_credit = credit
                     retry_until = min(deadline, identity_error_until)
                     delay = metadata_poll_delay(delay, identity_attempts, retry_until - now, fast_polls=1)
-                    if now + delay >= retry_until:
+                    if delay >= retry_until - now:
                         raise TimeoutError(f"worker {r} identity: worker metadata did not recover "
                                            "within the retry budget") from error
                     identity_not_before = now + delay
@@ -1607,20 +1618,19 @@ def _wait_for_grant(t, r, pool, window):
             WORKER_METADATA_POLL_SECONDS, identity_attempts, deadline - now))
         if not verified:
             interval = max(interval, identity_not_before - now)
-        cooldown = False
+        cooldown_delay = 0
         if check_liveness and time.monotonic() >= window.next_liveness_check:
             delay, cooldown = check_grant_selector(t)
             if cooldown:
                 window.probe_parent_first = True
                 delay, selector_backoff = rate_limit_pause(delay, selector_backoff, remaining=window.remaining())
-                interval = delay = max(interval, delay)
+                cooldown_delay = delay
                 print(f"worker {r}: selector lookup requested a cooldown; pausing admission reads", flush=True)
             else:
                 selector_backoff = 0
             now = time.monotonic()
             window.next_liveness_check = now + min(max(delay, GRANT_SELECTOR_POLL_SECONDS), deadline - now)
-        if not cooldown:
-            interval = min(interval, max(0, window.next_liveness_check - time.monotonic()))
+        interval = max(cooldown_delay, min(interval, max(0, window.next_liveness_check - time.monotonic())))
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(interval, remaining))

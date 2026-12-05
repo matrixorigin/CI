@@ -846,6 +846,66 @@ class ParentAdmission(unittest.TestCase):
             self.assertEqual(selectors, list(range(0, check_until, 30)))
             self.assertTrue(all(b - a >= retry_after for a, b in zip(reads, reads[1:])))
 
+    def test_worker_liveness_cooldown_does_not_inherit_identity_cooldown(self):
+        for hint, throttle, stopped_at in ((120, 5, 30), (900, 5, 30), (900, 60, 60)):
+            now, reads, selectors = [0], [], []
+
+            def run(_):
+                reads.append(now[0])
+                raise urllib.error.HTTPError('/worker/jobs', 404, 'not indexed', {'Retry-After': str(hint)}, None)
+
+            def selector(*_args, **_kwargs):
+                selectors.append(now[0])
+                if len(selectors) == 1:
+                    raise urllib.error.HTTPError('/parent/jobs', 429, 'limited', {'Retry-After': str(throttle)}, None)
+                return dict(status='completed', conclusion='failure')
+
+            with self.subTest(hint=hint, throttle=throttle), patch.object(s, 'parent_meta'), \
+                 patch.object(s, 'run', side_effect=run), patch.object(s, 'selector_job', side_effect=selector), \
+                 patch.object(s, 'admission_artifact') as artifact, \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now[0]), \
+                 patch.object(s.time, 'sleep', side_effect=lambda delay: now.__setitem__(0, now[0] + delay)):
+                with self.assertRaisesRegex(ValueError, 'selector completed \\(failure\\)'):
+                    s.wait_for_grant(self.t, 51, 'cs')
+                self.assertEqual(now[0], stopped_at)
+                self.assertEqual(reads, [0])
+                self.assertEqual(selectors, [0, stopped_at])
+                artifact.assert_not_called()
+
+    def test_worker_can_recover_after_one_bounded_service_cooldown(self):
+        for initial_transport_error, recover, hint in ((False, True, 120), (True, True, 120),
+                                                        (False, False, 120), (False, True, 900),
+                                                        (False, False, 900)):
+            now, reads, parents = [0], [], []
+            hint_at = 5 if initial_transport_error else 0
+
+            def run(_):
+                reads.append(now[0])
+                if initial_transport_error and now[0] == 0:
+                    raise OSError('connection reset')
+                if recover and now[0] >= hint_at + hint:
+                    return self.worker
+                raise urllib.error.HTTPError('/worker/jobs', 503, 'unavailable', {'Retry-After': str(hint)}, None)
+
+            with self.subTest(initial_transport_error=initial_transport_error, recover=recover, hint=hint), \
+                 patch.object(s, 'parent_meta', side_effect=lambda *_: parents.append(now[0])), \
+                 patch.object(s, 'run', side_effect=run), patch.object(s, 'selector_job', return_value=None), \
+                 patch.object(s, 'admission_artifact', return_value=self.grant) as artifact, \
+                 patch.object(s.secrets, 'randbelow', return_value=0), \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now[0]), \
+                 patch.object(s.time, 'sleep', side_effect=lambda delay: now.__setitem__(0, now[0] + delay)):
+                if recover:
+                    s.wait_for_grant(self.t, 51, 'cs')
+                    self.assertEqual(now[0], hint_at + hint)
+                    artifact.assert_called_once()
+                else:
+                    with self.assertRaisesRegex(TimeoutError, 'identity.*retry budget'):
+                        s.wait_for_grant(self.t, 51, 'cs')
+                    self.assertLessEqual(now[0], s.WORKER_READ_RECOVERY_SECONDS + hint)
+                    artifact.assert_not_called()
+                self.assertIn(30, parents)
+                self.assertEqual(reads, ([0] if not initial_transport_error else [0, 5]) + [hint_at + hint])
+
     def test_worker_bounds_transient_identity_errors_and_rejects_permission_errors(self):
         for code in (503, 403, 'network'):
             now = 0
