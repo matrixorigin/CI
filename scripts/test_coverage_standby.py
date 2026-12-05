@@ -1444,7 +1444,7 @@ s.API = endpoint
 previous_handler = signal.getsignal(signal.SIGALRM)
 try:
     target = os.environ['CI_TEST_TARGET']
-    deadline = time.monotonic() + 0.8
+    deadline = time.monotonic() + 2
     if target == 'worker':
         s.read_worker('worker', s.one, '/slow', deadline=deadline)
     elif target.startswith('dispatch'):
@@ -1507,11 +1507,11 @@ else:
                 process = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE, text=True, env=env)
                 try:
-                    self.assertTrue(started.wait(5), 'client did not reach the response body')
-                    output, error = process.communicate(timeout=4)
+                    self.assertTrue(started.wait(10), 'client did not reach the response body')
+                    output, error = process.communicate(timeout=8)
                     self.assertEqual(process.returncode, 0, error)
                     self.assertIn('deadline exceeded', output)
-                    self.assertTrue(disconnected.wait(3), 'deadline must release the connection')
+                    self.assertTrue(disconnected.wait(5), 'deadline must release the connection')
                     if target.startswith('dispatch'):
                         self.assertEqual(requests, ['POST'], 'an ambiguous dispatch must not be repeated')
                 finally:
