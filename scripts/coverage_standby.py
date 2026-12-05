@@ -73,9 +73,10 @@ class AdmissionDeadlineExceeded(RuntimeError):
 
 
 class AdmissionWindow:
-    def __init__(self, deadline):
+    def __init__(self, deadline, ticket=None):
         self.deadline = deadline
         self.backoff = 0
+        self.ticket = ticket
 
     def remaining(self):
         remaining = self.deadline - time.monotonic()
@@ -89,16 +90,17 @@ class AdmissionWindow:
 
 
 @contextmanager
-def admission_window(deadline=None):
+def admission_window(deadline=None, *, ticket=None):
     # Worker reads share one deadline through checkout authorization. The
     # selector supplies its own deadline for parent liveness checks.
     window = ADMISSION_WINDOW.get()
     if window is not None:
+        check(ticket is None or ticket == window.ticket, "admission ticket changed")
         yield window
         return
     if deadline is None:
         deadline = time.monotonic() + WORKER_ADMISSION_SECONDS
-    window = AdmissionWindow(deadline)
+    window = AdmissionWindow(deadline, ticket)
     token = ADMISSION_WINDOW.set(window)
     try:
         yield window
@@ -270,9 +272,32 @@ def selector_job(t, *, include_not_granted=False):
     return matches[0] if matches else None
 
 
-def selector_active(t):
+def reject_stopped_selector(t, selector):
+    """Reject only definite termination of this exact group's selector."""
+    if not selector:
+        return
+    if selector.get("status") == "completed":
+        conclusion = selector.get("conclusion")
+        if conclusion in ("success", "failure", "neutral", "cancelled", "timed_out", "skipped",
+                          "action_required", "startup_failure", "stale"):
+            raise ValueError(f"parent {t['parent']} attempt {t['attempt']} group {t['group']} "
+                             f"selector completed ({conclusion}) before worker admission; no PR code executed")
+    for step in selector.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        if ((step.get("name") == REVOKE_STEP and step.get("status") in ("in_progress", "completed")
+             and step.get("conclusion") != "skipped")
+                or (step.get("status") == "completed" and step.get("conclusion") in
+                    ("failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"))):
+            raise ValueError(f"parent {t['parent']} attempt {t['attempt']} group {t['group']} "
+                             "selector is stopping before worker admission; no PR code executed")
+
+
+def selector_active(t, *, reject_stopped=False):
     """Confirm this group's selector is still running in the parent attempt."""
-    selector = selector_job(t)
+    selector = selector_job(t, include_not_granted=reject_stopped)
+    if reject_stopped:
+        reject_stopped_selector(t, selector)
     if selector is None:
         return False
     waits = [step for step in selector["steps"] if step["name"] == WAIT_STEP]
@@ -381,11 +406,22 @@ def rate_limit_pause(hint, previous):
     return delay, backoff
 
 
+def admission_cooldown(window, hint):
+    delay = window.rate_backoff(hint)
+    if delay >= window.remaining():
+        raise AdmissionDeadlineExceeded(
+            "GitHub cooldown exceeds the remaining admission budget; no PR code executed")
+    print(f"GitHub admission metadata is cooling down for {delay:.0f}s", flush=True)
+    time.sleep(delay)
+
+
 def required_admission_read(read, *args, **kwargs):
     """Retry a confirmed throttle on a required read, never a permission error."""
     window = ADMISSION_WINDOW.get()
     if window is None:
         return read(*args, **kwargs)
+    probe_after_cooldown = True
+    probe_parent = False
     while True:
         window.remaining()
         try:
@@ -395,12 +431,20 @@ def required_admission_read(read, *args, **kwargs):
             if hint is None:
                 raise
             error.close()
-            delay = window.rate_backoff(hint)
-            if delay >= window.remaining():
-                raise AdmissionDeadlineExceeded(
-                    "GitHub cooldown exceeds the remaining admission budget; no PR code executed") from error
-            print("GitHub throttled a required admission read; backing off", flush=True)
-            time.sleep(delay)
+            try:
+                admission_cooldown(window, hint)
+                if window.ticket is not None and probe_after_cooldown:
+                    # A cooldown can outlast the selector. Probe only after it
+                    # expires, alternating probes with the required read so
+                    # optional checks cannot monopolize a recovering quota.
+                    probe = check_parent_stopped if probe_parent else check_grant_selector
+                    probe_parent = not probe_parent
+                    delay, throttled = probe(window.ticket)
+                    if throttled:
+                        admission_cooldown(window, delay)
+                probe_after_cooldown = not probe_after_cooldown
+            except AdmissionDeadlineExceeded as deadline:
+                raise deadline from error
         else:
             window.remaining()
             # A successful read ends the throttle streak across admission calls.
@@ -438,7 +482,8 @@ def _parent_meta(t, require_selector):
             # GitHub can report a queued run while one of its jobs is executing.
             # The selector stays active until its worker finishes, so it proves
             # that this group is still live without trusting another group's job.
-            if selector_active(t):
+            window = ADMISSION_WINDOW.get()
+            if selector_active(t, reject_stopped=window is not None and window.ticket == t):
                 p = run(t["parent"])
                 parent_identity(t, p)
                 check("conclusion" in p and p["conclusion"] is None
@@ -1131,31 +1176,55 @@ def admission_artifact(t, name, filename):
             parent_meta(t)
 
 
+def liveness_read_error(error):
+    # An optional 403 can be a secondary limit without identifying headers.
+    # Honor explicit Retry-After on other responses as well, since the next
+    # required read may use the same endpoint.
+    cooldown = (isinstance(error, urllib.error.HTTPError)
+                and (error.code in (403, 429) or (error.headers or {}).get("Retry-After") is not None))
+    try:
+        delay, _ = metadata_read_retry(error)
+    except urllib.error.HTTPError:
+        error.close()
+        delay = 0 if cooldown else GRANT_SELECTOR_POLL_SECONDS
+    return delay, cooldown
+
+
+def check_parent_stopped(t):
+    """Stop for a definitively completed, identity-verified parent attempt."""
+    try:
+        parent = run(t["parent"])
+        attempt = parent.get("run_attempt")
+        if type(attempt) is not int or attempt <= 0:
+            return GRANT_SELECTOR_POLL_SECONDS, False
+        parent_identity(dict(t, attempt=attempt), parent)
+    except OSError as error:
+        return liveness_read_error(error)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        # This is only a negative-evidence probe, not the required validation.
+        return GRANT_SELECTOR_POLL_SECONDS, False
+    if attempt > t["attempt"]:
+        raise ValueError(f"parent {t['parent']} attempt {t['attempt']} was superseded before worker admission; "
+                         "no PR code executed")
+    if attempt < t["attempt"]:
+        return GRANT_SELECTOR_POLL_SECONDS, False  # A stale response proves nothing.
+    if parent.get("status") == "completed" or parent.get("conclusion") is not None:
+        raise ValueError(f"parent {t['parent']} attempt {t['attempt']} completed before worker admission; "
+                         "no PR code executed")
+    return GRANT_SELECTOR_POLL_SECONDS, False
+
+
 def check_grant_selector(t):
-    """Stop only for a definitively failed selector of the exact parent attempt and group."""
+    """Stop only for a definitively stopped selector of the exact parent attempt and group."""
     try:
         selector = selector_job(t, include_not_granted=True)
     except OSError as error:
-        # A 403 on this optional lookup can be a secondary rate limit even
-        # without Retry-After or a zero remaining count. Do not let it abort
-        # admission, or keep using the same token during the cooldown. The
-        # mandatory selector check after the grant still fails closed.
-        cooldown = isinstance(error, urllib.error.HTTPError) and error.code in (403, 429)
-        try:
-            delay, _ = metadata_read_retry(error)
-        except urllib.error.HTTPError:
-            error.close()
-            delay = 0 if cooldown else GRANT_SELECTOR_POLL_SECONDS
-        return delay, cooldown
+        return liveness_read_error(error)
     except (AttributeError, KeyError, TypeError, ValueError):
         # Malformed or ambiguous metadata from a diagnostic probe is not
         # evidence that this group failed. Required checks still reject it.
         return GRANT_SELECTOR_POLL_SECONDS, False
-    if selector and selector.get("status") == "completed":
-        conclusion = selector.get("conclusion")
-        if conclusion in ("failure", "cancelled", "timed_out", "skipped", "action_required", "startup_failure", "stale"):
-            raise ValueError(f"parent {t['parent']} attempt {t['attempt']} group {t['group']} "
-                             f"selector completed ({conclusion}) before worker admission; no PR code executed")
+    reject_stopped_selector(t, selector)
     return GRANT_SELECTOR_POLL_SECONDS, False
 
 
@@ -1202,7 +1271,7 @@ def proof_name(t):
 
 def wait_for_grant(t, r, pool):
     """Keep the exact worker alive through reconciliation, without reading a grant early."""
-    with admission_window() as window:
+    with admission_window(ticket=t) as window:
         _wait_for_grant(t, r, pool, window)
 
 
@@ -1272,7 +1341,7 @@ def _wait_for_grant(t, r, pool, window):
             delay, cooldown = check_grant_selector(t)
             if cooldown:
                 interval = delay = max(interval, window.rate_backoff(delay))
-                print(f"worker {r}: selector lookup returned 403/429; pausing admission reads", flush=True)
+                print(f"worker {r}: selector lookup requested a cooldown; pausing admission reads", flush=True)
             else:
                 window.backoff = 0
             now = time.monotonic()
@@ -1304,7 +1373,7 @@ def admit():
         worker_labels(pool, site)
         check((os.environ.get("RUNNER_NAME") or "").startswith(f"cs-{site}-"), "runner is outside requested CS site")
     check(re.fullmatch("[a-f0-9]{40}", t["revision"]), "invalid dispatch revision")
-    with admission_window():
+    with admission_window(ticket=t):
         wait_for_grant(t, r, pool)
         _finish_admission(t, source, head)
 

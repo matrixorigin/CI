@@ -353,11 +353,12 @@ class ParentAdmission(unittest.TestCase):
 
                 with self.subTest(parent_status=parent_status, scenario=scenario), patch.dict(os.environ,env), \
                      patch.object(s,'run',return_value=dict(self.p,status=parent_status)), \
-                     patch.object(s,'child_meta'), patch.object(s.time,'sleep'), patch.object(s,'PARENT_POLLS',2), \
+                     patch.object(s,'child_meta'), patch.object(s.time,'sleep') as sleep, patch.object(s,'PARENT_POLLS',2), \
                      patch.object(s,'one',side_effect=metadata), patch.object(s,'artifact',side_effect=[grant,proof]):
                     if scenario in ('failed', 'skipped', 'cleanup', 'cleanup_done'):
-                        with self.assertRaisesRegex(ValueError,'still not active'):
+                        with self.assertRaisesRegex(ValueError,'selector is stopping'):
                             s.admit()
+                        sleep.assert_not_called()
                     else:
                         s.admit()
 
@@ -556,6 +557,25 @@ class ParentAdmission(unittest.TestCase):
             artifact.assert_called_once_with(42, 'coverage-admit-51', 'grant.json')
             sleep.assert_not_called()
 
+    def test_worker_stops_when_selector_has_finished_or_started_cleanup(self):
+        for selector in (
+            self.selector(status='completed', conclusion='success'),
+            self.selector(status='completed', conclusion='neutral'),
+            self.selector(steps=[{'name': s.GRANT_STEP, 'status': 'completed', 'conclusion': 'failure'}]),
+            self.selector(steps=[{'name': s.REVOKE_STEP, 'status': 'in_progress', 'conclusion': None}]),
+            self.selector(steps=[{'name': s.REVOKE_STEP, 'status': 'completed', 'conclusion': 'success'}]),
+        ):
+            with self.subTest(selector=selector), patch.object(s, 'selector_job', return_value=selector):
+                with self.assertRaisesRegex(ValueError, 'selector .*no PR code executed'):
+                    s.check_grant_selector(self.t)
+        # Skipped cleanup is normal while a selector is still running.
+        with patch.object(s, 'selector_job', return_value=self.selector(steps=[
+                {'name': s.REVOKE_STEP, 'status': 'completed', 'conclusion': 'skipped'}])):
+            self.assertEqual(s.check_grant_selector(self.t), (s.GRANT_SELECTOR_POLL_SECONDS, False))
+        with patch.object(s, 'selector_job', return_value=self.selector(steps=[
+                {'name': s.GRANT_STEP, 'status': 'in_progress', 'conclusion': 'failure'}])):
+            self.assertEqual(s.check_grant_selector(self.t), (s.GRANT_SELECTOR_POLL_SECONDS, False))
+
     def test_selector_probe_never_grants_or_stops_a_live_group_for_a_sibling(self):
         env = dict(TICKET=json.dumps(self.t), GROUP='0', HEAD=self.sha, SOURCE=self.src, POOL='cs',
                    GITHUB_RUN_ATTEMPT='1', GITHUB_RUN_ID='51')
@@ -596,6 +616,7 @@ class ParentAdmission(unittest.TestCase):
         for code, headers, cooldown, final_forbidden in (
             (403, {'X-RateLimit-Remaining': '4999'}, 60, False),
             (429, {'Retry-After': '75'}, 75, False),
+            (503, {'Retry-After': '75'}, 75, False),
             (403, {'X-RateLimit-Remaining': '4999'}, 60, True),
         ):
             now = 0
@@ -799,6 +820,153 @@ class ParentAdmission(unittest.TestCase):
                     self.assertEqual((now, reads), (0, [0]))
                 artifact.assert_not_called()
 
+    def test_throttled_reads_check_liveness_through_final_authorization(self):
+        env = dict(TICKET=json.dumps(self.t), GROUP='0', HEAD=self.sha, SOURCE=self.src, POOL='cs',
+                   GITHUB_RUN_ATTEMPT='1', GITHUB_RUN_ID='51')
+        proof = dict(schema=2, allowed='true', verified_membership_http_status=204, pr_number='32922',
+                     author='dev', head_repository=self.src, head_sha=self.sha, base_ref='main')
+        pr = dict(number=32922, user={'login': 'dev'}, state='open', draft=False,
+                  head={'repo': {'full_name': self.src, 'archived': False}, 'sha': self.sha},
+                  base={'repo': {'full_name': s.REPO}, 'ref': 'main'}, labels=[])
+        for blocked in ('parent', 'identity', 'grant', 'proof', 'pr', 'final parent'):
+            for stopped in ('selector', 'parent', 'rerun'):
+                if blocked in ('parent', 'final parent') and stopped != 'selector':
+                    continue  # The parent endpoint itself cannot be read in this scenario.
+                now = 0
+                parent_reads = 0
+                requests = []
+
+                def sleep(seconds):
+                    nonlocal now
+                    now += seconds
+
+                def read(endpoint, throttled=False):
+                    requests.append((now, endpoint, throttled))
+                    if throttled:
+                        raise urllib.error.HTTPError(endpoint, 429, 'throttled', {'Retry-After': '5'}, None)
+
+                def run(_):
+                    nonlocal parent_reads
+                    parent_reads += 1
+                    read('parent', blocked == 'parent' or (blocked == 'final parent' and parent_reads >= 3))
+                    if stopped == 'parent' and now >= 30:
+                        return dict(self.p, status='completed', conclusion='cancelled')
+                    if stopped == 'rerun' and now >= 30:
+                        return dict(self.p, run_attempt=2)
+                    return self.p
+
+                def identify(*_, **__):
+                    read('identity', blocked == 'identity')
+
+                def artifact(_, name, __):
+                    phase = 'grant' if name == 'coverage-admit-51' else 'proof'
+                    read(phase, blocked == phase)
+                    return self.grant if phase == 'grant' else proof
+
+                def one(path):
+                    phase = 'pr' if path == '/pulls/32922' else 'selector'
+                    read(phase, blocked == phase)
+                    if phase == 'pr':
+                        return pr
+                    selector = (self.selector(status='completed', conclusion='failure')
+                                if stopped == 'selector' and now >= 30 else self.selector())
+                    return {'jobs': [selector]}
+
+                with self.subTest(blocked=blocked, stopped=stopped), patch.dict(os.environ, env), \
+                     patch.object(s, 'run', side_effect=run), patch.object(s, 'reconcile_child_meta', side_effect=identify), \
+                     patch.object(s, 'artifact', side_effect=artifact), patch.object(s, 'one', side_effect=one), \
+                     patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+                    expected = 'selector' if stopped == 'selector' else 'parent'
+                    with self.assertRaisesRegex(ValueError, f'{expected} .*no PR code executed'):
+                        s.admit()
+                self.assertLessEqual(now, 50)
+                for (when, _, throttled), (following, _, _) in zip(requests, requests[1:]):
+                    if throttled:
+                        self.assertGreaterEqual(following - when, 5, requests)
+
+    def test_throttled_identity_checks_selector_after_secondary_limit(self):
+        now = 0
+        requests = []
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def identity(*_, **__):
+            requests.append(('identity', now))
+            raise urllib.error.HTTPError('/actions/runs/51', 403, 'limited', {},
+                BytesIO(b'{"message":"You have exceeded a secondary rate limit."}'))
+
+        def selector(*_, **__):
+            requests.append(('selector', now))
+            return {'status': 'completed', 'conclusion': 'cancelled'} if now >= 30 else None
+
+        with patch.object(s, 'parent_meta'), patch.object(s, 'reconcile_child_meta', side_effect=identity), \
+             patch.object(s, 'selector_job', side_effect=selector), patch.object(s, 'admission_artifact') as artifact, \
+             patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+            with self.assertRaisesRegex(ValueError, 'selector completed \\(cancelled\\).*no PR code executed'):
+                s.wait_for_grant(self.t, 51, 'cs')
+        self.assertEqual(requests, [('identity', 0), ('selector', 60)])
+        artifact.assert_not_called()
+
+    def test_parent_probe_requires_the_right_run_and_never_rejects_a_stale_attempt(self):
+        for parent in (dict(self.p, run_attempt=2, head_sha='c'*40),
+                       dict(self.p, run_attempt=0, status='completed', conclusion='failure'),
+                       dict(self.p, run_attempt=None, status='completed', conclusion='failure'),
+                       dict(self.p, run_attempt=1, status='completed', conclusion='failure')):
+            ticket = dict(self.t, attempt=2) if parent['run_attempt'] == 1 else self.t
+            with self.subTest(parent=parent), patch.object(s, 'run', return_value=parent):
+                self.assertEqual(s.check_parent_stopped(ticket), (s.GRANT_SELECTOR_POLL_SECONDS, False))
+
+    def test_liveness_probe_throttle_does_not_starve_the_required_read(self):
+        for code, hint, pause in ((429, 5, 5), (503, 60, 60), (404, 60, 60), (403, None, 60)):
+            now = 0
+            reads = []
+
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            def identity(*_, **__):
+                reads.append(('identity', now))
+                if now == 0:
+                    raise urllib.error.HTTPError('/actions/runs/51', 429, 'limited', {'Retry-After': '5'}, None)
+
+            def selector(*_, **__):
+                reads.append(('selector', now))
+                if now == 5:
+                    headers = {'Retry-After': str(hint)} if hint is not None else {}
+                    raise urllib.error.HTTPError('/jobs', code, 'unavailable', headers, None)
+                return None
+
+            with self.subTest(code=code), patch.object(s, 'parent_meta'), \
+                 patch.object(s, 'reconcile_child_meta', side_effect=identity), \
+                 patch.object(s, 'selector_job', side_effect=selector), \
+                 patch.object(s, 'admission_artifact', return_value=self.grant), \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+                s.wait_for_grant(self.t, 51, 'cs')
+            self.assertEqual(reads, [('identity', 0), ('selector', 5), ('identity', 5 + pause)])
+
+    def test_persistent_global_throttle_stays_within_deadline_and_cooldowns(self):
+        now = 0
+        reads = []
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def throttled(*_, **__):
+            reads.append(now)
+            raise urllib.error.HTTPError('/actions', 429, 'limited', {'Retry-After': '5'}, None)
+
+        with patch.object(s, 'WORKER_ADMISSION_SECONDS', 25), patch.object(s, 'run', side_effect=throttled), \
+             patch.object(s, 'selector_job', side_effect=throttled), patch.object(s, 'admission_artifact') as artifact, \
+             patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
+            with self.assertRaisesRegex(s.AdmissionDeadlineExceeded, 'no PR code executed'):
+                s.wait_for_grant(self.t, 51, 'cs')
+        self.assertEqual(reads, [0, 5, 10, 15, 20])
+        artifact.assert_not_called()
+
     def test_admission_backoff_grows_until_read_succeeds(self):
         env = dict(TICKET=json.dumps(self.t), GROUP='0', HEAD=self.sha, SOURCE=self.src, POOL='cs',
                    GITHUB_RUN_ATTEMPT='1', GITHUB_RUN_ID='51')
@@ -865,7 +1033,7 @@ class ParentAdmission(unittest.TestCase):
                     s.admit()
                     self.assertEqual(now, 240)
                     self.assertEqual(parent_reads, [0, 0, 60, 180, 240, 240])
-                    self.assertEqual(selector_reads, [0, 240])
+                    self.assertEqual(selector_reads, [0, 180, 240, 240])
                     self.assertEqual(sleeps, [60, 120, 60])
 
     def test_admission_deadline_bounds_parent_and_selector_io_during_artifact_retry(self):
