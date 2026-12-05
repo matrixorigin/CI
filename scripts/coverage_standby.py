@@ -448,6 +448,7 @@ def required_admission_read(read, *args, **kwargs):
     window = ADMISSION_WINDOW.get()
     if window is None:
         return read(*args, **kwargs)
+    probe_allowed = True
     while True:
         window.remaining()
         try:
@@ -459,9 +460,9 @@ def required_admission_read(read, *args, **kwargs):
             error.close()
             try:
                 admission_cooldown(window, hint)
-                # A required read gets a turn between probe rounds. Rotate the
-                # first probe after throttling so either can use a narrow quota.
-                if window.ticket is not None and time.monotonic() >= window.next_liveness_check:
+                # Rotate the first probe so both can use a narrow quota.
+                if (window.ticket is not None and probe_allowed
+                        and time.monotonic() >= window.next_liveness_check):
                     probes = ((check_parent_stopped, check_grant_selector) if window.probe_parent_first
                               else (check_grant_selector, check_parent_stopped))
                     for probe in probes:
@@ -471,6 +472,11 @@ def required_admission_read(read, *args, **kwargs):
                             admission_cooldown(window, delay)
                             break
                     window.next_liveness_check = time.monotonic() + GRANT_SELECTOR_POLL_SECONDS
+                    # A throttled probe already gave the required read a fresh
+                    # window. Otherwise reserve its next window if it fails.
+                    probe_allowed = throttled
+                elif not probe_allowed:
+                    probe_allowed = True
             except AdmissionDeadlineExceeded as deadline:
                 raise deadline from error
         else:

@@ -968,8 +968,8 @@ class ParentAdmission(unittest.TestCase):
 
     def test_secondary_limit_rechecks_liveness_when_it_stops_after_first_probe(self):
         for stopped, stopped_at, expected_time in (
-                ('selector', 61, 180), ('selector', 421, 540),
-                ('parent', 61, 180), ('parent', 421, 540)):
+                ('selector', 61, 300), ('selector', 421, 540),
+                ('parent', 61, 300), ('parent', 421, 540)):
             now, selector_reads, parent_reads = 0, [], []
 
             def sleep(seconds):
@@ -997,12 +997,12 @@ class ParentAdmission(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f'{stopped} .*no PR code executed'):
                     s.wait_for_grant(self.t, 51, 'cs')
             self.assertEqual(now, expected_time)
-            self.assertEqual(selector_reads[:2], [60, 180])
+            self.assertEqual(selector_reads[:2], [60, 300])
             self.assertIn(60, parent_reads)
             grant.assert_not_called()
 
     def test_liveness_checks_do_not_starve_recovering_required_read(self):
-        for quota in (1, 2):
+        for quota, recovery in ((1, 0), (2, 0), (1, 31), (2, 31)):
             now, reads = 0, []
 
             def sleep(seconds):
@@ -1012,7 +1012,7 @@ class ParentAdmission(unittest.TestCase):
             def request(phase):
                 reads.append((phase, now))
                 used = sum(1 for _, at in reads if at == now)
-                if phase == 'identity' and now == 0 or used > quota:
+                if (phase == 'identity' and (now == 0 or now < recovery)) or used > quota:
                     raise urllib.error.HTTPError('/actions', 429, 'limited', {'Retry-After': '5'}, None)
 
             def identity(*_, **__):
@@ -1026,13 +1026,14 @@ class ParentAdmission(unittest.TestCase):
                 request('parent')
                 return self.p
 
-            with self.subTest(quota=quota), patch.object(s, 'parent_meta'), \
+            with self.subTest(quota=quota, recovery=recovery), patch.object(s, 'parent_meta'), \
                  patch.object(s, 'reconcile_child_meta', side_effect=identity), patch.object(s, 'run', side_effect=parent), \
                  patch.object(s, 'selector_job', side_effect=selector), patch.object(s, 'admission_artifact', return_value=self.grant), \
                  patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
                 s.wait_for_grant(self.t, 51, 'cs')
-            self.assertEqual(now, 15)
-            self.assertEqual(reads[-1], ('identity', 15))
+            self.assertGreaterEqual(now, recovery)
+            self.assertLessEqual(now, 150)
+            self.assertEqual(reads[-1], ('identity', now))
 
     def test_throttled_liveness_probe_does_not_starve_the_other_probe(self):
         for blocked, status in (('selector', 429), ('selector', 503), ('parent', 429),
@@ -1152,8 +1153,8 @@ class ParentAdmission(unittest.TestCase):
                 self.assertEqual(Path(tmp, 'env').read_text().strip(), f'COVERAGE_API_RETRY_AT={1000 + expected}')
 
     def test_endpoint_throttle_limits_liveness_poll_frequency(self):
-        for limit, stopped_at, expected in ((130, None, [5, 35, 75, 116.25]),
-                                             (119, 96, [5, 35, 75, 108])):
+        for limit, stopped_at, expected in ((130, None, [5, 35, 102.5]),
+                                             (119, 96, [5, 35, 97])):
             now, selectors, parents = 0, [], []
 
             def sleep(seconds):
@@ -1309,7 +1310,7 @@ class ParentAdmission(unittest.TestCase):
                     self.assertEqual(parent_reads[:3], [0, 0, 60])
                     self.assertIn(180, parent_reads)
                     self.assertEqual(parent_reads[-1], 240)
-                    self.assertEqual(selector_reads, [0, 120, 180, 240, 240])
+                    self.assertEqual(selector_reads, [0, 120, 180, 240])
                     self.assertEqual(sleeps, [60, 60, 60, 60])
 
     def test_admission_deadline_bounds_parent_and_selector_io_during_artifact_retry(self):
