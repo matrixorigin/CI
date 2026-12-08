@@ -269,6 +269,7 @@ def identity_title(r, m, *, jobs=None):
 PARENT_POLLS = 13
 PARENT_POLL_SECONDS = 5
 # Job step names are part of the GitHub API's selector metadata.
+RESERVE_STEP = "Reserve a runner with bounded reassignment"
 GRANT_STEP = "Release exactly one worker"
 WAIT_STEP = "Wait for selected group, including its UT result"
 REVOKE_STEP = "Cancel the selected worker if the selector stops"
@@ -288,8 +289,8 @@ def parent_identity(t, p):
         check(actual == value, f"parent {t['parent']} identity mismatch: {field}")
 
 
-def selector_job(t, *, include_not_granted=False):
-    """Find the exact group's selector, including an aborted grant if requested."""
+def selector_job(t):
+    """Find the exact group's selector, including a stopped reservation or grant."""
     page = 1
     matches = []
     while True:
@@ -299,12 +300,11 @@ def selector_job(t, *, include_not_granted=False):
         admission_remaining()
         jobs = data["jobs"]
         for job in jobs:
-            # The matrix group and grant step identify the selector even if
-            # its display name changes.
+            # GitHub may omit steps that have not started yet. The group and
+            # either control step identify the selector before and after grant.
             names = job["name"].split(" / ")
             if (len(names) >= 2 and names[-2] == f"Route Coverage group {t['group']}"
-                    and any(step["name"] == GRANT_STEP
-                            and (include_not_granted or step.get("conclusion") in (None, "success"))
+                    and any(step["name"] in (RESERVE_STEP, GRANT_STEP)
                             for step in (job.get("steps") or []))):
                 check(job["run_id"] == t["parent"] and job["run_attempt"] == t["attempt"],
                       "selector identity mismatch")
@@ -337,37 +337,45 @@ def reject_stopped_selector(t, selector):
                              "selector is stopping before worker admission; no PR code executed")
 
 
-def selector_active(t, *, reject_stopped=False):
+def selector_active(t, *, reject_stopped=False, allow_pre_wait=False):
     """Confirm this group's selector is still running in the parent attempt."""
-    selector = selector_job(t, include_not_granted=reject_stopped)
+    selector = selector_job(t)
     if reject_stopped:
         reject_stopped_selector(t, selector)
     if selector is None:
         return False
-    # Diagnostic lookup includes skipped grants to detect failed selectors.
-    # They still cannot prove that a selector is active for authorization.
-    if reject_stopped and not any(step["name"] == GRANT_STEP and step.get("conclusion") in (None, "success")
-                                  for step in selector["steps"]):
-        return False
-    waits = [step for step in selector["steps"] if step["name"] == WAIT_STEP]
+    steps = selector["steps"]
+    reserves = [step for step in steps if step["name"] == RESERVE_STEP]
+    grants = [step for step in steps if step["name"] == GRANT_STEP]
+    waits = [step for step in steps if step["name"] == WAIT_STEP]
+    if waits:
+        phase_active = (len(waits) == len(grants) == 1 and waits[0].get("conclusion") != "skipped"
+                        and grants[0].get("conclusion") in (None, "success"))
+    else:
+        # Before final admission, a running/completed control step is positive
+        # evidence even when the API has not indexed the following step yet.
+        prior = grants or reserves
+        phase_active = (allow_pre_wait and len(reserves) <= 1 and len(grants) <= 1 and len(prior) == 1
+                        and (prior[0].get("status"), prior[0].get("conclusion"))
+                        in (("in_progress", None), ("completed", "success")))
     return (selector["status"] == "in_progress"
             and selector["conclusion"] is None
-            and len(waits) == 1 and waits[0].get("conclusion") != "skipped"
+            and phase_active
             and all("conclusion" in step
                     and step["conclusion"] in (None, "success", "skipped", "neutral")
-                    for step in selector["steps"])
+                    for step in steps)
             and not any(
                 step["name"] == REVOKE_STEP
                 and step.get("status") in ("in_progress", "completed")
                 and step["conclusion"] != "skipped"
-                for step in selector["steps"]))
+                for step in steps))
 
 
 def sibling_needs_runner(t, deadline):
     """Once the sibling starts uploading its grant it cannot reserve another worker in this attempt."""
     try:
         with admission_window(deadline):
-            job = required_admission_read(selector_job, dict(t, group=1 - t["group"]), include_not_granted=True)
+            job = required_admission_read(selector_job, dict(t, group=1 - t["group"]))
         if job:
             grant, = [step for step in job["steps"] if step["name"] == GRANT_STEP]
             if (job["status"] == "completed" or grant.get("status") in ("in_progress", "completed")
@@ -558,10 +566,11 @@ def parent_meta(t, require_selector=False, *, deadline=None):
         return _parent_meta(t, require_selector)
 
 
-def active_selector_parent(t):
+def active_selector_parent(t, *, allow_pre_wait=False):
     """Keep selector and final parent validation together across retries."""
     window = ADMISSION_WINDOW.get()
-    if not selector_active(t, reject_stopped=window is not None and window.ticket == t):
+    if not selector_active(t, reject_stopped=window is not None and window.ticket == t,
+                           allow_pre_wait=allow_pre_wait):
         return None
     p = run(t["parent"])
     parent_identity(t, p)
@@ -591,7 +600,7 @@ def _parent_meta(t, require_selector):
             # GitHub can report a queued run while one of its jobs is executing.
             # The selector stays active until its worker finishes, so it proves
             # that this group is still live without trusting another group's job.
-            p = required_admission_read(active_selector_parent, t)
+            p = required_admission_read(active_selector_parent, t, allow_pre_wait=not require_selector)
             if p is not None:
                 return p
         except OSError as exc:
@@ -1488,7 +1497,7 @@ def check_parent_stopped(t):
 def check_grant_selector(t):
     """Stop only for a definitively stopped selector of the exact parent attempt and group."""
     try:
-        selector = selector_job(t, include_not_granted=True)
+        selector = selector_job(t)
     except OSError as error:
         return liveness_read_error(error)
     except (AttributeError, KeyError, TypeError, ValueError):

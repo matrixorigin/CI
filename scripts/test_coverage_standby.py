@@ -112,6 +112,91 @@ class ParentAdmission(IsolatedActionsTestCase):
             jobs.assert_called_once_with('/actions/runs/42/attempts/1/jobs?per_page=100&page=1')
             sleep.assert_not_called()
 
+    def test_queued_selector_can_reserve_before_future_steps_are_indexed(self):
+        # GitHub may return only steps that have started, even for a live job.
+        selector = self.selector(steps=[
+            {'name': 'Run actions/checkout', 'status': 'completed', 'conclusion': 'success'},
+            {'name': s.RESERVE_STEP, 'status': 'in_progress', 'conclusion': None},
+        ])
+
+        def select(ticket, *_):
+            ticket.update(revision=self.t['revision'], key=self.t['key'])
+            return 51, self.grant['nonce'], 'cs'
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {**self.selector_env, 'RUNNER_TEMP': tmp,
+                                     'GITHUB_OUTPUT': str(Path(tmp, 'outputs'))}), \
+             patch.object(s, 'run', return_value=dict(self.p, status='queued')), \
+             patch.object(s, 'one', return_value={'jobs': [selector]}), \
+             patch.object(s, 'select_worker', side_effect=select) as select_worker, \
+             patch.object(s.time, 'sleep') as sleep:
+            s.choose()
+            self.assertEqual(json.loads(Path(tmp, 'grant.json').read_text())['child'], 51)
+            select_worker.assert_called_once()
+            sleep.assert_not_called()
+
+    def test_worker_waits_for_indexed_wait_step_before_final_admission(self):
+        env = dict(TICKET=json.dumps(self.t), GROUP='0', HEAD=self.sha, SOURCE=self.src, POOL='cs',
+                   GITHUB_RUN_ATTEMPT='1', GITHUB_RUN_ID='51')
+        proof = dict(schema=2, allowed='true', verified_membership_http_status=204, pr_number='32922',
+                     author='dev', head_repository=self.src, head_sha=self.sha, base_ref='main')
+        pr = dict(number=32922, user={'login': 'dev'}, state='open', draft=False,
+                  head={'repo': {'full_name': self.src, 'archived': False}, 'sha': self.sha},
+                  base={'repo': {'full_name': s.REPO}, 'ref': 'main'}, labels=[])
+        reserve = self.selector(steps=[{'name': s.RESERVE_STEP,
+                                        'status': 'in_progress', 'conclusion': None}])
+        grant = self.selector(steps=[{'name': s.RESERVE_STEP,
+                                      'status': 'completed', 'conclusion': 'success'},
+                                     {'name': s.GRANT_STEP, 'status': 'in_progress', 'conclusion': None}])
+        for wait_indexed in (True, False):
+            expected = [reserve, reserve, grant, self.selector() if wait_indexed else grant]
+            observations, observed = iter(expected), []
+
+            def one(path):
+                if path.startswith('/pulls/'):
+                    return pr
+                job = next(observations)
+                observed.append(job)
+                return {'jobs': [job]}
+
+            with self.subTest(wait_indexed=wait_indexed), patch.dict(os.environ, env), \
+                 patch.object(s, 'run', return_value=dict(self.p, status='queued')), \
+                 patch.object(s, 'one', side_effect=one), patch.object(s, 'child_meta'), \
+                 patch.object(s, 'artifact', side_effect=[self.grant, proof]), \
+                 patch.object(s, 'PARENT_POLLS', 2), patch.object(s.time, 'sleep') as sleep:
+                if wait_indexed:
+                    s.admit()
+                else:
+                    with self.assertRaisesRegex(ValueError, 'still not active'):
+                        s.admit()
+                self.assertEqual(observed, expected)
+                sleep.assert_called_once_with(s.PARENT_POLL_SECONDS)
+
+    def test_worker_rejects_failure_before_grant_step_is_indexed(self):
+        env = dict(TICKET=json.dumps(self.t), GROUP='0', HEAD=self.sha, SOURCE=self.src, POOL='cs',
+                   GITHUB_RUN_ATTEMPT='1', GITHUB_RUN_ID='51')
+        failed = self.selector(steps=[{'name': s.RESERVE_STEP, 'status': 'completed', 'conclusion': 'failure'}])
+        with patch.dict(os.environ, env), patch.object(s, 'run', return_value=dict(self.p, status='queued')), \
+             patch.object(s, 'one', return_value={'jobs': [failed]}), patch.object(s, 'artifact') as artifact:
+            with self.assertRaisesRegex(ValueError, 'selector is stopping.*no PR code executed'):
+                s.admit()
+        artifact.assert_not_called()
+
+    def test_partial_selector_metadata_still_requires_exact_live_group_and_attempt(self):
+        reserve = {'name': s.RESERVE_STEP, 'status': 'in_progress', 'conclusion': None}
+        cases = (
+            ([self.selector(group=1, steps=[reserve])], 'still not active'),
+            ([self.selector(run_attempt=2, steps=[reserve])], 'selector identity mismatch'),
+            ([self.selector(steps=[reserve]), self.selector(id=124, steps=[reserve])], 'ambiguous parent selector'),
+            ([self.selector(steps=[dict(reserve, status='pending')])], 'still not active'),
+            ([self.selector(status='completed', conclusion='cancelled', steps=[reserve])], 'still not active'),
+        )
+        for jobs, error in cases:
+            with self.subTest(jobs=jobs), patch.object(s, 'run', return_value=dict(self.p, status='queued')), \
+                 patch.object(s, 'one', return_value={'jobs': jobs}), patch.object(s, 'PARENT_POLLS', 1):
+                with self.assertRaisesRegex(ValueError, error):
+                    s.parent_meta(self.t)
+
     def test_selector_lookup_checks_group_attempt_and_pages(self):
         others = [self.selector(group=1,id=i) for i in range(100)]
         with patch.object(s,'one',side_effect=[{'jobs':others}, {'jobs':[self.selector()]}]) as jobs:
@@ -2227,7 +2312,7 @@ class Queue(IsolatedActionsTestCase):
         workflows = Path(__file__).resolve().parents[1] / '.github/workflows'
         selector = (workflows / 'coverage-queue-handoff.yaml').read_text()
         collector = (workflows / 'coverage-merge.yaml').read_text()
-        for name in (s.GRANT_STEP, s.WAIT_STEP, s.REVOKE_STEP):
+        for name in (s.RESERVE_STEP, s.GRANT_STEP, s.WAIT_STEP, s.REVOKE_STEP):
             self.assertEqual(selector.count(f'name: {name}\n'), 1)
         self.assertLess(selector.index('scripts.coverage_standby choose'), selector.index('scripts.coverage_standby wait'))
         revoke = selector.split(f'name: {s.REVOKE_STEP}\n')[1]

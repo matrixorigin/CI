@@ -92,6 +92,14 @@ response stops selection. Cleanup observes
 any outstanding cooldown. Exactly one grant authorizes a worker to check out
 PR code. The parent collects that worker's profile and merges both groups.
 
+GitHub can report the parent run as queued while a group selector is running,
+and may omit its future steps from the job response. An in-progress or
+successfully completed reservation or grant step can establish liveness during
+selection and while awaiting the grant. Before PR code is loaded, the worker
+still requires the exact grant, current PR authorization and a live selector
+with its wait step indexed.
+If that evidence remains unavailable, admission fails closed.
+
 ## Capacity credentials and diagnostics
 
 Set each `CS_COVERAGE_CAPACITY_KUBECONFIG_<SITE>` in the `ci` environment
