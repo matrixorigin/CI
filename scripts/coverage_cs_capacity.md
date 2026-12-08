@@ -97,11 +97,13 @@ PR code. The parent collects that worker's profile and merges both groups.
 GitHub can report the parent run as queued while a group selector is running,
 and its job metadata may lag behind execution. The running selector validates
 the parent attempt and uses its own execution as evidence of liveness. A worker
-waiting for its grant can use an indexed running control step as evidence;
-before loading PR code, it still requires the exact grant, current PR
-authorization and a live selector with its wait step indexed. If that
-evidence remains unavailable, admission fails closed. A completed, skipped
-grant or wait step stops the worker immediately.
+can wait for its exact grant while selector metadata is incomplete. Before
+loading PR code, it still requires the grant, current PR authorization and a
+live selector with its wait step indexed. Missing selector evidence is retried
+with backoff within the existing 19-minute worker admission budget; persistent
+non-throttling read failures retain the 90-second recovery bound. A completed,
+skipped grant or wait step stops the worker immediately. Admission fails
+closed if the evidence remains unavailable.
 
 ## Capacity credentials and diagnostics
 

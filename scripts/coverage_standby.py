@@ -328,8 +328,9 @@ def selector_stop_reason(selector):
     for step in selector.get("steps") or []:
         if not isinstance(step, dict):
             continue
-        if ((step.get("name") == REVOKE_STEP and step.get("status") in ("in_progress", "completed")
-             and step.get("conclusion") != "skipped")
+        if ((step.get("name") == REVOKE_STEP and
+             (step.get("status") == "in_progress" or (step.get("status") == "completed"
+              and step.get("conclusion") not in (None, "skipped"))))
                 or (step.get("status") == "completed" and step.get("conclusion") in
                     ("failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"))
                 or (step.get("name") in (GRANT_STEP, WAIT_STEP) and step.get("status") == "completed"
@@ -606,10 +607,14 @@ def active_selector_parent(t, *, allow_pre_wait=False):
 
 
 def _parent_meta(t, require_selector):
-    # Polling and transient read failures share one bounded retry budget.
-    deadline = time.monotonic() + min(PARENT_POLLS * PARENT_POLL_SECONDS, admission_remaining())
-    status = None
-    for poll in range(PARENT_POLLS):
+    window = ADMISSION_WINDOW.get()
+    worker = window is not None and window.ticket == t
+    final_admission = worker and require_selector
+    deadline = (window.deadline if final_admission else
+                time.monotonic() + min(PARENT_POLLS * PARENT_POLL_SECONDS, admission_remaining()))
+    status = recovery_deadline = None
+    poll = 0
+    while True:
         error = None
         delay = PARENT_POLL_SECONDS
         try:
@@ -630,8 +635,12 @@ def _parent_meta(t, require_selector):
             # GitHub can report a queued run while one of its jobs is executing.
             # The selector stays active until its worker finishes, so it proves
             # that this group is still live without trusting another group's job.
-            p = required_admission_read(active_selector_parent, t, allow_pre_wait=not require_selector)
-            if p is not None:
+            active = required_admission_read(active_selector_parent, t, allow_pre_wait=not require_selector)
+            if active is not None:
+                return active
+            if worker and not require_selector:
+                # Waiting for a grant is safe with an identity-checked parent;
+                # checkout still requires positive selector evidence below.
                 return p
         except OSError as exc:
             if (ADMISSION_WINDOW.get() is not None and isinstance(exc, urllib.error.HTTPError)
@@ -642,12 +651,27 @@ def _parent_meta(t, require_selector):
         if poll == 0:
             reason = "metadata temporarily unavailable" if error is not None else f"status={status}"
             print(f"parent {t['parent']} {reason}; waiting for its selector", flush=True)
-        if poll + 1 == PARENT_POLLS or time.monotonic() + delay > deadline:
+        poll += 1
+        if not final_admission and poll == PARENT_POLLS:
             break
+        now = time.monotonic()
+        if final_admission:
+            if error is not None and recovery_deadline is None:
+                recovery_deadline = now + WORKER_READ_RECOVERY_SECONDS
+            if error is None:
+                recovery_deadline = None
+            retry_until = min(deadline, recovery_deadline or deadline)
+            delay = metadata_poll_delay(delay, poll, retry_until - now)
+        else:
+            retry_until = deadline
+        if now + delay > retry_until or (final_admission and now + delay >= retry_until):
+            break
+        if isinstance(error, urllib.error.HTTPError):
+            error.close()
         time.sleep(delay)
     if error is not None:
         raise error
-    raise ValueError(f"parent {t['parent']} still not active after {poll + 1} reads: status={status}")
+    raise ValueError(f"parent {t['parent']} still not active after {poll} reads: status={status}")
 
 
 class DispatchRevisionChanged(ValueError):
