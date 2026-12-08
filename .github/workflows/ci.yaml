@@ -308,13 +308,15 @@ jobs:
           import json
           import os
           import shutil
+          import tempfile
+          from collections import deque
           from pathlib import Path
 
           root = Path(os.environ["GITHUB_WORKSPACE"])
           stage = Path(os.environ["RUNNER_TEMP"]) / "ut-diagnostics"
-          limit = int(os.environ.get("UT_DIAGNOSTIC_MAX_BYTES", "262144000"))
-          manifest_reserve = 65536
-          payload_limit = max(0, limit - manifest_reserve)
+          limit = max(0, int(os.environ.get("UT_DIAGNOSTIC_MAX_BYTES", "262144000")))
+          manifest_reserve = min(65536, limit)
+          payload_limit = limit - manifest_reserve
           if stage.exists():
               shutil.rmtree(stage)
           stage.mkdir(parents=True)
@@ -325,6 +327,7 @@ jobs:
               files.update(p for p in ut_report.rglob("*") if p.is_file())
 
           scratch = root / "scratch"
+          snapshot = ut_report / "ut-report.json"
           if scratch.is_dir():
               patterns = (
                   "**/*-UT.log",
@@ -335,200 +338,253 @@ jobs:
               )
               for pattern in patterns:
                   files.update(p for p in scratch.glob(pattern) if p.is_file())
-              snapshot = ut_report / "ut-report.json"
-              if not snapshot.is_file() or snapshot.stat().st_size == 0:
-                  files.update(
-                      p for p in scratch.glob("**/*-UT-Report.out") if p.is_file()
-                  )
+              try:
+                  have_snapshot = snapshot.stat().st_size > 0
+              except OSError:
+                  have_snapshot = False
+              if not have_snapshot:
+                  files.update(p for p in scratch.glob("**/*-UT-Report.out") if p.is_file())
 
-          def failed_test_digest(source, destination):
-              destination.unlink(missing_ok=True)
-              if not source.is_file():
-                  return False
-              failed = set()
-              with source.open("rb") as input_file:
-                  for line in input_file:
-                      if b"fail" not in line:
+
+          def report_events(source, size, failures_only=False):
+              # Reports may still be written during cancellation. Use the same
+              # snapshot size for both passes and cap individual JSON lines.
+              max_line = 1024 * 1024
+              with source.open("rb") as stream:
+                  remaining = min(size, os.fstat(stream.fileno()).st_size)
+                  while remaining:
+                      line = stream.readline(min(max_line + 1, remaining))
+                      if not line:
+                          break
+                      remaining -= len(line)
+                      if len(line) > max_line:
+                          while not line.endswith(b"\n") and remaining:
+                              line = stream.readline(min(max_line, remaining))
+                              if not line:
+                                  break
+                              remaining -= len(line)
+                          yield None, None
+                          continue
+                      # Go's test2json uses these literal action values. Avoid
+                      # decoding every successful output event on the first pass.
+                      if failures_only and b'"fail"' not in line and b'"build-fail"' not in line:
                           continue
                       try:
                           event = json.loads(line)
-                      except (UnicodeDecodeError, json.JSONDecodeError):
+                      except (ValueError, RecursionError):
+                          yield None, None
                           continue
-                      if not isinstance(event, dict):
-                          continue
-                      if event.get("Action") == "fail" and event.get("Test"):
-                          failed.add((event.get("Package", ""), event["Test"]))
-              if not failed:
-                  return False
+                      if isinstance(event, dict):
+                          yield event, line if line.endswith(b"\n") else line + b"\n"
+                      else:
+                          yield None, None
 
-              # Two streaming passes retain complete events for failed tests
-              # without retaining successful test output in memory.
+
+          def event_key(event):
+              package = event.get("Package") or event.get("ImportPath")
+              test = event.get("Test", "")
+              if not isinstance(package, str) or not isinstance(test, str) or not package:
+                  return None
+              # Untrusted JSON must not turn the bounded digest into unbounded key storage.
+              if len(package) + len(test) > 4096:
+                  return None
+              return package, test
+
+
+          def failed_test_digest(sources, destination, max_bytes):
               marker = json.dumps({
                   "Action": "output",
-                  "Output": "failed-tests.jsonl truncated; see raw reports\n",
+                  "Output": "Failure digest truncated; see retained raw reports.\n",
               }, separators=(",", ":")).encode() + b"\n"
-              limit = 16 * 1024 * 1024
-              temporary = destination.with_name(destination.name + ".partial")
-              temporary.unlink(missing_ok=True)
-              written = 0
-              truncated = False
+              if max_bytes <= len(marker) + 128:
+                  return 0, False
+
+              # Go emits both test and package/build failures. A separate retained batch
+              # can contain failures that were never merged into the aggregate report.
+              failed = set()
+              omitted = False
+              max_keys = min(4096, max(1, (max_bytes - len(marker)) // 128))
+              for source, size in sources:
+                  for event, _ in report_events(source, size, failures_only=True):
+                      if event is None:
+                          omitted = True
+                          continue
+                      if event.get("Action") not in ("fail", "build-fail"):
+                          continue
+                      key = event_key(event)
+                      if key is None:
+                          omitted = True
+                          continue
+                      if key not in failed:
+                          if len(failed) < max_keys:
+                              failed.add(key)
+                          else:
+                              omitted = True
+              if not failed:
+                  return 0, False
+
+              # Share the bounded digest among failures and retain each one's most recent
+              # complete events, including its terminal failure and preceding assertion.
+              quota = (max_bytes - len(marker)) // len(failed)
+              tails = {key: deque() for key in failed}
+              sizes = dict.fromkeys(failed, 0)
+              sequence = 0
+              for source, size in sources:
+                  for event, line in report_events(source, size):
+                      if event is None:
+                          omitted = True
+                          continue
+                      key = event_key(event)
+                      if key not in tails:
+                          continue
+                      sequence += 1
+                      tail = tails[key]
+                      if len(line) > quota:
+                          omitted = True
+                          continue
+                      while sizes[key] + len(line) > quota:
+                          _, removed = tail.popleft()
+                          sizes[key] -= len(removed)
+                          omitted = True
+                      tail.append((sequence, line))
+                      sizes[key] += len(line)
+
+              temporary = None
               try:
-                  with source.open("rb") as input_file, temporary.open("wb") as output_file:
-                      for line in input_file:
-                          if b'"Test"' not in line:
-                              continue
-                          try:
-                              event = json.loads(line)
-                          except (UnicodeDecodeError, json.JSONDecodeError):
-                              continue
-                          if not isinstance(event, dict):
-                              continue
-                          key = (event.get("Package", ""), event.get("Test", ""))
-                          if key not in failed:
-                              continue
-                          if written + len(line) > limit - len(marker):
-                              truncated = True
-                              break
-                          output_file.write(line)
-                          written += len(line)
+                  with tempfile.NamedTemporaryFile(dir=stage.parent, prefix="ut-failures-", delete=False) as output:
+                      temporary = Path(output.name)
+                      for _, line in sorted(item for tail in tails.values() for item in tail):
+                          output.write(line)
+                      if omitted:
+                          output.write(marker)
+                  temporary.replace(destination)
+              finally:
+                  if temporary is not None:
+                      temporary.unlink(missing_ok=True)
+              return destination.stat().st_size, omitted
+
+
+          def allocate(sizes, budget):
+              # Water-fill: retain small files whole, then share the remainder among
+              # larger files so a single report cannot starve independent evidence.
+              allocation = {}
+              ordered = sorted(sizes, key=lambda path: (sizes[path], str(path)))
+              for index, path in enumerate(ordered):
+                  amount = min(sizes[path], budget // (len(ordered) - index))
+                  allocation[path] = amount
+                  budget -= amount
+              return allocation
+
+
+          def copy_file(source, destination, allowed, truncated):
+              marker = b"\n# UT diagnostic file truncated; see manifest for original size.\n"
+              if truncated and allowed <= len(marker):
+                  return 0
+              temporary = None
+              written = 0
+              try:
+                  # A timeout must not upload a partial temporary file or let
+                  # its name collide with another collected source file.
+                  with source.open("rb") as input_file, tempfile.NamedTemporaryFile(
+                      dir=stage.parent, prefix="ut-diagnostic-", delete=False
+                  ) as output_file:
+                      temporary = Path(output_file.name)
                       if truncated:
+                          payload = allowed - len(marker)
+                          head = input_file.read(payload // 2)
+                          output_file.write(head)
                           output_file.write(marker)
-                  temporary.replace(destination)
-              except OSError:
-                  temporary.unlink(missing_ok=True)
-                  raise
-              return True
-
-          def is_under(path, directory):
-              try:
-                  path.relative_to(directory)
-                  return True
-              except ValueError:
-                  return False
-
-          def priority(path):
-              name = path.name
-              if name == "ut-report.json" and is_under(path, ut_report):
-                  # The aggregate JSON is the largest and duplicates the batch
-                  # reports and failure digest. Copy it last.
-                  return 6
-              if is_under(path, ut_report):
-                  return {
-                      "top.txt": 0,
-                      "ut-checkpoint.log": 1,
-                      "failed-tests.jsonl": 2,
-                      "ut-stderr.log": 3,
-                  }.get(name, 4)
-              return 5
-
-          digest = ut_report / "failed-tests.jsonl"
-          try:
-              if failed_test_digest(ut_report / "ut-report.json", digest):
-                  files.add(digest)
-              else:
-                  files.discard(digest)
-          except OSError as error:
-              files.discard(digest)
-              print(f"warning: failed to create failed-test digest: {error}")
-
-          ordered = sorted(files, key=lambda path: (priority(path), str(path)))
-          entries = []
-          original_total = 0
-          stored_total = 0
-          remaining = payload_limit
-
-          def remove_if_present(path):
-              try:
-                  path.unlink()
-              except FileNotFoundError:
-                  pass
-
-          def copy_limited(source, destination, allowed):
-              if allowed <= 0:
-                  return 0
-              temporary = destination.with_name(destination.name + ".partial")
-              remove_if_present(temporary)
-              written = 0
-              try:
-                  with source.open("rb") as input_file, temporary.open("wb") as output_file:
-                      while written < allowed:
-                          chunk = input_file.read(min(1024 * 1024, allowed - written))
-                          if not chunk:
-                              break
-                          output_file.write(chunk)
-                          written += len(chunk)
-                  temporary.replace(destination)
-                  return written
-              except OSError:
-                  remove_if_present(temporary)
-                  raise
-
-          def copy_head_tail(source, destination, allowed):
-              marker = (
-                  b"\n# UT diagnostic file truncated; "
-                  b"see manifest for original size.\n"
-              )
-              if allowed <= len(marker):
-                  return 0
-              payload = allowed - len(marker)
-              head_limit = payload // 2
-              tail_limit = payload - head_limit
-              temporary = destination.with_name(destination.name + ".partial")
-              remove_if_present(temporary)
-              try:
-                  with source.open("rb") as input_file, temporary.open("wb") as output_file:
-                      output_file.write(marker)
-                      head = input_file.read(head_limit)
-                      output_file.write(head)
-                      tail = b""
-                      if tail_limit:
+                          tail_limit = payload - payload // 2
+                          tail = b""
                           try:
                               input_file.seek(-tail_limit, os.SEEK_END)
                               tail = input_file.read(tail_limit)
                           except OSError:
-                              tail = b""
-                      output_file.write(tail)
+                              pass
+                          output_file.write(tail)
+                          written = len(head) + len(marker) + len(tail)
+                      else:
+                          while written < allowed:
+                              chunk = input_file.read(min(1024 * 1024, allowed - written))
+                              if not chunk:
+                                  break
+                              output_file.write(chunk)
+                              written += len(chunk)
                   temporary.replace(destination)
-                  return len(marker) + len(head) + len(tail)
-              except OSError:
-                  remove_if_present(temporary)
-                  raise
+                  return written
+              finally:
+                  if temporary is not None:
+                      temporary.unlink(missing_ok=True)
 
-          for source in ordered:
-              relative = source.relative_to(root)
-              destination = stage / relative
+
+          entries = []
+          sizes = {}
+          for source in sorted(files):
               try:
-                  size = source.stat().st_size
-                  original_total += size
-                  destination.parent.mkdir(parents=True, exist_ok=True)
-                  if size <= remaining:
-                      stored = copy_limited(source, destination, remaining)
+                  sizes[source] = source.stat().st_size
+              except OSError as error:
+                  entries.append(f"{source.relative_to(root)}\terror={error}")
+          original_total = sum(sizes.values())
+          stored_total = 0
+          remaining = payload_limit
+
+
+          def copy_sources(allocation):
+              global stored_total, remaining
+              for source, allowed in allocation.items():
+                  relative = source.relative_to(root)
+                  destination = stage / relative
+                  size = sizes[source]
+                  try:
+                      destination.parent.mkdir(parents=True, exist_ok=True)
+                      stored = copy_file(source, destination, allowed, size > allowed)
                       try:
                           final_size = source.stat().st_size
                       except OSError:
                           final_size = size
-                      truncated = stored < final_size
-                  elif remaining >= 128:
-                      stored = copy_head_tail(source, destination, remaining)
-                      truncated = True
-                  else:
-                      stored = 0
-                      truncated = True
-                  stored_total += stored
-                  remaining -= stored
-                  entries.append(
-                      f"{relative}\toriginal_bytes={size}\tstored_bytes={stored}"
-                      f"\ttruncated={str(truncated).lower()}"
-                  )
-              except (OSError, ValueError) as error:
-                  entries.append(f"{relative}\terror={error}")
+                      truncated = stored < max(size, final_size)
+                      stored_total += stored
+                      remaining -= stored
+                      entries.append(
+                          f"{relative}\toriginal_bytes={size}\tstored_bytes={stored}"
+                          f"\ttruncated={str(truncated).lower()}"
+                      )
+                  except (OSError, ValueError) as error:
+                      entries.append(f"{relative}\terror={error}")
+
+
+          # Stage the small, high-value summaries before scanning the potentially large
+          # reports. If interrupted, the upload still has useful diagnostics.
+          early_names = {ut_report / name for name in ("top.txt", "ut-checkpoint.log", "ut-stderr.log")}
+          early = {path: size for path, size in sizes.items() if path in early_names}
+          other = {path: size for path, size in sizes.items() if path not in early_names}
+          over_budget = original_total > payload_limit
+          early_budget = remaining // 2 if over_budget else remaining
+          copy_sources(allocate(early, early_budget))
+
+          if over_budget:
+              sources = []
+              for path in sorted(sizes):
+                  relative = path.relative_to(root)
+                  is_batch = any(part.startswith(("failed-prebuilt-", "live-prebuilt-")) for part in relative.parts)
+                  if path == snapshot or (is_batch and ".jsonl" in path.name) or path.name.endswith("-UT-Report.out"):
+                      sources.append((path, sizes[path]))
+              try:
+                  digest_limit = min(16 * 1024 * 1024, remaining // 4)
+                  digest_size, digest_truncated = failed_test_digest(sources, stage / "failed-tests.jsonl", digest_limit)
+                  if digest_size:
+                      remaining -= digest_size
+                      stored_total += digest_size
+                      entries.append(f"failed-tests.jsonl\tgenerated=true\tstored_bytes={digest_size}"
+                                     f"\ttruncated={str(digest_truncated).lower()}")
+              except OSError as error:
+                  entries.append(f"failed-tests.jsonl\terror={error}")
+                  print(f"warning: failed to create failure digest: {error}")
+
+          copy_sources(allocate(other, remaining))
 
           manifest = stage / "manifest.txt"
-          truncated_count = sum(
-              1
-              for entry in entries
-              if "truncated=true" in entry or "\terror=" in entry
-          )
+          truncated_count = sum(1 for entry in entries if "truncated=true" in entry or "\terror=" in entry)
           header = (
               "UT diagnostic artifact budget\n"
               f"max_bytes={limit}\n"
@@ -550,12 +606,10 @@ jobs:
                   omitted += 1
           footer = f"manifest_entries_omitted={omitted}\n"
           manifest_text = header + "\n".join(included) + "\n" + footer
-          manifest_bytes = manifest_text.encode("utf-8", "replace")
-          manifest.write_bytes(manifest_bytes[:manifest_reserve])
+          manifest.write_bytes(manifest_text.encode("utf-8", "replace")[:manifest_reserve])
           print(
               f"UT diagnostic artifact: original_bytes={original_total} "
-              f"stored_bytes={stored_total} max_bytes={limit} "
-              f"files={len(entries)}"
+              f"stored_bytes={stored_total} max_bytes={limit} files={len(entries)}"
           )
           PY
       # A timeout exits before the normal UT analyzer can publish its usual
