@@ -80,7 +80,13 @@ class CoveragePackagesTest(unittest.TestCase):
             # its separate compiler instrumentation is exercised with the
             # real pinned helper in the integration check.
             (pinned / "run_measured_coverage_packages.py").write_text(
-                "from run_coverage_packages import main\nmain()\n")
+                "import argparse\nfrom pathlib import Path\nfrom run_coverage_packages import run\n"
+                "p=argparse.ArgumentParser()\n"
+                "p.add_argument('--parallel',type=int,required=True)\n"
+                "p.add_argument('--profile',type=Path,required=True)\n"
+                "p.add_argument('--coverpkg',required=True)\n"
+                "p.add_argument('packages',nargs='+')\n"
+                "a=p.parse_args()\nraise SystemExit(run(a.packages,a.profile,a.coverpkg,a.parallel))\n")
             (pinned / "go_rebuild_metrics.py").write_text("")
             workflow = (ROOT / ".github/workflows/coverage-worker.yaml").read_text()
             preserve = workflow.split("    - name: Preserve trusted Coverage helpers outside the PR workspace\n", 1)[1]

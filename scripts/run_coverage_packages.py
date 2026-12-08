@@ -4,7 +4,6 @@
 The outer run_coverage_ut.py owns the suite and package-progress deadlines.
 """
 
-import argparse
 import os
 from pathlib import Path
 import shutil
@@ -46,19 +45,3 @@ def run(packages, profile, coverpkg, parallel, execute=subprocess.run):
                     return 1
                 shutil.copyfileobj(source, output)
     return status
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", required=True, type=Path)
-    parser.add_argument("--coverpkg", required=True)
-    parser.add_argument("--parallel", required=True, type=int)
-    parser.add_argument("packages", nargs="+")
-    args = parser.parse_args()
-    if args.parallel < 1:
-        parser.error("parallelism must be positive")
-    return run(args.packages, args.profile, args.coverpkg, args.parallel)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
