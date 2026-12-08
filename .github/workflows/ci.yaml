@@ -322,6 +322,10 @@ jobs:
               shutil.rmtree(stage)
           stage.mkdir(parents=True)
 
+          def fingerprint(stat):
+              return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
           files = set()
           ut_report = root / "ut-report"
           if ut_report.is_dir():
@@ -330,52 +334,89 @@ jobs:
           scratch = root / "scratch"
           snapshot = ut_report / "ut-report.json"
           race_reports = set()
-          uncertain_race_reports = set()
+          uncertain_sources = set()
           inconsistent_race_groups = set()
           if scratch.is_dir():
-              race_suffixes = (
-                  "-light-race-report.out",
-                  "-engine-race-report.out",
-                  "-plan-race-report.out",
+              prebuilt_suffixes = (
+                  "-issues-race-report.out",
+                  "-embedded-race-report.out",
+                  "-embedded-batched-race-report.out",
               )
-              for suffix in race_suffixes:
-                  groups = {}
-                  for path in scratch.glob(f"**/*{suffix}*"):
-                      if not path.is_file():
-                          continue
-                      files.add(path)
-                      prefix, _, extension = path.name.partition(suffix)
-                      if extension and not extension.startswith("."):
-                          continue
-                      base = path.with_name(prefix + suffix)
-                      groups.setdefault(base, {})[extension] = path
-                  for base, group in groups.items():
-                      # Match the producer's ready/base versus shard contract;
-                      # raw copies still preserve every discovered file.
-                      if ".ready" in group and "" in group:
-                          race_reports.add(base)
-                          continue
-                      shards = [path for extension, path in group.items()
-                                if extension and extension != ".ready"
-                                and not extension.startswith(".tmp.")]
-                      if ".ready" in group:
-                          # The producer treats a ready marker without its base
-                          # as an error. Keep the shards as best-effort evidence,
-                          # but never present them as the authoritative report.
-                          inconsistent_race_groups.add(base)
-                          uncertain_race_reports.update(shards)
-                      if shards:
-                          race_reports.update(shards)
-                      elif "" in group:
-                          race_reports.add(base)
-              for pattern in ("**/*-UT.log", "**/*-embedded-prebuild.out*"):
-                  files.update(p for p in scratch.glob(pattern) if p.is_file())
+              race_suffixes = (
+                  "-light-race-report.out", "-engine-race-report.out", "-plan-race-report.out",
+                  *prebuilt_suffixes,
+              )
               try:
                   have_snapshot = snapshot.stat().st_size > 0
               except OSError:
                   have_snapshot = False
-              if not have_snapshot:
-                  files.update(p for p in scratch.glob("**/*-UT-Report.out") if p.is_file())
+              groups = {}
+              for path in scratch.rglob("*"):
+                  name = path.name
+                  suffix = next((suffix for suffix in race_suffixes if suffix in name), None)
+                  selected = (suffix is not None or name.endswith("-UT.log")
+                              or "-embedded-prebuild.out" in name
+                              or (not have_snapshot and name.endswith("-UT-Report.out")))
+                  if not selected or not path.is_file():
+                      continue
+                  if suffix in prebuilt_suffixes and path.is_symlink():
+                      continue
+                  files.add(path)
+                  if suffix is None:
+                      continue
+                  prefix, _, extension = name.partition(suffix)
+                  if extension and not extension.startswith("."):
+                      continue
+                  base = path.with_name(prefix + suffix)
+                  groups.setdefault(base, {})[extension] = path
+              for base, group in groups.items():
+                  # Match the producer's ready/base versus shard contract;
+                  # raw copies still preserve every discovered file.
+                  if ".ready" in group and "" in group:
+                      race_reports.add(base)
+                      continue
+                  shards = [path for extension, path in group.items()
+                            if extension and extension != ".ready"
+                            and not extension.startswith(".tmp.")]
+                  if ".ready" in group:
+                      # The producer treats a ready marker without its base
+                      # as an error. Keep the shards as best-effort evidence,
+                      # but never present them as the authoritative report.
+                      inconsistent_race_groups.add(base)
+                  if shards:
+                      race_reports.update(shards)
+                      uncertain_sources.update(shards)
+                  elif "" in group:
+                      race_reports.add(base)
+                      uncertain_sources.add(base)
+
+          # A failed batch may be a partial copy even after its original writer
+          # stops. The producer's origin file does not identify the target copy,
+          # so mixed or missing provenance makes the whole batch directory uncertain.
+          batch_directories = {}
+          batch_provenance = {}
+          live_sources = set()
+          for source in files:
+              if any(part.startswith("live-prebuilt-") for part in source.relative_to(root).parts):
+                  live_sources.add(source)
+                  uncertain_sources.add(source)
+              if source.parent.name.startswith("failed-prebuilt-") and ".jsonl" in source.name:
+                  batch_directories.setdefault(source.parent, []).append(source)
+          for directory, reports in batch_directories.items():
+              try:
+                  with (directory / "origin.txt").open("rb") as origin:
+                      before = fingerprint(os.fstat(origin.fileno()))
+                      provenance = origin.read(65537)
+                      after = fingerprint(os.fstat(origin.fileno()))
+                  batch_provenance[directory] = after
+                  complete = (provenance and len(provenance) <= 65536 and provenance.endswith(b"\n")
+                              and before == after
+                              and all(b"state=complete" in line.split() for line in provenance.splitlines()))
+              except OSError:
+                  batch_provenance[directory] = None
+                  complete = False
+              if not complete:
+                  uncertain_sources.update(reports)
 
 
           def report_events(source, size=None, expected=None, observed=None):
@@ -383,7 +424,7 @@ jobs:
               # second. A writer may still be active during collection.
               max_line = 1024 * 1024
               try:
-                  with source.open("rb") as stream:
+                  with open_source(source) as stream:
                       current = os.fstat(stream.fileno())
                       current_size = current.st_size
                       if observed is not None:
@@ -428,10 +469,6 @@ jobs:
                   yield None, None, None
 
 
-          def fingerprint(stat):
-              return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
-
-
           def event_key(event):
               package = event.get("Package") or event.get("ImportPath")
               test = event.get("Test", "")
@@ -444,6 +481,7 @@ jobs:
 
 
           def failed_test_digest(sources, max_bytes):
+              refresh_batch_provenance()
               marker = json.dumps({
                   "Action": "output",
                   "Output": "Failure digest truncated or source incomplete; unresolved context does not imply failure; see manifest and retained raw reports.\n",
@@ -455,11 +493,7 @@ jobs:
               unfinished = {}
               unframed = {}
               snapshots = {}
-              omitted = any(
-                  source in uncertain_race_reports
-                  or any(part.startswith("live-prebuilt-") for part in source.relative_to(root).parts)
-                  for source, _ in sources
-              )
+              omitted = any(source in uncertain_sources for source, _ in sources)
               max_keys = min(4096, max(1, (max_bytes - len(marker)) // 128))
               active_limit = max(65536, min(max_bytes, 16 * 1024 * 1024))
 
@@ -476,7 +510,7 @@ jobs:
                       elif action in ("pass", "skip", "fail", "build-fail") and self.running:
                           self.running -= 1
 
-              # Discover explicit failures and tests still active at a package failure
+              # Discover explicit failures and work still active at a package failure
               # or at the end of a report snapshot.
               # Completed tests release their tracking immediately, so memory depends on
               # concurrent activity rather than the number of tests in the report.
@@ -490,36 +524,39 @@ jobs:
                           omitted = uncertain = True
                           continue
                       action = event.get("Action")
-                      if action not in ("run", "output", "pass", "skip", "fail", "build-fail"):
+                      if action not in ("start", "run", "output", "build-output", "pass", "skip", "fail", "build-fail"):
                           continue
                       key = event_key(event)
                       if key is None:
                           omitted = uncertain = True
                           continue
                       package, test = key
-                      if test:
-                          group = active.get(package)
-                          state = group.get(test) if group else None
-                          if state is None and action in ("run", "output"):
-                              cost = 128 + len(package) + len(test)
-                              # Reserve tracking space for observed runs when a source
-                              # contains many outputs without matching run events.
-                              ceiling = active_limit if action == "run" else active_limit // 2
-                              if active_bytes + cost > ceiling:
-                                  omitted = uncertain = True
-                              else:
-                                  if group is None:
-                                      group = active.setdefault(package, {})
-                                  state = group[test] = Activity()
-                                  active_bytes += cost
-                          if state is not None:
-                              state.observe(action, test=True)
-                              if (action in ("pass", "skip", "fail") and not state.running
-                                      and (action == "fail" or not state.unframed)):
-                                  del group[test]
-                                  active_bytes -= 128 + len(package) + len(test)
-                                  if not group:
-                                      del active[package]
+                      group = active.get(package)
+                      state = group.get(test) if group else None
+                      begins = action == ("run" if test else "start")
+                      unframed_output = action in ("output", "build-output") and (
+                          test or action == "build-output" or uncertain or source in uncertain_sources
+                      )
+                      if state is None and (begins or unframed_output):
+                          cost = 128 + len(package) + len(test)
+                          # Reserve tracking space for observed runs when a source
+                          # contains many outputs without matching run events.
+                          ceiling = active_limit if begins else active_limit // 2
+                          if active_bytes + cost > ceiling:
+                              omitted = uncertain = True
+                          else:
+                              if group is None:
+                                  group = active.setdefault(package, {})
+                              state = group[test] = Activity()
+                              active_bytes += cost
+                      if state is not None:
+                          state.observe(action, test=bool(test))
+                          if (action in ("pass", "skip", "fail", "build-fail") and not state.running
+                                  and (action in ("fail", "build-fail") or not state.unframed)):
+                              del group[test]
+                              active_bytes -= 128 + len(package) + len(test)
+                              if not group:
+                                  del active[package]
                       if action not in ("fail", "build-fail"):
                           continue
                       if key not in failed:
@@ -539,7 +576,8 @@ jobs:
                   if observed.get("fingerprint") != selected:
                       omitted = True
                   try:
-                      unchanged = observed and fingerprint(source.stat()) == observed["fingerprint"]
+                      unchanged = (observed and fingerprint(stat_source(source)) == observed["fingerprint"]
+                                   and (not aliases.get(source) or not source_changed(source, identity_only=True)))
                   except OSError:
                       unchanged = False
                   if not unchanged:
@@ -689,15 +727,17 @@ jobs:
                                   if test_key[0] == key[0] and test_key[1]:
                                       test_state = pending[test_key]
                                       flush(test_key, retain=bool(test_state.running or test_state.unframed))
+                  if aliases.get(source) and source_changed(source, identity_only=True):
+                      omitted = uncertain = True
                   for key, state in list(pending.items()):
-                      if not key[1] or not state.window.size:
+                      if not state.window.size:
                           continue
                       if not state.running and not state.unframed:
                           continue
                       sequence += 1
                       note = json.dumps({
                           "Action": "output",
-                          "Output": f"Unfinished or unresolved test context from {source.relative_to(root)}: "
+                          "Output": f"Unfinished or unresolved context from {source.relative_to(root)}: "
                                     f"{key[0]} {key[1]} (terminal outcome unconfirmed in this snapshot).\n",
                       }, separators=(",", ":")).encode() + b"\n"
                       state.window.add(sequence, note)
@@ -712,6 +752,8 @@ jobs:
                       temporary = Path(output.name)
                       for _, line, _ in merge(*(window.entries() for window in results.values())):
                           output.write(line)
+                      refresh_batch_provenance()
+                      omitted |= any(source in uncertain_sources for source, _ in sources)
                       omitted |= any(window.truncated for window in results.values())
                       if omitted:
                           output.write(marker)
@@ -744,7 +786,7 @@ jobs:
                   return minimum
               temporary = None
               try:
-                  with source.open("rb") as input_file:
+                  with open_source(source) as input_file:
                       if minimum:
                           output_file = tempfile.NamedTemporaryFile(
                               dir=stage.parent, prefix="ut-diagnostic-", delete=False
@@ -798,13 +840,90 @@ jobs:
           ]
           sizes = {}
           discovered = {}
-          for source in sorted(files):
+          aliases = {}
+          canonical = {}
+          identities = {}
+          early_names = {ut_report / name for name in ("top.txt", "ut-checkpoint.log", "ut-stderr.log")}
+          report_sources = {
+              path for path in files
+              if path == snapshot or path in race_reports or path.name.endswith("-UT-Report.out")
+              or (ut_report in path.parents and ".jsonl" in path.name and any(
+                  part.startswith(("failed-prebuilt-", "live-prebuilt-"))
+                  for part in path.relative_to(root).parts
+              ))
+          }
+          for source in sorted(files, key=lambda path: (
+                  path not in early_names, ut_report not in path.parents, path not in report_sources, str(path))):
               try:
                   source_stat = source.stat()
-                  sizes[source] = source_stat.st_size
-                  discovered[source] = fingerprint(source_stat)
               except OSError as error:
                   entries.append(f"{source.relative_to(root)}\terror={error}")
+                  continue
+              identity = source_stat.st_dev, source_stat.st_ino
+              if identity in identities:
+                  owner = identities[identity]
+                  aliases.setdefault(owner, []).append(source)
+                  canonical[source] = owner
+                  entries.append(f"{source.relative_to(root)}\talias_of={owner.relative_to(root)}")
+              else:
+                  identities[identity] = source
+                  canonical[source] = source
+                  sizes[source] = source_stat.st_size
+                  discovered[source] = fingerprint(source_stat)
+          uncertain_sources = {canonical.get(source, source) for source in uncertain_sources}
+          live_sources = {canonical.get(source, source) for source in live_sources}
+          report_sources = {canonical.get(source, source) for source in report_sources}
+
+          def stat_source(source):
+              for candidate in (source, *aliases.get(source, ())):
+                  try:
+                      info = candidate.stat()
+                  except OSError:
+                      continue
+                  if (info.st_dev, info.st_ino) == discovered[source][:2]:
+                      return info
+              return source.stat()
+
+          def open_source(source):
+              alternatives = aliases.get(source)
+              if not alternatives:
+                  return source.open("rb")
+              for candidate in (source, *alternatives):
+                  try:
+                      stream = candidate.open("rb")
+                  except OSError:
+                      continue
+                  try:
+                      info = os.fstat(stream.fileno())
+                      if (info.st_dev, info.st_ino) == discovered[source][:2]:
+                          return stream
+                  except OSError:
+                      pass
+                  stream.close()
+              # Preserve the existing changed-source behavior if all original
+              # links disappeared but the canonical path was replaced.
+              return source.open("rb")
+
+          def source_changed(source, identity_only=False):
+              expected = discovered[source][:2] if identity_only else discovered[source]
+              for candidate in (source, *aliases.get(source, ())):
+                  try:
+                      current = fingerprint(candidate.stat())
+                      if (current[:2] if identity_only else current) != expected:
+                          return True
+                  except OSError:
+                      return True
+              return False
+
+          def refresh_batch_provenance():
+              for directory, reports in batch_directories.items():
+                  try:
+                      changed = fingerprint((directory / "origin.txt").stat()) != batch_provenance[directory]
+                  except OSError:
+                      changed = True
+                  if changed:
+                      uncertain_sources.update(canonical.get(report, report) for report in reports)
+
           original_total = sum(sizes.values())
           stored_total = 0
           remaining = payload_limit
@@ -821,7 +940,7 @@ jobs:
                   destination.parent.mkdir(parents=True, exist_ok=True)
                   stored = copy_file(source, destination, allowed, size > allowed, previous, allow_shrink)
                   try:
-                      final_size = source.stat().st_size
+                      final_size = stat_source(source).st_size
                   except OSError:
                       final_size = size
                   records[source] = CopyRecord(stored, stored < max(size, final_size), None)
@@ -855,7 +974,13 @@ jobs:
 
 
           def write_manifest(complete):
-              listed = list(entries)
+              refresh_batch_provenance()
+              incomplete_digest = any(source in uncertain_sources for source in report_sources)
+              listed = [
+                  entry.replace("\ttruncated=false", "\ttruncated=true")
+                  if incomplete_digest and entry.startswith("failed-tests.jsonl\tgenerated=true") else entry
+                  for entry in entries
+              ]
               for source in sorted(sizes):
                   record = records.get(source)
                   if record is None:
@@ -864,8 +989,8 @@ jobs:
                       continue
                   stored, truncated, error = record
                   try:
-                      current = source.stat()
-                      changed = fingerprint(current) != discovered[source]
+                      current = stat_source(source)
+                      changed = source_changed(source)
                       truncated |= current.st_size > stored
                   except OSError:
                       current = None
@@ -878,8 +1003,10 @@ jobs:
                       entry += "\tsource_changed=true"
                       if current is not None:
                           entry += f"\tobserved_bytes={current.st_size}"
-                  if any(part.startswith("live-prebuilt-") for part in source.relative_to(root).parts):
+                  if source in live_sources:
                       entry += "\tsource_live=true"
+                  if source in uncertain_sources:
+                      entry += "\tsource_incomplete=true"
                   if error is not None:
                       entry += f"\terror={error}"
                       partial = stage / "incomplete" / source.relative_to(root)
@@ -926,7 +1053,6 @@ jobs:
 
           # Stage summaries and raw reports before scanning. If the scan times out, the
           # upload still contains the best available raw evidence.
-          early_names = {ut_report / name for name in ("top.txt", "ut-checkpoint.log", "ut-stderr.log")}
           early = {path for path in sizes if path in early_names}
           secondary = {
               path for path in sizes
@@ -949,7 +1075,7 @@ jobs:
           copy_sources(primary, remaining - digest_reserve)
           for source in primary:
               try:
-                  current = source.stat().st_size
+                  current = stat_source(source).st_size
               except OSError:
                   continue
               if current > sizes[source]:
@@ -965,16 +1091,7 @@ jobs:
               # report. Complete them before reclaiming lower-priority space.
               fill_remaining(accessible)
           else:
-              sources = []
-              for path in sorted(primary):
-                  relative = path.relative_to(root)
-                  is_batch = ut_report in path.parents and any(
-                      part.startswith(("failed-prebuilt-", "live-prebuilt-"))
-                      for part in relative.parts
-                  )
-                  if (path == snapshot or path in race_reports or (is_batch and ".jsonl" in path.name)
-                          or path.name.endswith("-UT-Report.out")):
-                      sources.append((path, discovered[path]))
+              sources = [(path, discovered[path]) for path in sorted(primary) if path in report_sources]
               # Do not scan or duplicate reports that were retained whole.
               if any(records[path].error is None and records[path].truncated for path, _ in sources):
                   try:

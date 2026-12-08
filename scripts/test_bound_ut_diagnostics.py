@@ -327,6 +327,26 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
                 self.assertIn(b"source incomplete", digest)
                 self.assertFalse(any(json.loads(line).get("Action") == "fail" for line in digest.splitlines()))
 
+    def test_cancelled_package_setup_keeps_unfinished_output(self):
+        filler = event("output", output="x" * 140, package="other/pkg")
+        context = event("output", output="PACKAGE_INIT_DIAGNOSTIC")
+        build = (json.dumps({"Action": "build-output", "ImportPath": "example/pkg [example/pkg.test]",
+                             "Output": "BUILD_DIAGNOSTIC"}) + "\n").encode()
+        for prefix, evidence in ((event("start"), context), (b"", build)):
+            with self.subTest(action=json.loads(evidence).get("Action")):
+                report = filler * 100 + prefix + evidence + filler * 100
+                stage, _ = self.collect({"ut-report/ut-report.json": report})
+                self.assertNotIn(evidence, (stage / "ut-report/ut-report.json").read_bytes())
+                digest = (stage / "failed-tests.jsonl").read_bytes()
+                self.assertIn(evidence, digest)
+                self.assertIn(b"ut-report/ut-report.json", digest)
+                self.assertIn(b"terminal outcome unconfirmed", digest)
+                self.assertFalse(any(json.loads(line).get("Action") == "fail" for line in digest.splitlines()))
+
+        complete = filler * 100 + event("start") + context + event("pass") + filler * 100
+        stage, _ = self.collect({"ut-report/ut-report.json": complete})
+        self.assertFalse((stage / "failed-tests.jsonl").exists())
+
     def test_completed_test_does_not_produce_unfinished_context(self):
         filler = event("output", output="x" * 140, package="other/pkg")
         report = (filler * 100 + event("run", "TestCompleted")
@@ -511,17 +531,18 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
         filler = event("output", "TestOther", "x" * 140, package="other/pkg")
         failure = event("output", "TestRace", "RACE_ASSERTION")
         report = filler * 100 + failure + event("fail", "TestRace") + filler * 100
-        for family in ("light", "engine", "plan"):
-            with self.subTest(family=family):
-                relative = f"scratch/run-{family}-race-report.out"
-                stage, _ = self.collect(
-                    {
-                        "ut-report/ut-report.json": event("pass", "TestPrevious"),
-                        relative: report,
-                    }
-                )
-                self.assertNotIn(b"RACE_ASSERTION", (stage / relative).read_bytes())
-                self.assertIn(failure, (stage / "failed-tests.jsonl").read_bytes())
+        for family in ("light", "engine", "plan", "issues", "embedded", "embedded-batched"):
+            for suffix in ("", ".00"):
+                with self.subTest(family=family, suffix=suffix):
+                    relative = f"scratch/run-{family}-race-report.out{suffix}"
+                    stage, _ = self.collect(
+                        {
+                            "ut-report/ut-report.json": event("pass", "TestPrevious"),
+                            relative: report,
+                        }
+                    )
+                    self.assertNotIn(b"RACE_ASSERTION", (stage / relative).read_bytes())
+                    self.assertIn(failure, (stage / "failed-tests.jsonl").read_bytes())
 
     def test_ready_race_report_does_not_duplicate_its_shards_in_digest(self):
         filler = event("output", "TestOther", "x" * 140, package="other/pkg")
@@ -548,6 +569,17 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
             ),
             1,
         )
+
+    def test_prebuilt_scratch_fallback_does_not_follow_symlinks(self):
+        prelude = textwrap.dedent("""\
+            import os
+            from pathlib import Path
+            workspace = Path(os.environ["GITHUB_WORKSPACE"])
+            os.symlink(workspace / "scratch/private.txt", workspace / "scratch/run-issues-race-report.out.00")
+        """)
+        stage, _ = self.collect({"scratch/private.txt": "PRIVATE_VALUE"}, prelude=prelude)
+        self.assertFalse((stage / "scratch/run-issues-race-report.out.00").exists())
+        self.assertNotIn(b"PRIVATE_VALUE", b"".join(p.read_bytes() for p in stage.rglob("*") if p.is_file()))
 
     def test_unready_race_report_uses_shards_without_stale_base(self):
         filler = event("output", "TestOther", "x" * 140, package="other/pkg")
@@ -818,6 +850,155 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
         self.assertIn(failure, digest)
         self.assertIn(b"source incomplete", digest)
         self.assertIn("source_live=true", (stage / "manifest.txt").read_text())
+
+    def test_failed_prebuilt_partial_origin_marks_the_digest_incomplete(self):
+        filler = event("output", output="x" * 140, package="other/pkg")
+        failure = (event("run", "TestFailure") + event("output", "TestFailure", "ASSERTION")
+                   + event("fail", "TestFailure"))
+        directory = "ut-report/failed-prebuilt-20261208120000"
+        report = f"{directory}/batch-00.jsonl"
+        for states, incomplete in (("complete", False), ("", True), ("live-potentially-partial", True),
+                                   ("live-potentially-partial complete", True)):
+            with self.subTest(states=states):
+                origin = "".join(f"package=p batch=0 source=scratch/report state={state}\n"
+                                 for state in states.split())
+                stage, _ = self.collect({
+                    report: filler * 100 + failure + filler * 100,
+                    f"{directory}/origin.txt": origin,
+                })
+                digest = (stage / "failed-tests.jsonl").read_bytes()
+                self.assertIn(b"ASSERTION", digest)
+                self.assertEqual(b"source incomplete" in digest, incomplete)
+                self.assertEqual("source_incomplete=true" in (stage / "manifest.txt").read_text(), incomplete)
+
+    def test_changed_failed_prebuilt_provenance_marks_the_digest_incomplete(self):
+        filler = event("output", output="x" * 140, package="other/pkg")
+        failure = event("run", "TestFailure") + event("output", "TestFailure", "ASSERTION")
+        failure += event("fail", "TestFailure")
+        directory = "ut-report/failed-prebuilt-20261208120000"
+        report, origin = f"{directory}/batch-00.jsonl", f"{directory}/origin.txt"
+        for during_expansion in (False, True):
+            with self.subTest(during_expansion=during_expansion):
+                prelude = textwrap.dedent(f"""\
+                    import inspect, os
+                    from pathlib import Path
+                    workspace = Path(os.environ["GITHUB_WORKSPACE"])
+                    report_path, origin_path = workspace / {report!r}, workspace / {origin!r}
+                    real_open, changed = Path.open, [False]
+                    def changing_open(path, *args, **kwargs):
+                        expanding = any(frame.function == "copy_file" and frame.frame.f_locals.get("minimum", 0)
+                                        for frame in inspect.stack())
+                        if (path == report_path and args and args[0] == "rb" and not changed[0]
+                                and expanding == {during_expansion!r}):
+                            changed[0] = True
+                            with real_open(origin_path, "ab") as stream:
+                                stream.write(b"state=live-potentially-partial\\n")
+                        return real_open(path, *args, **kwargs)
+                    Path.open = changing_open
+                """)
+                stage, _ = self.collect({report: filler * 100 + failure + filler * 100,
+                                         origin: "state=complete\n"}, prelude=prelude)
+                if not during_expansion:
+                    self.assertIn(b"source incomplete", (stage / "failed-tests.jsonl").read_bytes())
+                manifest = (stage / "manifest.txt").read_text()
+                self.assertIn("source_incomplete=true", manifest)
+                self.assertIn("failed-tests.jsonl\tgenerated=true", manifest)
+                self.assertIn("truncated=true", next(line for line in manifest.splitlines()
+                                                     if line.startswith("failed-tests.jsonl\t")))
+
+    def test_hardlinked_reports_share_budget_and_fall_back_to_a_readable_alias(self):
+        filler = event("output", output="x" * 120, package="pkg")
+        a = event("start", package="pkg") + filler * 40
+        b = event("start", package="pkg") + filler * 20
+        b += event("output", output="UNIQUE_BATCH_CONTEXT", package="pkg") + filler * 20
+        directory = "ut-report/failed-prebuilt-20261208120000"
+        first = f"{directory}/batch-00.jsonl"
+        second = f"{directory}/batch-01.jsonl"
+        alias = "ut-report/live-prebuilt-20261208120000/live.00.jsonl"
+        scratch_alias = "scratch/run-issues-race-report.out.00"
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable):
+                prelude = textwrap.dedent(f"""\
+                    import os
+                    from pathlib import Path
+                    root = Path(os.environ["GITHUB_WORKSPACE"])
+                    alias = root / {alias!r}
+                    alias.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(root / {first!r}, alias)
+                    scratch_alias = root / {scratch_alias!r}
+                    scratch_alias.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(root / {first!r}, scratch_alias)
+                    real_open = Path.open
+                    def selected_open(path, *args, **kwargs):
+                        if {unreadable!r} and path == root / {first!r} and args and args[0] == "rb":
+                            raise PermissionError("simulated inaccessible alias")
+                        return real_open(path, *args, **kwargs)
+                    Path.open = selected_open
+                """)
+                stage, root = self.collect({first: a, second: b}, prelude=prelude)
+                self.assertTrue(os.path.samefile(root / first, root / alias))
+                self.assertEqual((stage / first).read_bytes(), a)
+                self.assertEqual((stage / second).read_bytes(), b)
+                self.assertFalse((stage / alias).exists())
+                manifest = (stage / "manifest.txt").read_text()
+                self.assertIn(f"{alias}\talias_of={first}", manifest)
+                self.assertIn(f"{scratch_alias}\talias_of={first}", manifest)
+                self.assertIn("source_incomplete=true", manifest)
+                self.assertFalse((stage / "failed-tests.jsonl").exists())
+
+    def test_hardlink_replacement_marks_the_frozen_snapshot_incomplete(self):
+        filler = event("output", output="x" * 140, package="other/pkg")
+        report = filler * 100 + event("run", "TestFailure")
+        report += event("output", "TestFailure", "OLD_ASSERTION") + event("fail", "TestFailure") + filler * 100
+        directory = "ut-report/failed-prebuilt-20261208120000"
+        source = f"{directory}/batch-00.jsonl"
+        alias = "ut-report/alias.jsonl"
+        prelude = textwrap.dedent(f"""\
+            import os
+            from pathlib import Path
+            root = Path(os.environ["GITHUB_WORKSPACE"])
+            original_path, alias_path = root / {source!r}, root / {alias!r}
+            os.link(original_path, alias_path)
+            real_open, replaced = Path.open, [False]
+            def replacing_open(path, *args, **kwargs):
+                if path == original_path and args and args[0] == "rb" and not replaced[0]:
+                    replaced[0] = True
+                    with real_open(path, "rb") as stream: data = stream.read()
+                    replacement = path.with_suffix(".new")
+                    replacement.write_bytes(data.replace(b"OLD_ASSERTION", b"NEW_ASSERTION"))
+                    os.replace(replacement, path)
+                return real_open(path, *args, **kwargs)
+            Path.open = replacing_open
+        """)
+        stage, _ = self.collect({source: report, f"{directory}/origin.txt": "state=complete\n"}, prelude=prelude)
+        digest = (stage / "failed-tests.jsonl").read_bytes()
+        self.assertIn(b"OLD_ASSERTION", digest)
+        self.assertIn(b"source incomplete", digest)
+        self.assertIn("source_changed=true", (stage / "manifest.txt").read_text())
+
+    def test_unreadable_report_uses_hardlink_for_copy_and_digest(self):
+        filler = event("output", output="x" * 140, package="other/pkg")
+        failure = event("run", "TestFailure") + event("output", "TestFailure", "ALIAS_ASSERTION")
+        failure += event("fail", "TestFailure")
+        source = "ut-report/failed-prebuilt-20261208120000/batch-00.jsonl"
+        alias = "scratch/run-issues-race-report.out.00"
+        prelude = textwrap.dedent(f"""\
+            import os
+            from pathlib import Path
+            workspace = Path(os.environ["GITHUB_WORKSPACE"])
+            original_path, alias_path = workspace / {source!r}, workspace / {alias!r}
+            alias_path.parent.mkdir(parents=True, exist_ok=True)
+            os.link(original_path, alias_path)
+            real_open = Path.open
+            def inaccessible_open(path, *args, **kwargs):
+                if path == original_path and args and args[0] == "rb":
+                    raise PermissionError("simulated inaccessible original path")
+                return real_open(path, *args, **kwargs)
+            Path.open = inaccessible_open
+        """)
+        stage, _ = self.collect({source: filler * 100 + failure + filler * 100}, prelude=prelude)
+        self.assertNotIn(b"ALIAS_ASSERTION", (stage / source).read_bytes())
+        self.assertIn(failure, (stage / "failed-tests.jsonl").read_bytes())
 
     def test_live_source_keeps_unfinished_context_for_failure_in_another_source(self):
         filler = event("output", "Other", "x" * 140, package="other/pkg")
@@ -1222,6 +1403,15 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
         self.assertIn(
             b"EXPECTED_ASSERTION", (stage / "failed-tests.jsonl").read_bytes()
         )
+
+    def test_legacy_scratch_aggregate_retains_failure_evidence(self):
+        filler = event("output", output="x" * 140, package="other/pkg")
+        failure = event("run", "TestFailure") + event("output", "TestFailure", "SCRATCH_ASSERTION")
+        failure += event("fail", "TestFailure")
+        source = "scratch/runner/20261208120000-UT-Report.out"
+        stage, _ = self.collect({source: filler * 100 + failure + filler * 100})
+        self.assertIn(b"SCRATCH_ASSERTION", (stage / "failed-tests.jsonl").read_bytes())
+        self.assertNotIn(b"SCRATCH_ASSERTION", (stage / source).read_bytes())
 
     def test_fitting_inputs_stay_complete_and_sources_are_unchanged(self):
         report = event("output", "TestFailure", "assertion") + event(
