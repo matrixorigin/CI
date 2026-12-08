@@ -1,74 +1,14 @@
 """Trusted event adapter. No dispatch, cache publication or PR-head execution."""
 import datetime as dt
-from http.client import HTTPException
 import json
 import os
 import re
 from pathlib import Path
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 PROJECT = "matrixorigin/matrixone"
 ENTRY = PROJECT + "/.github/workflows/entrypoint.yaml@refs/heads/main"
 RELEASE_BASE = "4.2-dev"
 RELEASE_ENTRY = PROJECT + f"/.github/workflows/entrypoint.yaml@refs/heads/{RELEASE_BASE}"
-S3_TESTS = ("cs_s3_fixture_test", "object_storage_arguments_test", "object_storage_test", "s3_fs_test")
-FIXTURE_QUERY = """
-query($ancestor: GitObjectID!, $owner: String!, $name: String!, $head: GitObjectID!) {
-  target: repository(owner: "matrixorigin", name: "matrixone") { object(oid: $ancestor) { ...Fixture } }
-  source: repository(owner: $owner, name: $name) { object(oid: $head) { ...Fixture } }
-}
-fragment Fixture on Commit {
-""" + "\n".join(f'  {name}: file(path: "pkg/fileservice/{name}.go") {{ mode oid }}' for name in S3_TESTS) + "\n}"
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-def github_json(path, token, payload=None):
-    request = Request("https://api.github.com/" + path,
-                      data=None if payload is None else json.dumps(payload).encode(),
-                      headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
-    with build_opener(NoRedirect).open(request, timeout=10) as response:
-        limit = 128 * 1024
-        size = response.getheader("Content-Length")
-        raw = response.read(limit + 1)
-        if len(raw) > limit or (size is not None and len(raw) != int(size)):
-            raise ValueError("incomplete GitHub response")
-    return json.loads(raw)
-
-
-def regular_blob(entry):
-    if entry and entry["mode"] in (0o100644, 0o100755):
-        return entry["oid"]
-    return None
-
-
-def matches_target_fixture(source, sha, base, token):
-    try:
-        # GitHub includes the merge base on every page and the changed-file patches only on page one.
-        comparison = github_json(f"repos/{PROJECT}/compare/{base}...{sha}?page=2&per_page=1", token)
-        ancestor = comparison["merge_base_commit"]["sha"]
-        if not re.fullmatch(r"[0-9a-f]{40}", ancestor):
-            raise ValueError("invalid merge base")
-        owner, repo = source.split("/")
-        variables = {"ancestor": ancestor, "owner": owner, "name": repo, "head": sha}
-        result = github_json("graphql", token, {"query": FIXTURE_QUERY, "variables": variables})
-        if "errors" in result:
-            raise ValueError("incomplete fixture query")
-        target = result["data"]["target"]["object"]
-        head = result["data"]["source"]["object"]
-        for name in S3_TESTS:
-            expected = regular_blob(target[name])
-            if not expected or not re.fullmatch(r"[0-9a-f]{40}", expected) or regular_blob(head[name]) != expected:
-                print(f"::notice::Using Shanghai Coverage. pkg/fileservice/{name}.go is missing or differs "
-                      f"from the merge base with {base} ({ancestor[:12]}).")
-                return False
-        return True
-    except (OSError, HTTPException, ValueError, KeyError, TypeError):
-        print(f"::notice::Using Shanghai Coverage. GitHub could not verify the S3 test files against {PROJECT}@{base}.")
-        return False
 
 
 def require(ok, reason):
@@ -81,7 +21,7 @@ def require_caller(ctx):
                     (PROJECT, "pull_request_target", RELEASE_ENTRY)), "unexpected caller")
 
 
-def route(ctx, event, live, member_status, verify_s3_fixture, *, enable_4_2_dev=False):
+def route(ctx, event, live, member_status, verify_retry_identity, *, enable_4_2_dev=False):
     require_caller(ctx)
     require(event["action"] in {"opened", "synchronize", "reopened", "ready_for_review"},
             "unexpected event action")
@@ -107,8 +47,9 @@ def route(ctx, event, live, member_status, verify_s3_fixture, *, enable_4_2_dev=
     cache_base = base == "main" or (base == RELEASE_BASE and enable_4_2_dev)
     if not cache_base or live["head"]["repo"]["archived"] or member_status != 204:
         return {"route": "legacy", "allowed": "false"}
-    if not verify_s3_fixture(source, sha):
+    if not verify_retry_identity(source, sha):
         return {"route": "legacy", "allowed": "false"}
+    # CS Coverage is local-only; live S3 runs in a separate post-commit workflow.
     return {"route": "cache", "allowed": "true", "head_sha": sha, "head_repository": source}
 
 
@@ -125,19 +66,17 @@ def main():
     status, checks = approved.membership(pr["user"]["login"], os.environ["CS_CACHE_READ_TOKEN"], token)
     admitted_source = os.environ.get("COVERAGE_ADMITTED_SOURCE")
     admitted_head = os.environ.get("COVERAGE_ADMITTED_HEAD")
-    base = pr["base"]["ref"]
 
-    def verify_fixture(source, sha):
-        if admitted_source is not None or admitted_head is not None:
-            # The trusted retry selector receives these exact values from the
-            # parent eligibility job after its fixture verification succeeds.
-            attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
-            if not (attempt.isascii() and attempt.isdecimal() and int(attempt) > 1
-                    and (source, sha) == (admitted_source, admitted_head)):
-                return False
-        return matches_target_fixture(source, sha, base, token)
+    def verify_retry_identity(source, sha):
+        if admitted_source is None and admitted_head is None:
+            return True
+        # The trusted retry selector must reuse the exact source and head
+        # authorized by the parent eligibility job.
+        attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+        return (attempt.isascii() and attempt.isdecimal() and int(attempt) > 1
+                and (source, sha) == (admitted_source, admitted_head))
 
-    result = route(ctx, event, pr, status, verify_fixture,
+    result = route(ctx, event, pr, status, verify_retry_identity,
                    enable_4_2_dev=os.environ.get("COVERAGE_ENABLE_4_2_DEV") == "true")
     if result["route"] == "cache":
         # Preserve the validation workflow's allowlisted, independently auditable
