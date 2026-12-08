@@ -30,8 +30,14 @@ class Progress:
     last_elapsed: object = None
     report_offset: int = 0
     partial_line: str = ""
+    # Go's deadline applies to an entire package. Keep only active packages
+    # here so a slow but progressing sequence of tests is not treated as a
+    # single hung test. Output alone does not establish test progress.
+    active_packages: dict[str, tuple[float, str, str]] = field(default_factory=dict)
 
-    def consume(self, report: Path) -> None:
+    def consume(self, report: Path, now: float | None = None) -> None:
+        if now is None:
+            now = time.monotonic()
         if not report.exists():
             return
         with report.open("r", errors="replace") as stream:
@@ -47,12 +53,24 @@ class Progress:
                 event = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(event, dict):
+                continue
             action = event.get("Action")
             if not isinstance(action, str):
                 continue
             self.counts[action] = self.counts.get(action, 0) + 1
             package = event.get("Package")
             test = event.get("Test")
+            if not isinstance(test, str):
+                test = ""
+            if isinstance(package, str) and package:
+                if action in {"pass", "fail", "skip"} and not test:
+                    self.active_packages.pop(package, None)
+                elif action == "start" or (
+                    test
+                    and action in {"run", "pass", "fail", "skip", "pause", "cont"}
+                ):
+                    self.active_packages[package] = (now, action, test or "")
             if isinstance(package, str) and package:
                 self.last_package = package
             if isinstance(test, str) and test:
@@ -62,6 +80,22 @@ class Progress:
             if isinstance(event_time, str):
                 self.last_event_time = event_time
             self.last_elapsed = event.get("Elapsed")
+
+    def stalled_package(self, now: float, limit: float) -> dict[str, object] | None:
+        if not self.active_packages:
+            return None
+        package, (last, action, test) = min(
+            self.active_packages.items(), key=lambda item: item[1][0]
+        )
+        idle = now - last
+        if idle < limit:
+            return None
+        return {
+            "package": package,
+            "last_action": action,
+            "last_test": test,
+            "idle_seconds": round(idle, 1),
+        }
 
     def snapshot(self, elapsed_seconds: float, report: Path) -> str:
         counts = ",".join(
@@ -136,13 +170,14 @@ def read_tail(path: Path, max_bytes: int = 256 * 1024) -> str:
 def dump_timeout_diagnostics(
     path: Path,
     progress_line: str,
-    timeout_seconds: int,
+    timeout_seconds: float,
     report: Path,
     process: subprocess.Popen[bytes],
+    reason: str = "internal_deadline",
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w") as output:
-        output.write("Coverage UT internal deadline exceeded.\n")
+        output.write(f"Coverage UT timeout: {reason}.\n")
         output.write(f"deadline_seconds={timeout_seconds}\n")
         output.write(f"{progress_line}\n")
         output.write("signal=SIGQUIT sent to the coverage test process group\n")
@@ -237,10 +272,11 @@ def run(args: argparse.Namespace) -> int:
 
         last_heartbeat = 0.0
         last_console_heartbeat = 0.0
-        timed_out = False
+        timeout_reason = ""
+        stalled: dict[str, object] | None = None
         while process.poll() is None:
-            progress.consume(report)
             now = time.monotonic()
+            progress.consume(report, now)
             elapsed = now - started
             if now - last_heartbeat >= args.heartbeat_seconds:
                 line = progress.snapshot(elapsed, report)
@@ -270,20 +306,36 @@ def run(args: argparse.Namespace) -> int:
                 if args.pid_file:
                     args.pid_file.unlink(missing_ok=True)
                 return 143
-            if elapsed >= args.timeout_seconds:
-                timed_out = True
+            if args.package_idle_timeout_seconds is not None:
+                stalled = progress.stalled_package(now, args.package_idle_timeout_seconds)
+            if elapsed >= args.timeout_seconds or stalled:
+                if elapsed >= args.timeout_seconds:
+                    timeout_reason = "internal_deadline"
+                    deadline_seconds = args.timeout_seconds
+                    stalled = None
+                else:
+                    timeout_reason = "package_no_progress"
+                    deadline_seconds = args.package_idle_timeout_seconds
                 line = progress.snapshot(elapsed, report)
+                if stalled:
+                    line += (
+                        f" stalled_package={stalled['package']}"
+                        f" last_action={stalled['last_action']}"
+                        f" last_test={stalled['last_test'] or '<package>'}"
+                        f" idle_seconds={stalled['idle_seconds']}"
+                    )
                 append_line(args.progress, f"timeout {line}")
                 dump_timeout_diagnostics(
                     args.timeout_diagnostics,
                     line,
-                    args.timeout_seconds,
+                    deadline_seconds,
                     report,
                     process,
+                    timeout_reason,
                 )
                 print(
                     "::error title=Coverage UT timeout::"
-                    f"internal deadline {args.timeout_seconds}s exceeded; {line}",
+                    f"{timeout_reason} deadline {deadline_seconds}s exceeded; {line}",
                     flush=True,
                 )
                 signal_group(process_group_id, signal.SIGQUIT)
@@ -310,14 +362,16 @@ def run(args: argparse.Namespace) -> int:
     if args.pid_file:
         args.pid_file.unlink(missing_ok=True)
 
-    if timed_out:
+    if timeout_reason:
         status = {
             "result": "timeout",
             "exit_code": 124,
-            "reason": "internal_deadline",
+            "reason": timeout_reason,
             "elapsed_seconds": round(elapsed, 1),
             "progress": final_line,
         }
+        if stalled:
+            status["stalled_package"] = stalled
         code = 124
     else:
         return_code = process.returncode
@@ -348,12 +402,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--pid-file", type=Path)
     parser.add_argument("--cwd", type=Path)
     parser.add_argument("--timeout-seconds", type=int, default=3600)
+    parser.add_argument("--package-idle-timeout-seconds", type=float)
     parser.add_argument("--heartbeat-seconds", type=float, default=15)
     parser.add_argument("--console-heartbeat-seconds", type=float, default=60)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     if args.timeout_seconds <= 0:
         parser.error("--timeout-seconds must be positive")
+    if args.package_idle_timeout_seconds is not None and not (
+        0 < args.package_idle_timeout_seconds < float("inf")
+    ):
+        parser.error("--package-idle-timeout-seconds must be finite and positive")
     if args.heartbeat_seconds <= 0:
         parser.error("--heartbeat-seconds must be positive")
     if args.console_heartbeat_seconds <= 0:
