@@ -309,8 +309,8 @@ jobs:
           import os
           import shutil
           import tempfile
-          from bisect import bisect_right
           from collections import deque, namedtuple
+          from heapq import merge
           from pathlib import Path
 
           root = Path(os.environ["GITHUB_WORKSPACE"])
@@ -378,16 +378,20 @@ jobs:
                   files.update(p for p in scratch.glob("**/*-UT-Report.out") if p.is_file())
 
 
-          def report_events(source, size, expected=None):
-              # A report may still be written. Both passes use the observed size
-              # and mark an unframed final record as incomplete.
+          def report_events(source, size=None, expected=None, observed=None):
+              # Freeze the first pass at open and use that same prefix in the
+              # second. A writer may still be active during collection.
               max_line = 1024 * 1024
               try:
                   with source.open("rb") as stream:
                       current = os.fstat(stream.fileno())
+                      current_size = current.st_size
+                      if observed is not None:
+                          observed.update(size=current_size, fingerprint=fingerprint(current))
+                      if size is None:
+                          size = current_size
                       if expected is not None and fingerprint(current) != expected:
                           yield None, None, None
-                      current_size = current.st_size
                       if current_size < size:
                           yield None, None, None
                       remaining = min(size, current_size)
@@ -447,169 +451,239 @@ jobs:
               if max_bytes <= len(marker) + 128:
                   return 0, False
 
-              # Go emits both test and package/build failures. A separate retained batch
-              # can contain failures that were never merged into the aggregate report.
               failed = set()
               unfinished = {}
-              omitted = any(source in uncertain_race_reports for source, _ in sources)
+              snapshots = {}
+              omitted = any(
+                  source in uncertain_race_reports
+                  or any(part.startswith("live-prebuilt-") for part in source.relative_to(root).parts)
+                  for source, _ in sources
+              )
               max_keys = min(4096, max(1, (max_bytes - len(marker)) // 128))
-              # Track only bounded, conclusively successful test windows. A
-              # package timeout can otherwise lose its evidence to output from
-              # unrelated tests that already passed. Windows are per source and
-              # overlapping runs are complete only when all have finished.
-              windows_by_source = {}
-              window_budget = min(max_bytes, 16 * 1024 * 1024)
-              for source, size in sources:
-                  active, windows = {}, {}
-                  usable = True
-                  try:
-                      before = fingerprint(source.stat())
-                  except OSError:
-                      before = None
-                  for event, line, offset in report_events(source, size):
+              active_limit = max(65536, min(max_bytes, 16 * 1024 * 1024))
+
+              class Activity:
+                  def __init__(self):
+                      self.running = 0
+                      self.unframed = False
+
+                  def observe(self, action, test):
+                      if action == ("run" if test else "start"):
+                          self.running += 1
+                      elif action in ("output", "build-output") and not self.running:
+                          self.unframed = True
+                      elif action in ("pass", "skip", "fail", "build-fail") and self.running:
+                          self.running -= 1
+
+              # Discover explicit failures and tests still active at a package failure.
+              # Completed tests release their tracking immediately, so memory depends on
+              # concurrent activity rather than the number of tests in the report.
+              for source, selected in sources:
+                  active = {}
+                  active_bytes = 0
+                  observed = {}
+                  uncertain = False
+                  for event, _, _ in report_events(source, observed=observed):
                       if event is None:
-                          omitted = True
-                          usable = False
+                          omitted = uncertain = True
                           continue
                       action = event.get("Action")
-                      if action not in ("run", "pass", "skip", "fail", "build-fail"):
+                      if action not in ("run", "output", "pass", "skip", "fail", "build-fail"):
                           continue
                       key = event_key(event)
-                      if usable and key and key[1] and action in ("run", "pass", "skip", "fail"):
-                          package, test = key
-                          if action == "run":
-                              group = active.setdefault(package, {})
-                              if test in group:
-                                  group[test][0] += 1
+                      if key is None:
+                          omitted = uncertain = True
+                          continue
+                      package, test = key
+                      if test:
+                          group = active.get(package)
+                          state = group.get(test) if group else None
+                          if state is None and action in ("run", "output"):
+                              cost = 128 + len(package) + len(test)
+                              if active_bytes + cost > active_limit:
+                                  omitted = uncertain = True
                               else:
-                                  cost = 128 + len(key[0]) + len(key[1])
-                                  if cost > window_budget:
-                                      usable = False
-                                      active.clear()
-                                      windows.clear()
-                                  else:
-                                      window_budget -= cost
-                                      group[test] = [1, offset, True]
-                          elif test in active.get(package, {}):
-                              group = active[package]
-                              run = group[test]
-                              run[0] -= 1
-                              run[2] &= action != "fail"
-                              if not run[0]:
-                                  if run[2]:
-                                      windows.setdefault(key, []).append((run[1], offset + len(line)))
+                                  if group is None:
+                                      group = active.setdefault(package, {})
+                                  state = group[test] = Activity()
+                                  active_bytes += cost
+                          if state is not None:
+                              state.observe(action, test=True)
+                              if (action in ("pass", "skip", "fail") and not state.running
+                                      and (action == "fail" or not state.unframed)):
                                   del group[test]
+                                  active_bytes -= 128 + len(package) + len(test)
                                   if not group:
                                       del active[package]
                       if action not in ("fail", "build-fail"):
                           continue
-                      if key is None:
-                          omitted = True
-                          continue
-                      # Give unfinished tests in a package-level failure their
-                      # own windows, so one noisy test cannot evict another's
-                      # timeout or panic. This does not mark those tests failed.
                       if key not in failed:
                           if len(failed) < max_keys:
                               failed.add(key)
                           else:
                               omitted = True
-                      if usable and action == "fail" and not key[1]:
-                          for test in active.get(key[0], {}):
-                              context = (key[0], test)
+                      if action == "fail" and not test:
+                          group = active.pop(package, {})
+                          active_bytes -= sum(128 + len(package) + len(name) for name in group)
+                          for name in group:
+                              context = (package, name)
                               if context not in unfinished:
                                   if len(unfinished) >= max_keys:
+                                      omitted = True
                                       break
                                   unfinished[context] = None
+                  if observed.get("fingerprint") != selected:
+                      omitted = True
                   try:
-                      unchanged = before is not None and fingerprint(source.stat()) == before
+                      unchanged = observed and fingerprint(source.stat()) == observed["fingerprint"]
                   except OSError:
                       unchanged = False
-                  if unchanged:
-                      windows_by_source[source] = (before, windows if usable else {})
-                  else:
-                      omitted = True
+                  if not unchanged:
+                      omitted = uncertain = True
+                  snapshots[source] = (observed.get("size", selected[2]), observed.get("fingerprint"), uncertain)
+
               if not failed:
                   return 0, omitted
 
-              # Actual failure events take precedence. Split remaining package
-              # contexts only when each can have a useful share of the budget.
+              # Explicit failures take precedence. Split package context only when each
+              # selected context can have a useful share of the bounded digest.
               extra = max(0, (max_bytes - len(marker)) // 512 - len(failed))
               for context in unfinished:
+                  if context in failed:
+                      continue
                   if not extra or len(failed) >= max_keys:
+                      omitted = True
                       break
-                  if context not in failed:
-                      failed.add(context)
-                      extra -= 1
+                  failed.add(context)
+                  extra -= 1
 
-              # Preserve a bounded head and tail per failure, as the UT summary
-              # does: a timeout or assertion can precede a very large stack.
               quota = (max_bytes - len(marker)) // len(failed)
-              head_limit = quota // 4
-              heads = {key: deque() for key in failed}
-              tails = {key: deque() for key in failed}
-              head_sizes = dict.fromkeys(failed, 0)
-              sizes = dict.fromkeys(failed, 0)
+
+              class EventWindow:
+                  def __init__(self):
+                      self.head = deque()
+                      self.tail = deque()
+                      self.header = None
+                      self.head_bytes = 0
+                      self.size = 0
+                      self.truncated = False
+
+                  def add(self, sequence, line, runtime_header=False):
+                      if len(line) > quota:
+                          self.truncated = True
+                          return
+                      pin_header = runtime_header and self.header is None and len(line) <= quota // 2
+                      if (not pin_header and self.head_bytes + len(line) <= quota // 4
+                              and self.size + len(line) <= quota):
+                          self.head.append((sequence, line))
+                          self.head_bytes += len(line)
+                          self.size += len(line)
+                          return
+                      while self.size + len(line) > quota and self.tail:
+                          _, removed = self.tail.popleft()
+                          self.size -= len(removed)
+                          self.truncated = True
+                      while self.size + len(line) > quota and self.head:
+                          _, removed = self.head.pop()
+                          self.size -= len(removed)
+                          self.head_bytes -= len(removed)
+                          self.truncated = True
+                      if self.size + len(line) > quota:
+                          self.truncated = True
+                          return
+                      if pin_header:
+                          self.header = (sequence, line)
+                      else:
+                          self.tail.append((sequence, line))
+                      self.size += len(line)
+
+                  def entries(self):
+                      return merge(self.head, self.tail, (self.header,) if self.header else ())
+
+                  def transfer_to(self, destination):
+                      destination.truncated |= self.truncated
+                      for sequence, line in self.entries():
+                          destination.add(sequence, line, self.header is not None and sequence == self.header[0])
+
+              class Pending(Activity):
+                  def __init__(self):
+                      super().__init__()
+                      self.window = EventWindow()
+
+              results = {key: EventWindow() for key in failed}
               sequence = 0
-              for source, size in sources:
-                  expected, windows = windows_by_source.get(source, (None, {}))
-                  for event, line, offset in report_events(source, size, expected=expected):
+              for source, _ in sources:
+                  size, expected, uncertain = snapshots[source]
+                  pending = {}
+
+                  def flush(key, retain=False):
+                      state = pending[key]
+                      state.window.transfer_to(results[key])
+                      if retain:
+                          state.window = EventWindow()
+                      else:
+                          del pending[key]
+
+                  for event, line, _ in report_events(source, size, expected=expected):
                       if event is None:
-                          omitted = True
-                          windows = {}
+                          omitted = uncertain = True
                           continue
                       key = event_key(event)
                       if key is None:
                           continue
-                      # A Go timeout can have test-scoped output but only a
-                      # package-level fail event; retain unfinished test output.
-                      target = key if key in tails else (key[0], "")
-                      if target not in tails:
-                          continue
-                      intervals = windows.get(key)
-                      if intervals:
-                          index = bisect_right(intervals, (offset, size)) - 1
-                          if index >= 0 and offset < intervals[index][1]:
+                      target = key
+                      if target not in results:
+                          # An incomplete source can have lost its run/terminal events.
+                          # Keep otherwise unclassified test output as package context.
+                          target = (key[0], "")
+                          if not uncertain or target not in results:
                               continue
-                      key = target
                       sequence += 1
-                      if len(line) > quota:
-                          omitted = True
+                      state = pending.get(target)
+                      if state is None:
+                          state = pending[target] = Pending()
+                      output = event.get("Output")
+                      runtime_header = (
+                          event.get("Action") in ("output", "build-output") and isinstance(output, str)
+                          and output.lstrip().lower().startswith(("panic:", "fatal error:", "warning: data race"))
+                      )
+                      state.window.add(sequence, line, runtime_header)
+                      if target != key:
+                          state.unframed = True
                           continue
-                      if head_sizes[key] + len(line) <= head_limit:
-                          heads[key].append((sequence, line))
-                          head_sizes[key] += len(line)
-                          sizes[key] += len(line)
-                          continue
-                      tail = tails[key]
-                      while sizes[key] + len(line) > quota and tail:
-                          _, removed = tail.popleft()
-                          sizes[key] -= len(removed)
-                          omitted = True
-                      while sizes[key] + len(line) > quota:
-                          _, removed = heads[key].pop()
-                          sizes[key] -= len(removed)
-                          head_sizes[key] -= len(removed)
-                          omitted = True
-                      tail.append((sequence, line))
-                      sizes[key] += len(line)
+                      action = event.get("Action")
+                      state.observe(action, test=bool(key[1]))
+                      if action in ("pass", "skip"):
+                          if not uncertain and not state.running and not state.unframed:
+                              del pending[target]
+                      elif action in ("fail", "build-fail"):
+                          flush(target, retain=bool(state.running))
+                          if not key[1]:
+                              # Package failure can be the only terminal event for a
+                              # timed-out test. Preserve its currently pending context.
+                              for test_key in list(pending):
+                                  if test_key[0] == key[0] and test_key[1]:
+                                      test_state = pending[test_key]
+                                      flush(test_key, retain=bool(test_state.running or test_state.unframed))
+                  if uncertain:
+                      for key in list(pending):
+                          flush(key)
 
               temporary = None
               try:
-                  with tempfile.NamedTemporaryFile(
-                      dir=stage.parent, prefix="ut-failures-", delete=False
-                  ) as output:
+                  with tempfile.NamedTemporaryFile(dir=stage.parent, prefix="ut-failures-", delete=False) as output:
                       temporary = Path(output.name)
-                      retained = (item for group in (heads, tails) for tail in group.values() for item in tail)
-                      for _, line in sorted(retained):
+                      for _, line in merge(*(window.entries() for window in results.values())):
                           output.write(line)
+                      omitted |= any(window.truncated for window in results.values())
                       if omitted:
                           output.write(marker)
+                      digest_size = output.tell()
                   temporary.replace(destination)
               finally:
                   if temporary is not None:
                       temporary.unlink(missing_ok=True)
-              return destination.stat().st_size, omitted
+              return digest_size, omitted
 
 
           def allocate(sizes, budget):
@@ -624,8 +698,11 @@ jobs:
               return allocation
 
 
-          def copy_file(source, destination, allowed, truncated, minimum=0):
-              marker = b"\n# UT diagnostic file truncated; see manifest for original size.\n"
+          truncation_marker = b"\n# UT diagnostic file truncated; see manifest for original size.\n"
+
+
+          def copy_file(source, destination, allowed, truncated, minimum=0, allow_shrink=False):
+              marker = truncation_marker
               if truncated and allowed <= len(marker):
                   return minimum
               temporary = None
@@ -665,7 +742,7 @@ jobs:
                                   written += transfer(tail_limit)
                           else:
                               written = transfer(allowed)
-                  if written < minimum:
+                  if written < (allowed if allow_shrink else minimum):
                       temporary.unlink(missing_ok=True)
                       return minimum
                   temporary.replace(destination)
@@ -683,9 +760,12 @@ jobs:
               for base in sorted(inconsistent_race_groups)
           ]
           sizes = {}
+          discovered = {}
           for source in sorted(files):
               try:
-                  sizes[source] = source.stat().st_size
+                  source_stat = source.stat()
+                  sizes[source] = source_stat.st_size
+                  discovered[source] = fingerprint(source_stat)
               except OSError as error:
                   entries.append(f"{source.relative_to(root)}\terror={error}")
           original_total = sum(sizes.values())
@@ -695,14 +775,14 @@ jobs:
           records = {}
 
 
-          def copy_source(source, allowed):
+          def copy_source(source, allowed, allow_shrink=False):
               global stored_total, remaining
               previous = records[source].stored if source in records else 0
               size = sizes[source]
               destination = stage / source.relative_to(root)
               try:
                   destination.parent.mkdir(parents=True, exist_ok=True)
-                  stored = copy_file(source, destination, allowed, size > allowed, previous)
+                  stored = copy_file(source, destination, allowed, size > allowed, previous, allow_shrink)
                   try:
                       final_size = source.stat().st_size
                   except OSError:
@@ -746,10 +826,23 @@ jobs:
                                     "\tstored_bytes=0\ttruncated=true\tpending=true")
                       continue
                   stored, truncated, error = record
+                  try:
+                      current = source.stat()
+                      changed = fingerprint(current) != discovered[source]
+                      truncated |= current.st_size > stored
+                  except OSError:
+                      current = None
+                      changed = True
                   entry = (
                       f"{source.relative_to(root)}\toriginal_bytes={sizes[source]}"
                       f"\tstored_bytes={stored}\ttruncated={str(truncated).lower()}"
                   )
+                  if changed:
+                      entry += "\tsource_changed=true"
+                      if current is not None:
+                          entry += f"\tobserved_bytes={current.st_size}"
+                  if any(part.startswith("live-prebuilt-") for part in source.relative_to(root).parts):
+                      entry += "\tsource_live=true"
                   if error is not None:
                       entry += f"\terror={error}"
                       partial = stage / "incomplete" / source.relative_to(root)
@@ -811,66 +904,85 @@ jobs:
               print(f"warning: failed to write interim manifest: {error}")
           copy_sources(early, remaining // 2 if over_budget else remaining)
 
-          if sum(sizes[path] for path in primary) <= remaining:
-              # A large scratch log alone must not truncate a report that fits.
-              copy_sources(primary, remaining)
-              fill_remaining(early)
-              copy_sources(secondary, remaining)
-          else:
-              # Reserve digest space only when the important reports cannot all fit. The
-              # raw copies are committed before either pass over the source reports.
-              digest_reserve = min(16 * 1024 * 1024, remaining // 4)
-              copy_sources(primary, remaining - digest_reserve)
-              accessible = [path for path in primary if records[path].error is None]
-              missing = sum(max(0, sizes[path] - records[path].stored) for path in accessible)
-              if missing <= remaining:
-                  # An unreadable source may have accounted for the apparent overflow.
-                  fill_remaining(accessible)
-              else:
-                  sources = []
-                  for path in sorted(primary):
-                      relative = path.relative_to(root)
-                      is_batch = ut_report in path.parents and any(
-                          part.startswith(("failed-prebuilt-", "live-prebuilt-"))
-                          for part in relative.parts
-                      )
-                      if (path == snapshot or path in race_reports or (is_batch and ".jsonl" in path.name)
-                              or path.name.endswith("-UT-Report.out")):
-                          sources.append((path, sizes[path]))
-                  # Do not scan or duplicate reports that were retained whole.
-                  if any(
-                      records[path].error is None and records[path].stored < size
-                      for path, size in sources
-                  ):
-                      try:
-                          write_manifest(False)
-                      except OSError as error:
-                          entries.append(f"manifest.txt\terror={error}")
-                          print(f"warning: failed to write interim manifest: {error}")
-                      try:
-                          digest_size, digest_truncated = failed_test_digest(
-                              sources, stage / "failed-tests.jsonl", min(digest_reserve, remaining)
-                          )
-                          if digest_size:
-                              remaining -= digest_size
-                              stored_total += digest_size
-                              entries.append(f"failed-tests.jsonl\tgenerated=true\tstored_bytes={digest_size}"
-                                             f"\ttruncated={str(digest_truncated).lower()}")
-                          elif digest_truncated:
-                              entries.append("failed-tests.jsonl\tgenerated=false\tincomplete=true")
-                      except OSError as error:
-                          entries.append(f"failed-tests.jsonl\terror={error}")
-                          print(f"warning: failed to create failure digest: {error}")
+          # Stage raw reports before scanning, even if the original snapshot fits.
+          # A live source can grow while that first copy is being made.
+          primary_capacity = remaining
+          primary_fits = sum(sizes[path] for path in primary) <= remaining
+          digest_reserve = 0 if primary_fits else min(16 * 1024 * 1024, remaining // 4)
+          copy_sources(primary, remaining - digest_reserve)
+          for source in primary:
+              try:
+                  current = source.stat().st_size
+              except OSError:
+                  continue
+              if current > sizes[source]:
+                  original_total += current - sizes[source]
+                  sizes[source] = current
+                  record = records[source]
+                  records[source] = record._replace(truncated=record.stored < current)
 
-              fill_remaining(early)
-              fill_remaining(primary)
-              # Keep small independent logs whole before spending unused
-              # digest space extending a truncated report.
-              for source in sorted(secondary, key=lambda path: (sizes[path], str(path))):
-                  if sizes[source] <= remaining:
-                      copy_source(source, sizes[source])
-              fill_remaining(primary, allow_partial=True)
-              copy_sources(secondary - records.keys(), remaining)
+          accessible = [path for path in primary if records[path].error is None]
+          missing = sum(max(0, sizes[path] - records[path].stored) for path in accessible)
+          if missing <= remaining:
+              # A read failure may have freed enough space for every readable
+              # report. Complete them before reclaiming lower-priority space.
+              fill_remaining(accessible)
+          else:
+              sources = []
+              for path in sorted(primary):
+                  relative = path.relative_to(root)
+                  is_batch = ut_report in path.parents and any(
+                      part.startswith(("failed-prebuilt-", "live-prebuilt-"))
+                      for part in relative.parts
+                  )
+                  if (path == snapshot or path in race_reports or (is_batch and ".jsonl" in path.name)
+                          or path.name.endswith("-UT-Report.out")):
+                      sources.append((path, discovered[path]))
+              # Do not scan or duplicate reports that were retained whole.
+              if any(records[path].error is None and records[path].truncated for path, _ in sources):
+                  try:
+                      write_manifest(False)
+                  except OSError as error:
+                      entries.append(f"manifest.txt\terror={error}")
+                      print(f"warning: failed to write interim manifest: {error}")
+                  if primary_fits:
+                      # A report that fit when discovered may now exceed the
+                      # artifact budget. Atomically shorten staged raw copies
+                      # only as needed to make room for its failure digest.
+                      wanted = min(16 * 1024 * 1024, primary_capacity // 4)
+                      for source in sorted(accessible, key=lambda path: records[path].stored, reverse=True):
+                          if remaining >= wanted:
+                              break
+                          stored = records[source].stored
+                          available = max(0, stored - len(truncation_marker) - 1)
+                          reduction = min(wanted - remaining, available)
+                          if reduction:
+                              copy_source(source, stored - reduction, allow_shrink=True)
+                      digest_reserve = min(wanted, remaining)
+                  try:
+                      digest_size, digest_truncated = failed_test_digest(
+                          sources, stage / "failed-tests.jsonl", min(digest_reserve, remaining)
+                      )
+                      if digest_size:
+                          remaining -= digest_size
+                          stored_total += digest_size
+                          entries.append(f"failed-tests.jsonl\tgenerated=true\tstored_bytes={digest_size}"
+                                         f"\ttruncated={str(digest_truncated).lower()}")
+                      elif digest_truncated:
+                          entries.append("failed-tests.jsonl\tgenerated=false\tincomplete=true")
+                  except OSError as error:
+                      entries.append(f"failed-tests.jsonl\terror={error}")
+                      print(f"warning: failed to create failure digest: {error}")
+
+          fill_remaining(early)
+          fill_remaining(primary)
+          # Keep small independent logs whole before spending unused digest
+          # space extending a truncated report.
+          for source in sorted(secondary, key=lambda path: (sizes[path], str(path))):
+              if sizes[source] <= remaining:
+                  copy_source(source, sizes[source])
+          fill_remaining(primary, allow_partial=True)
+          copy_sources(secondary - records.keys(), remaining)
 
           # Reclaim allocations from files that disappeared during copying.
           fill_remaining(early)
