@@ -309,6 +309,7 @@ jobs:
           import os
           import shutil
           import tempfile
+          from bisect import bisect_right
           from collections import deque, namedtuple
           from pathlib import Path
 
@@ -329,6 +330,8 @@ jobs:
           scratch = root / "scratch"
           snapshot = ut_report / "ut-report.json"
           race_reports = set()
+          uncertain_race_reports = set()
+          inconsistent_race_groups = set()
           if scratch.is_dir():
               race_suffixes = (
                   "-light-race-report.out",
@@ -355,6 +358,12 @@ jobs:
                       shards = [path for extension, path in group.items()
                                 if extension and extension != ".ready"
                                 and not extension.startswith(".tmp.")]
+                      if ".ready" in group:
+                          # The producer treats a ready marker without its base
+                          # as an error. Keep the shards as best-effort evidence,
+                          # but never present them as the authoritative report.
+                          inconsistent_race_groups.add(base)
+                          uncertain_race_reports.update(shards)
                       if shards:
                           race_reports.update(shards)
                       elif "" in group:
@@ -369,20 +378,24 @@ jobs:
                   files.update(p for p in scratch.glob("**/*-UT-Report.out") if p.is_file())
 
 
-          def report_events(source, size, failures_only=False):
+          def report_events(source, size, expected=None):
               # A report may still be written. Both passes use the observed size
               # and mark an unframed final record as incomplete.
               max_line = 1024 * 1024
               try:
                   with source.open("rb") as stream:
-                      current_size = os.fstat(stream.fileno()).st_size
+                      current = os.fstat(stream.fileno())
+                      if expected is not None and fingerprint(current) != expected:
+                          yield None, None, None
+                      current_size = current.st_size
                       if current_size < size:
-                          yield None, None
+                          yield None, None, None
                       remaining = min(size, current_size)
                       while remaining:
+                          offset = min(size, current_size) - remaining
                           line = stream.readline(min(max_line + 1, remaining))
                           if not line:
-                              yield None, None
+                              yield None, None, None
                               break
                           remaining -= len(line)
                           if len(line) > max_line:
@@ -391,26 +404,28 @@ jobs:
                                   if not line:
                                       break
                                   remaining -= len(line)
-                              yield None, None
+                              yield None, None, None
                               continue
                           if not line.endswith(b"\n"):
-                              yield None, None
-                          # Go's test2json uses literal action values. Avoid decoding
-                          # every successful output event on the first pass.
-                          if failures_only and b'"fail"' not in line and b'"build-fail"' not in line:
-                              continue
+                              yield None, None, None
                           try:
                               event = json.loads(line)
                           except (ValueError, RecursionError):
-                              yield None, None
+                              yield None, None, None
                               continue
                           if isinstance(event, dict):
-                              yield event, line if line.endswith(b"\n") else line + b"\n"
+                              yield event, line if line.endswith(b"\n") else line + b"\n", offset
                           else:
-                              yield None, None
+                              yield None, None, None
+                      if expected is not None and fingerprint(os.fstat(stream.fileno())) != expected:
+                          yield None, None, None
               except OSError as error:
                   print(f"warning: cannot scan {source.relative_to(root)}: {error}")
-                  yield None, None
+                  yield None, None, None
+
+
+          def fingerprint(stat):
+              return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
           def event_key(event):
@@ -427,7 +442,7 @@ jobs:
           def failed_test_digest(sources, destination, max_bytes):
               marker = json.dumps({
                   "Action": "output",
-                  "Output": "Failure digest truncated; see retained raw reports.\n",
+                  "Output": "Failure digest truncated or source incomplete; see manifest and retained raw reports.\n",
               }, separators=(",", ":")).encode() + b"\n"
               if max_bytes <= len(marker) + 128:
                   return 0, False
@@ -435,26 +450,97 @@ jobs:
               # Go emits both test and package/build failures. A separate retained batch
               # can contain failures that were never merged into the aggregate report.
               failed = set()
-              omitted = False
+              unfinished = {}
+              omitted = any(source in uncertain_race_reports for source, _ in sources)
               max_keys = min(4096, max(1, (max_bytes - len(marker)) // 128))
+              # Track only bounded, conclusively successful test windows. A
+              # package timeout can otherwise lose its evidence to output from
+              # unrelated tests that already passed. Windows are per source and
+              # overlapping runs are complete only when all have finished.
+              windows_by_source = {}
+              window_budget = min(max_bytes, 16 * 1024 * 1024)
               for source, size in sources:
-                  for event, _ in report_events(source, size, failures_only=True):
+                  active, windows = {}, {}
+                  usable = True
+                  try:
+                      before = fingerprint(source.stat())
+                  except OSError:
+                      before = None
+                  for event, line, offset in report_events(source, size):
                       if event is None:
                           omitted = True
+                          usable = False
                           continue
-                      if event.get("Action") not in ("fail", "build-fail"):
+                      action = event.get("Action")
+                      if action not in ("run", "pass", "skip", "fail", "build-fail"):
                           continue
                       key = event_key(event)
+                      if usable and key and key[1] and action in ("run", "pass", "skip", "fail"):
+                          package, test = key
+                          if action == "run":
+                              group = active.setdefault(package, {})
+                              if test in group:
+                                  group[test][0] += 1
+                              else:
+                                  cost = 128 + len(key[0]) + len(key[1])
+                                  if cost > window_budget:
+                                      usable = False
+                                      active.clear()
+                                      windows.clear()
+                                  else:
+                                      window_budget -= cost
+                                      group[test] = [1, offset, True]
+                          elif test in active.get(package, {}):
+                              group = active[package]
+                              run = group[test]
+                              run[0] -= 1
+                              run[2] &= action != "fail"
+                              if not run[0]:
+                                  if run[2]:
+                                      windows.setdefault(key, []).append((run[1], offset + len(line)))
+                                  del group[test]
+                                  if not group:
+                                      del active[package]
+                      if action not in ("fail", "build-fail"):
+                          continue
                       if key is None:
                           omitted = True
                           continue
+                      # Give unfinished tests in a package-level failure their
+                      # own windows, so one noisy test cannot evict another's
+                      # timeout or panic. This does not mark those tests failed.
                       if key not in failed:
                           if len(failed) < max_keys:
                               failed.add(key)
                           else:
                               omitted = True
+                      if usable and action == "fail" and not key[1]:
+                          for test in active.get(key[0], {}):
+                              context = (key[0], test)
+                              if context not in unfinished:
+                                  if len(unfinished) >= max_keys:
+                                      break
+                                  unfinished[context] = None
+                  try:
+                      unchanged = before is not None and fingerprint(source.stat()) == before
+                  except OSError:
+                      unchanged = False
+                  if unchanged:
+                      windows_by_source[source] = (before, windows if usable else {})
+                  else:
+                      omitted = True
               if not failed:
-                  return 0, False
+                  return 0, omitted
+
+              # Actual failure events take precedence. Split remaining package
+              # contexts only when each can have a useful share of the budget.
+              extra = max(0, (max_bytes - len(marker)) // 512 - len(failed))
+              for context in unfinished:
+                  if not extra or len(failed) >= max_keys:
+                      break
+                  if context not in failed:
+                      failed.add(context)
+                      extra -= 1
 
               # Preserve a bounded head and tail per failure, as the UT summary
               # does: a timeout or assertion can precede a very large stack.
@@ -466,17 +552,26 @@ jobs:
               sizes = dict.fromkeys(failed, 0)
               sequence = 0
               for source, size in sources:
-                  for event, line in report_events(source, size):
+                  expected, windows = windows_by_source.get(source, (None, {}))
+                  for event, line, offset in report_events(source, size, expected=expected):
                       if event is None:
                           omitted = True
+                          windows = {}
                           continue
                       key = event_key(event)
-                      # A Go timeout can have test-scoped output but only a
-                      # package-level fail event; retain that package's tail.
-                      if key is not None and key not in tails:
-                          key = (key[0], "")
-                      if key not in tails:
+                      if key is None:
                           continue
+                      # A Go timeout can have test-scoped output but only a
+                      # package-level fail event; retain unfinished test output.
+                      target = key if key in tails else (key[0], "")
+                      if target not in tails:
+                          continue
+                      intervals = windows.get(key)
+                      if intervals:
+                          index = bisect_right(intervals, (offset, size)) - 1
+                          if index >= 0 and offset < intervals[index][1]:
+                              continue
+                      key = target
                       sequence += 1
                       if len(line) > quota:
                           omitted = True
@@ -583,7 +678,10 @@ jobs:
                   raise
 
 
-          entries = []
+          entries = [
+              f"{base.relative_to(root)}\twarning=ready marker without base; shards are non-authoritative"
+              for base in sorted(inconsistent_race_groups)
+          ]
           sizes = {}
           for source in sorted(files):
               try:
@@ -629,13 +727,14 @@ jobs:
                   copy_source(source, allowed)
 
 
-          def fill_remaining(paths):
-              # Recopy only if the remaining budget can preserve the entire
-              # source; extending an already-truncated large file doubles I/O.
+          def fill_remaining(paths, allow_partial=False):
+              # Prefer complete files; a final partial expansion can then use
+              # any budget left after the digest and small independent logs.
               for source in sorted(paths, key=lambda path: (sizes[path], str(path))):
                   stored, _, error = records[source]
-                  if error is None and 0 < sizes[source] - stored <= remaining:
-                      copy_source(source, sizes[source])
+                  missing = sizes[source] - stored
+                  if error is None and missing > 0 and remaining and (allow_partial or missing <= remaining):
+                      copy_source(source, min(sizes[source], stored + remaining))
 
 
           def write_manifest(complete):
@@ -664,6 +763,7 @@ jobs:
                   f"original_bytes={original_total}\n"
                   f"stored_bytes={stored_total}\n"
                   f"unused_bytes={remaining}\n"
+                  f"inconsistent_race_sources={len(inconsistent_race_groups)}\n"
                   f"truncated_or_skipped={truncated_count}\n"
                   f"collection_complete={str(complete).lower()}\n"
                   "incomplete_files=incomplete/<source-path>\n"
@@ -756,13 +856,21 @@ jobs:
                               stored_total += digest_size
                               entries.append(f"failed-tests.jsonl\tgenerated=true\tstored_bytes={digest_size}"
                                              f"\ttruncated={str(digest_truncated).lower()}")
+                          elif digest_truncated:
+                              entries.append("failed-tests.jsonl\tgenerated=false\tincomplete=true")
                       except OSError as error:
                           entries.append(f"failed-tests.jsonl\terror={error}")
                           print(f"warning: failed to create failure digest: {error}")
 
               fill_remaining(early)
               fill_remaining(primary)
-              copy_sources(secondary, remaining)
+              # Keep small independent logs whole before spending unused
+              # digest space extending a truncated report.
+              for source in sorted(secondary, key=lambda path: (sizes[path], str(path))):
+                  if sizes[source] <= remaining:
+                      copy_source(source, sizes[source])
+              fill_remaining(primary, allow_partial=True)
+              copy_sources(secondary - records.keys(), remaining)
 
           # Reclaim allocations from files that disappeared during copying.
           fill_remaining(early)
