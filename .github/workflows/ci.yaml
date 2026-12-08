@@ -328,15 +328,38 @@ jobs:
 
           scratch = root / "scratch"
           snapshot = ut_report / "ut-report.json"
+          race_reports = set()
           if scratch.is_dir():
-              patterns = (
-                  "**/*-UT.log",
-                  "**/*-light-race-report.out*",
-                  "**/*-engine-race-report.out*",
-                  "**/*-plan-race-report.out*",
-                  "**/*-embedded-prebuild.out*",
+              race_suffixes = (
+                  "-light-race-report.out",
+                  "-engine-race-report.out",
+                  "-plan-race-report.out",
               )
-              for pattern in patterns:
+              for suffix in race_suffixes:
+                  groups = {}
+                  for path in scratch.glob(f"**/*{suffix}*"):
+                      if not path.is_file():
+                          continue
+                      files.add(path)
+                      prefix, _, extension = path.name.partition(suffix)
+                      if extension and not extension.startswith("."):
+                          continue
+                      base = path.with_name(prefix + suffix)
+                      groups.setdefault(base, {})[extension] = path
+                  for base, group in groups.items():
+                      # Match the producer's ready/base versus shard contract;
+                      # raw copies still preserve every discovered file.
+                      if ".ready" in group and "" in group:
+                          race_reports.add(base)
+                          continue
+                      shards = [path for extension, path in group.items()
+                                if extension and extension != ".ready"
+                                and not extension.startswith(".tmp.")]
+                      if shards:
+                          race_reports.update(shards)
+                      elif "" in group:
+                          race_reports.add(base)
+              for pattern in ("**/*-UT.log", "**/*-embedded-prebuild.out*"):
                   files.update(p for p in scratch.glob(pattern) if p.is_file())
               try:
                   have_snapshot = snapshot.stat().st_size > 0
@@ -346,43 +369,45 @@ jobs:
                   files.update(p for p in scratch.glob("**/*-UT-Report.out") if p.is_file())
 
 
-          def read_report_events(source, size, failures_only=False):
-              # Reports may still be written during cancellation. Use the same
-              # snapshot size for both passes and cap individual JSON lines.
-              max_line = 1024 * 1024
-              with source.open("rb") as stream:
-                  remaining = min(size, os.fstat(stream.fileno()).st_size)
-                  while remaining:
-                      line = stream.readline(min(max_line + 1, remaining))
-                      if not line:
-                          break
-                      remaining -= len(line)
-                      if len(line) > max_line:
-                          while not line.endswith(b"\n") and remaining:
-                              line = stream.readline(min(max_line, remaining))
-                              if not line:
-                                  break
-                              remaining -= len(line)
-                          yield None, None
-                          continue
-                      # Go's test2json uses these literal action values. Avoid
-                      # decoding every successful output event on the first pass.
-                      if failures_only and b'"fail"' not in line and b'"build-fail"' not in line:
-                          continue
-                      try:
-                          event = json.loads(line)
-                      except (ValueError, RecursionError):
-                          yield None, None
-                          continue
-                      if isinstance(event, dict):
-                          yield event, line if line.endswith(b"\n") else line + b"\n"
-                      else:
-                          yield None, None
-
-
           def report_events(source, size, failures_only=False):
+              # A report may still be written. Both passes use the observed size
+              # and mark an unframed final record as incomplete.
+              max_line = 1024 * 1024
               try:
-                  yield from read_report_events(source, size, failures_only)
+                  with source.open("rb") as stream:
+                      current_size = os.fstat(stream.fileno()).st_size
+                      if current_size < size:
+                          yield None, None
+                      remaining = min(size, current_size)
+                      while remaining:
+                          line = stream.readline(min(max_line + 1, remaining))
+                          if not line:
+                              yield None, None
+                              break
+                          remaining -= len(line)
+                          if len(line) > max_line:
+                              while not line.endswith(b"\n") and remaining:
+                                  line = stream.readline(min(max_line, remaining))
+                                  if not line:
+                                      break
+                                  remaining -= len(line)
+                              yield None, None
+                              continue
+                          if not line.endswith(b"\n"):
+                              yield None, None
+                          # Go's test2json uses literal action values. Avoid decoding
+                          # every successful output event on the first pass.
+                          if failures_only and b'"fail"' not in line and b'"build-fail"' not in line:
+                              continue
+                          try:
+                              event = json.loads(line)
+                          except (ValueError, RecursionError):
+                              yield None, None
+                              continue
+                          if isinstance(event, dict):
+                              yield event, line if line.endswith(b"\n") else line + b"\n"
+                          else:
+                              yield None, None
               except OSError as error:
                   print(f"warning: cannot scan {source.relative_to(root)}: {error}")
                   yield None, None
@@ -431,10 +456,13 @@ jobs:
               if not failed:
                   return 0, False
 
-              # Share the bounded digest among failures and retain each one's most recent
-              # complete events, including its terminal failure and preceding assertion.
+              # Preserve a bounded head and tail per failure, as the UT summary
+              # does: a timeout or assertion can precede a very large stack.
               quota = (max_bytes - len(marker)) // len(failed)
+              head_limit = quota // 4
+              heads = {key: deque() for key in failed}
               tails = {key: deque() for key in failed}
+              head_sizes = dict.fromkeys(failed, 0)
               sizes = dict.fromkeys(failed, 0)
               sequence = 0
               for source, size in sources:
@@ -450,13 +478,23 @@ jobs:
                       if key not in tails:
                           continue
                       sequence += 1
-                      tail = tails[key]
                       if len(line) > quota:
                           omitted = True
                           continue
-                      while sizes[key] + len(line) > quota:
+                      if head_sizes[key] + len(line) <= head_limit:
+                          heads[key].append((sequence, line))
+                          head_sizes[key] += len(line)
+                          sizes[key] += len(line)
+                          continue
+                      tail = tails[key]
+                      while sizes[key] + len(line) > quota and tail:
                           _, removed = tail.popleft()
                           sizes[key] -= len(removed)
+                          omitted = True
+                      while sizes[key] + len(line) > quota:
+                          _, removed = heads[key].pop()
+                          sizes[key] -= len(removed)
+                          head_sizes[key] -= len(removed)
                           omitted = True
                       tail.append((sequence, line))
                       sizes[key] += len(line)
@@ -467,7 +505,8 @@ jobs:
                       dir=stage.parent, prefix="ut-failures-", delete=False
                   ) as output:
                       temporary = Path(output.name)
-                      for _, line in sorted(item for tail in tails.values() for item in tail):
+                      retained = (item for group in (heads, tails) for tail in group.values() for item in tail)
+                      for _, line in sorted(retained):
                           output.write(line)
                       if omitted:
                           output.write(marker)
@@ -495,42 +534,53 @@ jobs:
               if truncated and allowed <= len(marker):
                   return minimum
               temporary = None
-              written = 0
               try:
-                  # A timeout must not upload a partial temporary file or let
-                  # its name collide with another collected source file.
-                  with source.open("rb") as input_file, tempfile.NamedTemporaryFile(
-                      dir=stage.parent, prefix="ut-diagnostic-", delete=False
-                  ) as output_file:
-                      temporary = Path(output_file.name)
-                      if truncated:
-                          payload = allowed - len(marker)
-                          head = input_file.read(payload // 2)
-                          output_file.write(head)
-                          output_file.write(marker)
-                          tail_limit = payload - payload // 2
-                          tail = b""
-                          try:
-                              input_file.seek(-tail_limit, os.SEEK_END)
-                              tail = input_file.read(tail_limit)
-                          except OSError:
-                              pass
-                          output_file.write(tail)
-                          written = len(head) + len(marker) + len(tail)
+                  with source.open("rb") as input_file:
+                      if minimum:
+                          output_file = tempfile.NamedTemporaryFile(
+                              dir=stage.parent, prefix="ut-diagnostic-", delete=False
+                          )
+                          temporary = Path(output_file.name)
                       else:
-                          while written < allowed:
-                              chunk = input_file.read(min(1024 * 1024, allowed - written))
-                              if not chunk:
-                                  break
-                              output_file.write(chunk)
-                              written += len(chunk)
+                          temporary = stage / "incomplete" / source.relative_to(root)
+                          temporary.parent.mkdir(parents=True, exist_ok=True)
+                          output_file = temporary.open("wb")
+                      with output_file:
+                          def transfer(limit):
+                              written = 0
+                              while written < limit:
+                                  chunk = input_file.read(min(1024 * 1024, limit - written))
+                                  if not chunk:
+                                      break
+                                  output_file.write(chunk)
+                                  written += len(chunk)
+                              return written
+
+                          if truncated:
+                              payload = allowed - len(marker)
+                              written = transfer(payload // 2)
+                              output_file.write(marker)
+                              written += len(marker)
+                              tail_limit = payload - payload // 2
+                              try:
+                                  input_file.seek(-tail_limit, os.SEEK_END)
+                              except OSError:
+                                  pass
+                              else:
+                                  written += transfer(tail_limit)
+                          else:
+                              written = transfer(allowed)
                   if written < minimum:
+                      temporary.unlink(missing_ok=True)
                       return minimum
                   temporary.replace(destination)
                   return written
-              finally:
-                  if temporary is not None:
+              except (OSError, ValueError):
+                  # An incomplete first copy remains uploadable and counts against the
+                  # budget. A replacement has an earlier staged copy and stays outside it.
+                  if minimum and temporary is not None:
                       temporary.unlink(missing_ok=True)
+                  raise
 
 
           entries = []
@@ -563,7 +613,14 @@ jobs:
                   stored_total += stored - previous
                   remaining -= stored - previous
               except (OSError, ValueError) as error:
-                  records[source] = CopyRecord(previous, True, str(error))
+                  partial = stage / "incomplete" / source.relative_to(root)
+                  try:
+                      stored = partial.stat().st_size if not previous else previous
+                  except OSError:
+                      stored = previous
+                  records[source] = CopyRecord(stored, True, str(error))
+                  stored_total += stored - previous
+                  remaining -= stored - previous
 
 
           def copy_sources(paths, budget):
@@ -573,12 +630,12 @@ jobs:
 
 
           def fill_remaining(paths):
-              # A source may disappear after sizing, or a digest may use less than its
-              # reservation. Reuse that space for already-staged reports before logs.
+              # Recopy only if the remaining budget can preserve the entire
+              # source; extending an already-truncated large file doubles I/O.
               for source in sorted(paths, key=lambda path: (sizes[path], str(path))):
                   stored, _, error = records[source]
-                  if error is None and remaining and stored < sizes[source]:
-                      copy_source(source, min(sizes[source], stored + remaining))
+                  if error is None and 0 < sizes[source] - stored <= remaining:
+                      copy_source(source, sizes[source])
 
 
           def write_manifest(complete):
@@ -596,6 +653,9 @@ jobs:
                   )
                   if error is not None:
                       entry += f"\terror={error}"
+                      partial = stage / "incomplete" / source.relative_to(root)
+                      if partial.is_file():
+                          entry += f"\tpartial_path={partial.relative_to(stage)}"
                   listed.append(entry)
               truncated_count = sum(1 for entry in listed if "truncated=true" in entry or "\terror=" in entry)
               header = (
@@ -603,8 +663,10 @@ jobs:
                   f"max_bytes={limit}\n"
                   f"original_bytes={original_total}\n"
                   f"stored_bytes={stored_total}\n"
+                  f"unused_bytes={remaining}\n"
                   f"truncated_or_skipped={truncated_count}\n"
                   f"collection_complete={str(complete).lower()}\n"
+                  "incomplete_files=incomplete/<source-path>\n"
               )
               entry_budget = max(0, manifest_reserve - len(header.encode()) - 128)
               included = []
@@ -642,6 +704,11 @@ jobs:
           }
           primary = [path for path in sizes if path not in early and path not in secondary]
           over_budget = original_total > payload_limit
+          try:
+              write_manifest(False)
+          except OSError as error:
+              entries.append(f"manifest.txt\terror={error}")
+              print(f"warning: failed to write interim manifest: {error}")
           copy_sources(early, remaining // 2 if over_budget else remaining)
 
           if sum(sizes[path] for path in primary) <= remaining:
@@ -667,7 +734,7 @@ jobs:
                           part.startswith(("failed-prebuilt-", "live-prebuilt-"))
                           for part in relative.parts
                       )
-                      if (path == snapshot or (is_batch and ".jsonl" in path.name)
+                      if (path == snapshot or path in race_reports or (is_batch and ".jsonl" in path.name)
                               or path.name.endswith("-UT-Report.out")):
                           sources.append((path, sizes[path]))
                   # Do not scan or duplicate reports that were retained whole.
@@ -694,16 +761,8 @@ jobs:
                           print(f"warning: failed to create failure digest: {error}")
 
               fill_remaining(early)
-              # Spend any unused reservation fairly on incomplete reports and scratch.
-              needs = {
-                  path: sizes[path] - records[path].stored
-                  for path in primary
-                  if records[path].error is None and sizes[path] > records[path].stored
-              }
-              needs.update({path: sizes[path] for path in secondary})
-              for source, extra in allocate(needs, remaining).items():
-                  previous = records[source].stored if source in records else 0
-                  copy_source(source, previous + extra)
+              fill_remaining(primary)
+              copy_sources(secondary, remaining)
 
           # Reclaim allocations from files that disappeared during copying.
           fill_remaining(early)
