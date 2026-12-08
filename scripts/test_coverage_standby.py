@@ -191,7 +191,10 @@ class ParentAdmission(IsolatedActionsTestCase):
         stale = self.selector(steps=[dict(name='Run actions/checkout', status='completed', conclusion='success')])
         stopped = self.selector(steps=[dict(name=s.RESERVE_STEP, status='completed', conclusion='failure')])
         cleanup = self.selector(steps=[dict(name=s.REVOKE_STEP, status='in_progress', conclusion=None)])
-        for outcome, budget in (('recover', 120), ('pr_changed', 120), ('pr_throttled_changed', 120),
+        pr_changes = ('pr_changed', 'pr_changed_unconfirmed', 'pr_throttled_pending',
+                      'pr_throttled_changed', 'parent_throttled_changed')
+        for outcome, budget in (('recover', 120), ('pr_changed', 120), ('pr_changed_unconfirmed', 120),
+                                ('pr_throttled_pending', 120), ('pr_throttled_changed', 120),
                                 ('parent_throttled_changed', 120),
                                 ('stopped', 120), ('cleanup', 120),
                                 ('unconfirmed', s.WORKER_ADMISSION_SECONDS)):
@@ -204,12 +207,11 @@ class ParentAdmission(IsolatedActionsTestCase):
 
             def one(path):
                 if path.startswith('/pulls/'):
-                    if outcome == 'pr_throttled_changed' and now[0] == 0:
+                    if (now[0] == 0 and (outcome == 'pr_throttled_changed'
+                                         or (outcome == 'pr_throttled_pending' and pr_reads[0] >= 1))):
                         raise urllib.error.HTTPError(path, 429, 'throttled', {'Retry-After': '40'}, None)
                     pr_reads[0] += 1
-                    return (dict(self.pr, state='closed') if outcome in ('pr_changed', 'pr_throttled_changed',
-                                                                          'parent_throttled_changed')
-                            and now[0] >= 40 else self.pr)
+                    return dict(self.pr, state='closed') if outcome in pr_changes and now[0] >= 40 else self.pr
                 reads.append(now[0])
                 job = (self.selector() if outcome in ('pr_throttled_changed', 'parent_throttled_changed')
                        or (outcome in ('recover', 'pr_changed') and now[0] >= 80) else
@@ -230,17 +232,19 @@ class ParentAdmission(IsolatedActionsTestCase):
                     self.assertGreaterEqual(now[0], 80)
                 else:
                     error = ('selector is stopping' if outcome in ('stopped', 'cleanup') else
-                             'PR no longer matches authorization' if outcome in ('pr_changed', 'pr_throttled_changed',
-                                                                                  'parent_throttled_changed')
+                             'PR no longer matches authorization' if outcome in pr_changes
                              else 'still not active')
                     with self.assertRaisesRegex(ValueError, error):
                         s.admit()
                     if outcome in ('stopped', 'cleanup'):
                         self.assertLess(now[0], 40)
+                    elif outcome in ('pr_changed_unconfirmed', 'pr_throttled_pending'):
+                        self.assertLess(now[0], 80)
                     elif outcome == 'unconfirmed':
                         self.assertGreaterEqual(now[0], budget - 30)
                 self.assertLess(now[0], budget)
                 self.assertLessEqual(len(reads), 8 + budget // s.GRANT_SELECTOR_POLL_SECONDS)
+                self.assertLessEqual(pr_reads[0], len(reads) + 1)
 
     def test_worker_recognizes_reservation_with_partially_indexed_future_steps(self):
         reserve = dict(name=s.RESERVE_STEP, status='in_progress', conclusion=None)

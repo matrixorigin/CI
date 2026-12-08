@@ -100,8 +100,10 @@ the parent attempt and uses its own execution as evidence of liveness. A worker
 can wait for its exact grant while selector metadata is incomplete. Before
 loading PR code, it still requires the grant, current PR authorization and a
 live selector with its wait step indexed. The live PR and parent are checked
-again after any metadata wait or API cooldown. Missing selector evidence is
-retried with backoff within the existing 19-minute worker admission budget.
+again after any metadata wait or API cooldown. When a successful selector
+read lacks the required evidence, each backed-off retry also checks the PR so
+an obsolete worker can exit; retries remain within the existing 19-minute
+worker admission budget.
 Persistent non-throttling read failures have a 90-second retry window after
 the first failure, subject to the existing in-flight HTTP deadlines. A completed,
 skipped grant or wait step stops the worker immediately. Admission fails

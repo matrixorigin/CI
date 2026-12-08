@@ -596,11 +596,12 @@ def parent_meta(t, require_selector=False, *, deadline=None, verify_pr=None):
 def active_selector_parent(t, *, allow_pre_wait=False, verify_pr=None):
     """Recheck the selector, optional PR authorization, and parent together."""
     window = ADMISSION_WINDOW.get()
-    if not selector_active(t, reject_stopped=window is not None and window.ticket == t,
-                           allow_pre_wait=allow_pre_wait):
-        return None
+    active = selector_active(t, reject_stopped=window is not None and window.ticket == t,
+                             allow_pre_wait=allow_pre_wait)
     if verify_pr is not None:
         verify_pr()
+    if not active:
+        return None
     p = run(t["parent"])
     parent_identity(t, p)
     check("conclusion" in p and p["conclusion"] is None
