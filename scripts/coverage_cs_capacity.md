@@ -100,7 +100,8 @@ the parent attempt and uses its own execution as evidence of liveness. A worker
 waiting for its grant can use an indexed running control step as evidence;
 before loading PR code, it still requires the exact grant, current PR
 authorization and a live selector with its wait step indexed. If that
-evidence remains unavailable, admission fails closed.
+evidence remains unavailable, admission fails closed. A completed, skipped
+grant or wait step stops the worker immediately.
 
 ## Capacity credentials and diagnostics
 

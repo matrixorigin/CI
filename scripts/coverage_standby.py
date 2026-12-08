@@ -290,7 +290,7 @@ def parent_identity(t, p):
 
 
 def selector_job(t):
-    """Find the exact group's selector, including a stopped reservation or grant."""
+    """Find the exact group's selector from its indexed control steps."""
     page = 1
     matches = []
     while True:
@@ -304,7 +304,7 @@ def selector_job(t):
             # its indexed control steps identify the selector throughout its run.
             names = job["name"].split(" / ")
             if (len(names) >= 2 and names[-2] == f"Route Coverage group {t['group']}"
-                    and any(step["name"] in (RESERVE_STEP, GRANT_STEP, WAIT_STEP)
+                    and any(step["name"] in (RESERVE_STEP, GRANT_STEP, WAIT_STEP, REVOKE_STEP)
                             for step in (job.get("steps") or []))):
                 check(job["run_id"] == t["parent"] and job["run_attempt"] == t["attempt"],
                       "selector identity mismatch")
@@ -316,25 +316,32 @@ def selector_job(t):
     return matches[0] if matches else None
 
 
-def reject_stopped_selector(t, selector):
-    """Reject only definite termination of this exact group's selector."""
+def selector_stop_reason(selector):
+    """Return only definite termination evidence from the selector."""
     if not selector:
         return
     if selector.get("status") == "completed":
         conclusion = selector.get("conclusion")
         if conclusion in ("success", "failure", "neutral", "cancelled", "timed_out", "skipped",
                           "action_required", "startup_failure", "stale"):
-            raise ValueError(f"parent {t['parent']} attempt {t['attempt']} group {t['group']} "
-                             f"selector completed ({conclusion}) before worker admission; no PR code executed")
+            return f"completed ({conclusion})"
     for step in selector.get("steps") or []:
         if not isinstance(step, dict):
             continue
         if ((step.get("name") == REVOKE_STEP and step.get("status") in ("in_progress", "completed")
              and step.get("conclusion") != "skipped")
                 or (step.get("status") == "completed" and step.get("conclusion") in
-                    ("failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"))):
-            raise ValueError(f"parent {t['parent']} attempt {t['attempt']} group {t['group']} "
-                             "selector is stopping before worker admission; no PR code executed")
+                    ("failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"))
+                or (step.get("name") in (GRANT_STEP, WAIT_STEP) and step.get("status") == "completed"
+                    and step.get("conclusion") == "skipped")):
+            return "is stopping"
+
+
+def reject_stopped_selector(t, selector):
+    """Reject only definite termination of this exact group's selector."""
+    if reason := selector_stop_reason(selector):
+        raise ValueError(f"parent {t['parent']} attempt {t['attempt']} group {t['group']} "
+                         f"selector {reason} before worker admission; no PR code executed")
 
 
 def selector_active(t, *, reject_stopped=False, allow_pre_wait=False):
@@ -375,9 +382,12 @@ def selector_active(t, *, reject_stopped=False, allow_pre_wait=False):
 def sibling_needs_runner(t, deadline):
     """Once the sibling starts uploading its grant it cannot reserve another worker in this attempt."""
     try:
+        peer = dict(t, group=1 - t["group"])
         with admission_window(deadline):
-            job = required_admission_read(selector_job, dict(t, group=1 - t["group"]))
+            job = required_admission_read(selector_job, peer)
         if job:
+            if selector_stop_reason(job):
+                return False
             grants = [step for step in job["steps"] if step["name"] == GRANT_STEP]
             reserves = [step for step in job["steps"] if step["name"] == RESERVE_STEP]
             waits = [step for step in job["steps"] if step["name"] == WAIT_STEP]
