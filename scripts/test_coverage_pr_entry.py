@@ -544,6 +544,11 @@ class EntryTest(unittest.TestCase):
         )
         substitutions = (
             (supervisor_checkout, ''),
+            ('    # The cache-enabled failure path has 315m of step limits: 30m for the\n'
+             '    # three checkouts, 20m cache seeding, 190m coverage, 15m Go/Python setup,',
+             '    # The cache-enabled failure path has 305m of step limits: 20m for the\n'
+             '    # two checkouts, 20m cache seeding, 190m coverage, 15m Go/Python setup,'),
+            ('    timeout-minutes: 320\n', '    timeout-minutes: 310\n'),
             ('python "$RUNNER_TEMP/coverage-supervisor.py"',
              'python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_coverage_ut.py"'),
             ('            --package-idle-timeout-seconds 1200 \\\n', ''),
