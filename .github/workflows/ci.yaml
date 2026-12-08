@@ -443,13 +443,13 @@ jobs:
               return package, test
 
 
-          def failed_test_digest(sources, destination, max_bytes):
+          def failed_test_digest(sources, max_bytes):
               marker = json.dumps({
                   "Action": "output",
                   "Output": "Failure digest truncated or source incomplete; see manifest and retained raw reports.\n",
               }, separators=(",", ":")).encode() + b"\n"
               if max_bytes <= len(marker) + 128:
-                  return 0, False
+                  return None, 0, False
 
               failed = set()
               unfinished = {}
@@ -543,7 +543,7 @@ jobs:
                   snapshots[source] = (observed.get("size", selected[2]), observed.get("fingerprint"), uncertain)
 
               if not failed:
-                  return 0, omitted
+                  return None, 0, omitted
 
               # Explicit failures take precedence. Split package context only when each
               # selected context can have a useful share of the bounded digest.
@@ -679,11 +679,11 @@ jobs:
                       if omitted:
                           output.write(marker)
                       digest_size = output.tell()
-                  temporary.replace(destination)
-              finally:
+              except BaseException:
                   if temporary is not None:
                       temporary.unlink(missing_ok=True)
-              return digest_size, omitted
+                  raise
+              return temporary, digest_size, omitted
 
 
           def allocate(sizes, budget):
@@ -946,33 +946,42 @@ jobs:
                       entries.append(f"manifest.txt\terror={error}")
                       print(f"warning: failed to write interim manifest: {error}")
                   if primary_fits:
-                      # A report that fit when discovered may now exceed the
-                      # artifact budget. Atomically shorten staged raw copies
-                      # only as needed to make room for its failure digest.
-                      wanted = min(16 * 1024 * 1024, primary_capacity // 4)
+                      digest_reserve = min(16 * 1024 * 1024, primary_capacity // 4)
+                  temporary = None
+                  try:
+                      temporary, digest_size, digest_truncated = failed_test_digest(sources, digest_reserve)
+                      # A report that fit when discovered can grow beyond the
+                      # budget. Make room for the actual digest, preserving the
+                      # previous staged copy if replacement is interrupted.
                       for source in sorted(accessible, key=lambda path: records[path].stored, reverse=True):
-                          if remaining >= wanted:
+                          if remaining >= digest_size:
                               break
                           stored = records[source].stored
                           available = max(0, stored - len(truncation_marker) - 1)
-                          reduction = min(wanted - remaining, available)
+                          reduction = min(digest_size - remaining, available)
                           if reduction:
                               copy_source(source, stored - reduction, allow_shrink=True)
-                      digest_reserve = min(wanted, remaining)
-                  try:
-                      digest_size, digest_truncated = failed_test_digest(
-                          sources, stage / "failed-tests.jsonl", min(digest_reserve, remaining)
-                      )
                       if digest_size:
-                          remaining -= digest_size
-                          stored_total += digest_size
-                          entries.append(f"failed-tests.jsonl\tgenerated=true\tstored_bytes={digest_size}"
-                                         f"\ttruncated={str(digest_truncated).lower()}")
+                          if digest_size <= remaining:
+                              temporary.replace(stage / "failed-tests.jsonl")
+                              remaining -= digest_size
+                              stored_total += digest_size
+                              entries.append(f"failed-tests.jsonl\tgenerated=true\tstored_bytes={digest_size}"
+                                             f"\ttruncated={str(digest_truncated).lower()}")
+                          else:
+                              entries.append("failed-tests.jsonl\terror=unable to reserve digest space")
+                              print("warning: unable to reserve space for failure digest")
                       elif digest_truncated:
                           entries.append("failed-tests.jsonl\tgenerated=false\tincomplete=true")
                   except OSError as error:
                       entries.append(f"failed-tests.jsonl\terror={error}")
                       print(f"warning: failed to create failure digest: {error}")
+                  finally:
+                      if temporary is not None:
+                          try:
+                              temporary.unlink(missing_ok=True)
+                          except OSError as error:
+                              print(f"warning: failed to remove temporary failure digest: {error}")
 
           fill_remaining(early)
           fill_remaining(primary)

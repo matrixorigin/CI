@@ -186,6 +186,29 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
         self.assertGreaterEqual(unused, 0)
         self.assertIn(event("fail", "TestFailure"), (stage / "failed-tests.jsonl").read_bytes())
 
+    def test_failed_digest_publication_keeps_raw_evidence_and_budget(self):
+        filler = event("output", "Other", "x" * 140, package="other/pkg")
+        report = filler * 100 + event("output", "TestFailure", "FAILURE_CONTEXT")
+        report += event("fail", "TestFailure") + filler * 100
+        prelude = textwrap.dedent(
+            """\
+            from pathlib import Path
+            real_replace = Path.replace
+            def failing_replace(path, destination):
+                if Path(destination).name == "failed-tests.jsonl":
+                    raise OSError("simulated digest publication failure")
+                return real_replace(path, destination)
+            Path.replace = failing_replace
+        """
+        )
+        stage, _ = self.collect({"ut-report/ut-report.json": report}, prelude=prelude)
+        self.assertFalse((stage / "failed-tests.jsonl").exists())
+        self.assertTrue((stage / "ut-report/ut-report.json").is_file())
+        manifest = (stage / "manifest.txt").read_text()
+        self.assertIn("simulated digest publication failure", manifest)
+        self.assertIn("unused_bytes=0", manifest)
+        self.assertFalse(list(stage.parent.glob("ut-failures-*")))
+
     def test_package_failure_and_build_failure_are_preserved(self):
         filler = event("output", "TestOther", "x" * 140, package="other/pkg")
         report = (
@@ -677,6 +700,45 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
                 digest = (stage / "failed-tests.jsonl").read_bytes()
                 self.assertIn(late, digest)
                 self.assertIn(b"source incomplete", digest)
+
+    def test_growth_near_budget_reserves_only_the_actual_digest_size(self):
+        filler = event("output", "Other", "x" * 140, package="other/pkg")
+        old = event("output", "TestOld", "OLD_FAILURE") + event("fail", "TestOld")
+        late = event("output", "TestLate", "LATE_FAILURE") + event("fail", "TestLate")
+        report = filler * 33 + old + filler * 33
+        prelude = textwrap.dedent(
+            """\
+            import atexit, inspect, os
+            from pathlib import Path
+            real_open, added, copied = Path.open, [False], [0]
+            class CountingReader:
+                def __init__(self, stream): self.stream = stream
+                def __enter__(self): return self
+                def __exit__(self, *args): self.stream.close()
+                def __getattr__(self, name): return getattr(self.stream, name)
+                def read(self, size=-1):
+                    chunk = self.stream.read(size)
+                    copied[0] += len(chunk)
+                    return chunk
+            def growing_open(path, *args, **kwargs):
+                copying = path.name == "ut-report.json" and any(
+                    frame.function == "copy_file" for frame in inspect.stack()
+                )
+                if copying and not added[0]:
+                    added[0] = True
+                    fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+                    try: os.write(fd, APPENDED)
+                    finally: os.close(fd)
+                stream = real_open(path, *args, **kwargs)
+                return CountingReader(stream) if copying else stream
+            Path.open = growing_open
+            atexit.register(lambda: (Path(os.environ["RUNNER_TEMP"]) / "copy-bytes").write_text(str(copied[0])))
+        """
+        ).replace("APPENDED", repr(late + filler * 100))
+        stage, _ = self.collect({"ut-report/ut-report.json": report}, prelude=prelude)
+        self.assertIn(late, (stage / "failed-tests.jsonl").read_bytes())
+        copied = int((stage.parent / "copy-bytes").read_text())
+        self.assertLessEqual(copied, 2 * (80000 - 65536))
 
     def test_live_prebuilt_digest_is_marked_non_authoritative(self):
         filler = event("output", "Other", "x" * 140, package="other/pkg")
