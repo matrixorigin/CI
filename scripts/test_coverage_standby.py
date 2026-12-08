@@ -135,6 +135,40 @@ class ParentAdmission(IsolatedActionsTestCase):
             select_worker.assert_called_once()
             sleep.assert_not_called()
 
+    def test_running_selector_does_not_require_its_own_stale_job_metadata(self):
+        # The job API can lag behind the step that is currently executing.
+        stale = self.selector(steps=[
+            {'name': 'Run actions/checkout', 'status': 'in_progress', 'conclusion': None},
+        ])
+
+        def select(ticket, *_):
+            ticket.update(revision=self.t['revision'], key=self.t['key'])
+            return 51, self.grant['nonce'], 'cs'
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {**self.selector_env, 'RUNNER_TEMP': tmp,
+                                     'GITHUB_OUTPUT': str(Path(tmp, 'outputs'))}), \
+             patch.object(s, 'run', return_value=dict(self.p, status='queued')), \
+             patch.object(s, 'one', return_value={'jobs': [stale]}), \
+             patch.object(s, 'select_worker', side_effect=select) as select_worker, \
+             patch.object(s, 'PARENT_POLLS', 2), patch.object(s.time, 'sleep') as sleep:
+            s.choose()
+            select_worker.assert_called_once()
+            sleep.assert_not_called()
+
+    def test_self_liveness_is_bound_to_the_selector_run_attempt_and_group(self):
+        queued = dict(self.p, status='queued')
+        for changed in ({'GITHUB_RUN_ID': '51'}, {'GITHUB_RUN_ATTEMPT': '2'}, {'GROUP': '1'}):
+            with self.subTest(changed=changed), patch.dict(os.environ, {**self.selector_env, **changed}), \
+                 patch.object(s, 'run', return_value=queued), patch.object(s, 'one', return_value={'jobs': []}), \
+                 patch.object(s, 'PARENT_POLLS', 1):
+                with self.assertRaisesRegex(ValueError, 'still not active'):
+                    s.parent_meta(self.t)
+        with patch.dict(os.environ, self.selector_env), patch.object(s, 'run', return_value=queued), \
+             patch.object(s, 'one', return_value={'jobs': []}), patch.object(s, 'PARENT_POLLS', 1):
+            with self.assertRaisesRegex(ValueError, 'still not active'):
+                s.parent_meta(self.t, require_selector=True)
+
     def test_worker_waits_for_indexed_wait_step_before_final_admission(self):
         env = dict(TICKET=json.dumps(self.t), GROUP='0', HEAD=self.sha, SOURCE=self.src, POOL='cs',
                    GITHUB_RUN_ATTEMPT='1', GITHUB_RUN_ID='51')
@@ -196,6 +230,22 @@ class ParentAdmission(IsolatedActionsTestCase):
                  patch.object(s, 'one', return_value={'jobs': jobs}), patch.object(s, 'PARENT_POLLS', 1):
                 with self.assertRaisesRegex(ValueError, error):
                     s.parent_meta(self.t)
+
+    def test_sibling_placement_uses_indexed_reservation_state(self):
+        for status, conclusion, grant, expected in (
+            ('in_progress', None, False, True),
+            ('completed', 'success', False, False),
+            ('completed', 'failure', False, False),
+            ('completed', 'success', True, False),
+            ('completed', None, False, None),
+            ('pending', None, False, None),
+        ):
+            steps = [dict(name=s.RESERVE_STEP, status=status, conclusion=conclusion)]
+            if grant:
+                steps.append(dict(name=s.GRANT_STEP, status='pending', conclusion=None))
+            with self.subTest(status=status, conclusion=conclusion, grant=grant), \
+                 patch.object(s, 'one', return_value={'jobs': [self.selector(group=1, steps=steps)]}):
+                self.assertIs(s.sibling_needs_runner(self.t, time.monotonic() + 10), expected)
 
     def test_selector_lookup_checks_group_attempt_and_pages(self):
         others = [self.selector(group=1,id=i) for i in range(100)]
@@ -396,32 +446,18 @@ class ParentAdmission(IsolatedActionsTestCase):
                 self.assertEqual(reads, [(42, t) for t in expected_times])
                 self.assertEqual(now, expected_times[-1])
 
-    def test_queued_parent_dispatch_requires_its_active_selector(self):
+    def test_running_selector_never_dispatches_for_stopped_or_wrong_parent(self):
         env = dict(GITHUB_RUN_ATTEMPT='1',GITHUB_RUN_ID='42',GROUP='0',HEAD=self.sha,
                    SOURCE=self.src,PR='32922')
-        assigned = dict(id=9,status='in_progress',runner_id=1,
-                        runner_name='cs-jed-nc-n1-pr-v1-abc-runner-def')
-        for active in (False, True):
-            def metadata(path):
-                if '/jobs?' in path:
-                    return {'jobs':[self.selector()] if active else []}
-                return {'object':{'sha':'b'*40}}
-
-            with self.subTest(active=active), tempfile.TemporaryDirectory() as tmp, \
+        for parent, error in ((dict(self.p, status='completed', conclusion='cancelled'), 'not active'),
+                              (dict(self.p, status='queued', run_attempt=2), 'identity mismatch: run_attempt')):
+            with self.subTest(parent=parent), tempfile.TemporaryDirectory() as tmp, \
                  patch.dict(os.environ,{**env,'RUNNER_TEMP':tmp,'COVERAGE_INITIAL_LABEL':s.capacity.LABEL}), \
-                 patch.object(s,'run',return_value=dict(self.p,status='queued')), \
-                 patch.object(s,'one',side_effect=metadata), patch.object(s,'dispatch',return_value=(51, 'cs', assigned, 1)) as dispatch, \
-                 patch.object(s,'output'), \
-                 patch.object(s,'PARENT_POLLS',2), patch.object(s.time,'sleep'):
-                if active:
+                 patch.object(s,'run',return_value=parent), patch.object(s,'dispatch') as dispatch:
+                with self.assertRaisesRegex(ValueError, error):
                     s.choose()
-                    dispatch.assert_called_once()
-                    grant = json.loads(Path(tmp,'grant.json').read_text())
-                    self.assertEqual((grant['child'],grant['ticket']['group']),(51,0))
-                else:
-                    with self.assertRaisesRegex(ValueError,'still not active'):
-                        s.choose()
-                    dispatch.assert_not_called()
+                dispatch.assert_not_called()
+
     def test_real_grant_path_and_terminal_change_before_checkout(self):
         grant=dict(child=51,ticket=self.t,pool='cs',nonce='test-nonce')
         proof=dict(allowed='true',verified_membership_http_status=204,pr_number='32922',
@@ -2383,9 +2419,15 @@ class QueueRecovery(IsolatedActionsTestCase):
                 if isinstance(outcome, urllib.error.HTTPError):
                     next_request = now + int((outcome.headers or {}).get("Retry-After", 0))
                     raise outcome
+                if outcome == "reserving":
+                    steps = [dict(name=s.RESERVE_STEP, status="in_progress", conclusion=None)]
+                elif outcome == "reserved":
+                    steps = [dict(name=s.RESERVE_STEP, status="completed", conclusion="success")]
+                else:
+                    steps = [dict(name=s.GRANT_STEP, conclusion=None if outcome == "pending" else outcome)]
                 jobs = [] if outcome is None else [dict(name=f"Route Coverage group {1-group} / GROUP{1-group}",
                     run_id=42, run_attempt=attempt, status="in_progress", conclusion=None,
-                    steps=[dict(name=s.GRANT_STEP, conclusion=None if outcome == "pending" else outcome)])]
+                    steps=steps)]
                 return {"jobs": jobs}, now
             if path == f"/actions/workflows/{s.WORKER}/dispatches":
                 child = 51 + len(children)
@@ -2763,6 +2805,7 @@ class QueueRecovery(IsolatedActionsTestCase):
         shanghai = s.capacity.SHANGHAI
         for group, offers, peer, target in (
                 (0, one, (), self.primary), (1, one, ("pending",), shanghai),
+                (1, one, ("reserving",), shanghai), (1, one, ("reserved",), self.primary),
                 (1, same_pool, ("pending",), shanghai),
                 (1, one, ("success",), self.primary), (1, one, (None,), self.primary),
                 (0, zero, ("pending",), None), (0, zero, (None,), None), (0, zero, ("success",), shanghai)):

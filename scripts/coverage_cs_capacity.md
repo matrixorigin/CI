@@ -36,7 +36,9 @@ When complete inventory shows one CS slot for two waiting groups, group 0
 takes CS and group 1 can use Shanghai. The last waiting group prefers any
 verified CS slot and can use Shanghai when all CS pools are exhausted.
 Only when these two outcomes differ does the selector read its sibling's
-grant step in the same parent attempt. Missing peer metadata favors CS.
+reservation or grant step in the same parent attempt. An active reservation
+means the sibling is still selecting; a completed reservation means it has
+finished selecting. Missing peer metadata favors CS.
 
 While a job waits for a runner, its selector checks capacity after three
 minutes for an exact pool or five minutes for the shared label. Initial placement
@@ -93,12 +95,12 @@ any outstanding cooldown. Exactly one grant authorizes a worker to check out
 PR code. The parent collects that worker's profile and merges both groups.
 
 GitHub can report the parent run as queued while a group selector is running,
-and may omit its future steps from the job response. An in-progress or
-successfully completed reservation or grant step can establish liveness during
-selection and while awaiting the grant. Before PR code is loaded, the worker
-still requires the exact grant, current PR authorization and a live selector
-with its wait step indexed.
-If that evidence remains unavailable, admission fails closed.
+and its job metadata may lag behind execution. The running selector validates
+the parent attempt and uses its own execution as evidence of liveness. A worker
+waiting for its grant can use an indexed reservation or grant step as evidence;
+before loading PR code, it still requires the exact grant, current PR
+authorization and a live selector with its wait step indexed. If that
+evidence remains unavailable, admission fails closed.
 
 ## Capacity credentials and diagnostics
 

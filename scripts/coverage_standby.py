@@ -377,10 +377,20 @@ def sibling_needs_runner(t, deadline):
         with admission_window(deadline):
             job = required_admission_read(selector_job, dict(t, group=1 - t["group"]))
         if job:
-            grant, = [step for step in job["steps"] if step["name"] == GRANT_STEP]
-            if (job["status"] == "completed" or grant.get("status") in ("in_progress", "completed")
-                    or grant.get("conclusion") == "success"):
+            grants = [step for step in job["steps"] if step["name"] == GRANT_STEP]
+            reserves = [step for step in job["steps"] if step["name"] == RESERVE_STEP]
+            if len(grants) > 1 or len(reserves) > 1:
+                return None
+            if (job["status"] == "completed" or (grants and
+                    (grants[0].get("status") in ("in_progress", "completed")
+                     or grants[0].get("conclusion") == "success"))):
                 return False
+            if reserves:
+                reserve = reserves[0]
+                if reserve.get("status") == "completed":
+                    return False if reserve.get("conclusion") is not None else None
+                if not grants and (reserve.get("status"), reserve.get("conclusion")) != ("in_progress", None):
+                    return None
             if job["status"] in ("queued", "in_progress") and job.get("conclusion") is None:
                 return True
     except urllib.error.HTTPError as error:
@@ -593,10 +603,15 @@ def _parent_meta(t, require_selector):
             status, conclusion = p.get("status"), p.get("conclusion")
             check("conclusion" in p and conclusion is None,
                   f"parent {t['parent']} not active: conclusion={conclusion!r}")
-            if status == "in_progress" and not require_selector:
-                return p
             check(status in ("in_progress", "queued", "pending", "requested", "waiting"),
                   f"parent {t['parent']} not active: status={status!r}")
+            # The running selector proves its own liveness without depending on
+            # GitHub indexing this step. A worker must still verify the selector.
+            own_selector = (os.environ.get("GITHUB_RUN_ID") == str(t["parent"])
+                            and os.environ.get("GITHUB_RUN_ATTEMPT") == str(t["attempt"])
+                            and os.environ.get("GROUP") == str(t["group"]))
+            if not require_selector and (status == "in_progress" or own_selector):
+                return p
             # GitHub can report a queued run while one of its jobs is executing.
             # The selector stays active until its worker finishes, so it proves
             # that this group is still live without trusting another group's job.
