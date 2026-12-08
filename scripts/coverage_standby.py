@@ -584,20 +584,23 @@ def required_admission_read(read, *args, **kwargs):
             return result
 
 
-def parent_meta(t, require_selector=False, *, deadline=None):
+def parent_meta(t, require_selector=False, *, deadline=None, verify_pr=None):
     """Validate the identity and liveness of the parent attempt."""
+    check(verify_pr is None or require_selector, "PR verification requires a selector check")
     if deadline is None:
-        return _parent_meta(t, require_selector)
+        return _parent_meta(t, require_selector, verify_pr)
     with admission_window(deadline):
-        return _parent_meta(t, require_selector)
+        return _parent_meta(t, require_selector, verify_pr)
 
 
-def active_selector_parent(t, *, allow_pre_wait=False):
-    """Keep selector and final parent validation together across retries."""
+def active_selector_parent(t, *, allow_pre_wait=False, verify_pr=None):
+    """Recheck the selector, optional PR authorization, and parent together."""
     window = ADMISSION_WINDOW.get()
     if not selector_active(t, reject_stopped=window is not None and window.ticket == t,
                            allow_pre_wait=allow_pre_wait):
         return None
+    if verify_pr is not None:
+        verify_pr()
     p = run(t["parent"])
     parent_identity(t, p)
     check("conclusion" in p and p["conclusion"] is None
@@ -606,10 +609,12 @@ def active_selector_parent(t, *, allow_pre_wait=False):
     return p
 
 
-def _parent_meta(t, require_selector):
+def _parent_meta(t, require_selector, verify_pr):
     window = ADMISSION_WINDOW.get()
     worker = window is not None and window.ticket == t
     final_admission = worker and require_selector
+    # Missing selector evidence can lag the grant, so final admission uses
+    # its existing deadline. Ordinary read failures still have a shorter bound.
     deadline = (window.deadline if final_admission else
                 time.monotonic() + min(PARENT_POLLS * PARENT_POLL_SECONDS, admission_remaining()))
     status = recovery_deadline = None
@@ -635,7 +640,8 @@ def _parent_meta(t, require_selector):
             # GitHub can report a queued run while one of its jobs is executing.
             # The selector stays active until its worker finishes, so it proves
             # that this group is still live without trusting another group's job.
-            active = required_admission_read(active_selector_parent, t, allow_pre_wait=not require_selector)
+            active = required_admission_read(active_selector_parent, t, allow_pre_wait=not require_selector,
+                                             verify_pr=verify_pr)
             if active is not None:
                 return active
             if worker and not require_selector:
@@ -664,7 +670,7 @@ def _parent_meta(t, require_selector):
             delay = metadata_poll_delay(delay, poll, retry_until - now)
         else:
             retry_until = deadline
-        if now + delay > retry_until or (final_admission and now + delay >= retry_until):
+        if now + delay > retry_until or (final_admission and now + delay == retry_until):
             break
         if isinstance(error, urllib.error.HTTPError):
             error.close()
@@ -1726,25 +1732,28 @@ def admit():
 
 def _finish_admission(t, source, head):
     proof = admission_artifact(t, proof_name(t), "real-pr-authorization.json")
-    pr = required_admission_read(one, f"/pulls/{int(t['pr'])}")
     # In-flight receipts from the old entrypoint retain their original
     # eligibility. New receipts bind the exact base and allow Draft PRs
     # independently of type labels.
     schema = proof.get("schema", 1) if proof else None
     base = proof.get("base_ref", "main" if schema == 1 else None) if proof else None
-    check(proof and schema in (1, 2) and proof["allowed"] == "true" and proof["verified_membership_http_status"] == 204
-          and int(proof["pr_number"]) == pr["number"] and proof["author"] == pr["user"]["login"]
-          and proof["head_repository"] == source == pr["head"]["repo"]["full_name"]
-          and proof["head_sha"] == head == pr["head"]["sha"] and pr["state"] == "open"
-          and not pr["head"]["repo"]["archived"]
-          and pr["base"]["repo"]["full_name"] == REPO
-          and pr["base"]["ref"] == base and base in RECEIPT_BASE_REFS
-          and (base == "main" or schema == 2)
-          and (schema == 2 or (not pr["draft"] and "kind/test-ci" in {v["name"] for v in pr["labels"]})),
-          "PR no longer matches authorization")
-    # The selector can fail while the parent run remains active. Check the
-    # exact selector again before the worker loads PR code.
-    parent_meta(t, require_selector=True)
+
+    def verify_pr():
+        pr = one(f"/pulls/{int(t['pr'])}")
+        check(proof and schema in (1, 2) and proof["allowed"] == "true"
+              and proof["verified_membership_http_status"] == 204
+              and int(proof["pr_number"]) == pr["number"] and proof["author"] == pr["user"]["login"]
+              and proof["head_repository"] == source == pr["head"]["repo"]["full_name"]
+              and proof["head_sha"] == head == pr["head"]["sha"] and pr["state"] == "open"
+              and not pr["head"]["repo"]["archived"] and pr["base"]["repo"]["full_name"] == REPO
+              and pr["base"]["ref"] == base and base in RECEIPT_BASE_REFS and (base == "main" or schema == 2)
+              and (schema == 2 or (not pr["draft"] and "kind/test-ci" in {v["name"] for v in pr["labels"]})),
+              "PR no longer matches authorization")
+
+    # Fail promptly for an invalid PR, then recheck it within the final
+    # selector/parent read so a long wait cannot authorize an out-of-date head.
+    required_admission_read(verify_pr)
+    parent_meta(t, require_selector=True, verify_pr=verify_pr)
     admission_remaining()
 
 
