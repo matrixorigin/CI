@@ -305,6 +305,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import json
           import os
           import shutil
           from pathlib import Path
@@ -340,6 +341,64 @@ jobs:
                       p for p in scratch.glob("**/*-UT-Report.out") if p.is_file()
                   )
 
+          def failed_test_digest(source, destination):
+              destination.unlink(missing_ok=True)
+              if not source.is_file():
+                  return False
+              failed = set()
+              with source.open("rb") as input_file:
+                  for line in input_file:
+                      if b"fail" not in line:
+                          continue
+                      try:
+                          event = json.loads(line)
+                      except (UnicodeDecodeError, json.JSONDecodeError):
+                          continue
+                      if not isinstance(event, dict):
+                          continue
+                      if event.get("Action") == "fail" and event.get("Test"):
+                          failed.add((event.get("Package", ""), event["Test"]))
+              if not failed:
+                  return False
+
+              # Two streaming passes retain complete events for failed tests
+              # without retaining successful test output in memory.
+              marker = json.dumps({
+                  "Action": "output",
+                  "Output": "failed-tests.jsonl truncated; see raw reports\n",
+              }, separators=(",", ":")).encode() + b"\n"
+              limit = 16 * 1024 * 1024
+              temporary = destination.with_name(destination.name + ".partial")
+              temporary.unlink(missing_ok=True)
+              written = 0
+              truncated = False
+              try:
+                  with source.open("rb") as input_file, temporary.open("wb") as output_file:
+                      for line in input_file:
+                          if b'"Test"' not in line:
+                              continue
+                          try:
+                              event = json.loads(line)
+                          except (UnicodeDecodeError, json.JSONDecodeError):
+                              continue
+                          if not isinstance(event, dict):
+                              continue
+                          key = (event.get("Package", ""), event.get("Test", ""))
+                          if key not in failed:
+                              continue
+                          if written + len(line) > limit - len(marker):
+                              truncated = True
+                              break
+                          output_file.write(line)
+                          written += len(line)
+                      if truncated:
+                          output_file.write(marker)
+                  temporary.replace(destination)
+              except OSError:
+                  temporary.unlink(missing_ok=True)
+                  raise
+              return True
+
           def is_under(path, directory):
               try:
                   path.relative_to(directory)
@@ -351,15 +410,26 @@ jobs:
               name = path.name
               if name == "ut-report.json" and is_under(path, ut_report):
                   # The aggregate JSON is the largest and duplicates the batch
-                  # reports. Copy it last so it cannot starve their assertions.
-                  return 5
+                  # reports and failure digest. Copy it last.
+                  return 6
               if is_under(path, ut_report):
                   return {
                       "top.txt": 0,
                       "ut-checkpoint.log": 1,
-                      "ut-stderr.log": 2,
-                  }.get(name, 3)
-              return 4
+                      "failed-tests.jsonl": 2,
+                      "ut-stderr.log": 3,
+                  }.get(name, 4)
+              return 5
+
+          digest = ut_report / "failed-tests.jsonl"
+          try:
+              if failed_test_digest(ut_report / "ut-report.json", digest):
+                  files.add(digest)
+              else:
+                  files.discard(digest)
+          except OSError as error:
+              files.discard(digest)
+              print(f"warning: failed to create failed-test digest: {error}")
 
           ordered = sorted(files, key=lambda path: (priority(path), str(path)))
           entries = []
