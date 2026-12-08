@@ -9,6 +9,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest.mock import Mock, patch
 
 
 SCRIPT = Path(__file__).with_name("run_coverage_ut.py")
@@ -232,6 +233,41 @@ class RunCoverageUTTest(unittest.TestCase):
             os.kill(grandchild_pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+    def test_timeout_diagnostic_failure_cleans_the_running_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            child_pid = root / "child.pid"
+            pid_file = root / "runner.pid.json"
+            child = (
+                "import json,os,pathlib,sys,time; "
+                "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); "
+                "print(json.dumps({'Action':'run','Package':'p','Test':'TestStuck'}),flush=True); "
+                "time.sleep(30)"
+            )
+            args = run_coverage_ut.parse_args([
+                "--report", str(root / "report"), "--progress", str(root / "progress"),
+                "--status", str(root / "status"), "--timeout-diagnostics", str(root / "diagnostics"),
+                "--pid-file", str(pid_file), "--timeout-seconds", "1", "--heartbeat-seconds", "0.05",
+                "--", sys.executable, "-u", "-c", child, str(child_pid),
+            ])
+            with patch.object(run_coverage_ut, "dump_timeout_diagnostics", side_effect=OSError("diagnostic write failed")):
+                with self.assertRaisesRegex(OSError, "diagnostic write failed"):
+                    run_coverage_ut.run(args)
+            self.assertFalse(pid_file.exists())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(child_pid.read_text()), 0)
+
+    def test_cleanup_failure_keeps_process_group_record_for_parent_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "runner.pid.json"
+            pid_file.write_text('{"process_group_id": 123}')
+            process = Mock()
+            process.poll.return_value = None
+            with patch.object(run_coverage_ut, "stop_process_group", side_effect=OSError("stop failed")):
+                with self.assertRaisesRegex(OSError, "stop failed"):
+                    run_coverage_ut.cleanup_process_group(process, 123, pid_file)
+            self.assertTrue(pid_file.exists())
 
     def test_success_records_last_test_and_status(self):
         result, report, progress, status, timeout_diagnostics, timing, pid_file = self.run_wrapper(

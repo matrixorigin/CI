@@ -10,6 +10,7 @@ and artifact-upload steps.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -158,6 +159,15 @@ def stop_process_group(process: subprocess.Popen[bytes], pgid: int) -> None:
         pass
 
 
+def cleanup_process_group(process: subprocess.Popen[bytes], pgid: int, pid_file: Path | None) -> None:
+    # Reap the leader first; helpers may still be alive in its group. Keep
+    # the ownership record if cleanup raises so the parent can retry.
+    if process.poll() is None or process_group_exists(pgid):
+        stop_process_group(process, pgid)
+    if pid_file:
+        pid_file.unlink(missing_ok=True)
+
+
 def read_tail(path: Path, max_bytes: int = 256 * 1024) -> str:
     """Read a bounded byte tail without loading the full report into memory."""
     with path.open("rb") as stream:
@@ -238,7 +248,7 @@ def run(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
-    with report.open("wb") as output:
+    with report.open("wb") as output, ExitStack() as cleanup:
         process = subprocess.Popen(
             command,
             cwd=args.cwd,
@@ -248,27 +258,19 @@ def run(args: argparse.Namespace) -> int:
             start_new_session=True,
         )
         process_group_id = process.pid
+        # The whole monitor, including pid publication, progress and
+        # diagnostics, owns the child group even when an I/O operation fails.
+        cleanup.callback(cleanup_process_group, process, process_group_id, args.pid_file)
         if args.pid_file:
-            try:
-                write_json(
-                    args.pid_file,
-                    {
-                        "wrapper_pid": os.getpid(),
-                        "coverage_pid": process.pid,
-                        "process_group_id": process_group_id,
-                        "started_at_unix": int(time.time()),
-                    },
-                )
-            except BaseException:
-                # The parent watchdog can only clean the child group through
-                # this file. If publishing ownership fails after Popen, clean
-                # the group here before surfacing the I/O error; otherwise a
-                # full disk or permission failure would leak the test tree.
-                try:
-                    stop_process_group(process, process_group_id)
-                finally:
-                    args.pid_file.unlink(missing_ok=True)
-                raise
+            write_json(
+                args.pid_file,
+                {
+                    "wrapper_pid": os.getpid(),
+                    "coverage_pid": process.pid,
+                    "process_group_id": process_group_id,
+                    "started_at_unix": int(time.time()),
+                },
+            )
 
         last_heartbeat = 0.0
         last_console_heartbeat = 0.0
@@ -303,8 +305,6 @@ def run(args: argparse.Namespace) -> int:
                         args.phase_timing,
                         f"phase=coverage_ut status=cancelled elapsed_seconds={elapsed:.1f} {reason}",
                     )
-                if args.pid_file:
-                    args.pid_file.unlink(missing_ok=True)
                 return 143
             if args.package_idle_timeout_seconds is not None:
                 stalled = progress.stalled_package(now, args.package_idle_timeout_seconds)
@@ -351,16 +351,9 @@ def run(args: argparse.Namespace) -> int:
         final_line = progress.snapshot(elapsed, report)
         append_line(args.progress, f"finished {final_line}")
 
-        # Reap the group leader before checking the process group. A command
-        # can report an exit code while a helper it spawned is still alive;
-        # clean that helper before removing the pid file so an ordinary test
-        # failure cannot leak work into later workflow steps.
+        # A command can exit while a helper remains alive. ExitStack cleans
+        # the whole group before dropping the ownership record.
         process.wait()
-        if process_group_exists(process_group_id):
-            stop_process_group(process, process_group_id)
-
-    if args.pid_file:
-        args.pid_file.unlink(missing_ok=True)
 
     if timeout_reason:
         status = {
