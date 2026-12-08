@@ -264,8 +264,10 @@ class RunCoverageUTTest(unittest.TestCase):
             pid_file.write_text('{"process_group_id": 123}')
             process = Mock()
             process.poll.return_value = None
-            with patch.object(run_coverage_ut, "stop_process_group", side_effect=OSError("stop failed")):
-                with self.assertRaisesRegex(OSError, "stop failed"):
+            process.wait.side_effect = subprocess.TimeoutExpired("coverage", 5)
+            with patch.object(run_coverage_ut, "signal_group"), \
+                    patch.object(run_coverage_ut, "process_group_exists", return_value=False):
+                with self.assertRaisesRegex(OSError, "did not exit"):
                     run_coverage_ut.cleanup_process_group(process, 123, pid_file)
             self.assertTrue(pid_file.exists())
 

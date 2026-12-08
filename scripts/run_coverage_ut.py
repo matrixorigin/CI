@@ -155,8 +155,8 @@ def stop_process_group(process: subprocess.Popen[bytes], pgid: int) -> None:
         signal_group(pgid, signal.SIGKILL)
     try:
         process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
+    except subprocess.TimeoutExpired as error:
+        raise OSError("coverage process did not exit after termination") from error
 
 
 def cleanup_process_group(process: subprocess.Popen[bytes], pgid: int, pid_file: Path | None) -> None:
