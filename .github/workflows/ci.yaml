@@ -349,14 +349,17 @@ jobs:
 
           def priority(path):
               name = path.name
+              if name == "ut-report.json" and is_under(path, ut_report):
+                  # The aggregate JSON is the largest and duplicates the batch
+                  # reports. Copy it last so it cannot starve their assertions.
+                  return 5
               if is_under(path, ut_report):
                   return {
                       "top.txt": 0,
                       "ut-checkpoint.log": 1,
-                      "ut-report.json": 2,
-                      "ut-stderr.log": 3,
-                  }.get(name, 4)
-              return 5
+                      "ut-stderr.log": 2,
+                  }.get(name, 3)
+              return 4
 
           ordered = sorted(files, key=lambda path: (priority(path), str(path)))
           entries = []
