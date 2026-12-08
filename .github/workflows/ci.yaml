@@ -309,7 +309,7 @@ jobs:
           import os
           import shutil
           import tempfile
-          from collections import deque
+          from collections import deque, namedtuple
           from pathlib import Path
 
           root = Path(os.environ["GITHUB_WORKSPACE"])
@@ -346,7 +346,7 @@ jobs:
                   files.update(p for p in scratch.glob("**/*-UT-Report.out") if p.is_file())
 
 
-          def report_events(source, size, failures_only=False):
+          def read_report_events(source, size, failures_only=False):
               # Reports may still be written during cancellation. Use the same
               # snapshot size for both passes and cap individual JSON lines.
               max_line = 1024 * 1024
@@ -378,6 +378,14 @@ jobs:
                           yield event, line if line.endswith(b"\n") else line + b"\n"
                       else:
                           yield None, None
+
+
+          def report_events(source, size, failures_only=False):
+              try:
+                  yield from read_report_events(source, size, failures_only)
+              except OSError as error:
+                  print(f"warning: cannot scan {source.relative_to(root)}: {error}")
+                  yield None, None
 
 
           def event_key(event):
@@ -435,6 +443,10 @@ jobs:
                           omitted = True
                           continue
                       key = event_key(event)
+                      # A Go timeout can have test-scoped output but only a
+                      # package-level fail event; retain that package's tail.
+                      if key is not None and key not in tails:
+                          key = (key[0], "")
                       if key not in tails:
                           continue
                       sequence += 1
@@ -451,7 +463,9 @@ jobs:
 
               temporary = None
               try:
-                  with tempfile.NamedTemporaryFile(dir=stage.parent, prefix="ut-failures-", delete=False) as output:
+                  with tempfile.NamedTemporaryFile(
+                      dir=stage.parent, prefix="ut-failures-", delete=False
+                  ) as output:
                       temporary = Path(output.name)
                       for _, line in sorted(item for tail in tails.values() for item in tail):
                           output.write(line)
@@ -476,10 +490,10 @@ jobs:
               return allocation
 
 
-          def copy_file(source, destination, allowed, truncated):
+          def copy_file(source, destination, allowed, truncated, minimum=0):
               marker = b"\n# UT diagnostic file truncated; see manifest for original size.\n"
               if truncated and allowed <= len(marker):
-                  return 0
+                  return minimum
               temporary = None
               written = 0
               try:
@@ -510,6 +524,8 @@ jobs:
                                   break
                               output_file.write(chunk)
                               written += len(chunk)
+                  if written < minimum:
+                      return minimum
                   temporary.replace(destination)
                   return written
               finally:
@@ -527,89 +543,174 @@ jobs:
           original_total = sum(sizes.values())
           stored_total = 0
           remaining = payload_limit
+          CopyRecord = namedtuple("CopyRecord", "stored truncated error")
+          records = {}
 
 
-          def copy_sources(allocation):
+          def copy_source(source, allowed):
               global stored_total, remaining
-              for source, allowed in allocation.items():
-                  relative = source.relative_to(root)
-                  destination = stage / relative
-                  size = sizes[source]
-                  try:
-                      destination.parent.mkdir(parents=True, exist_ok=True)
-                      stored = copy_file(source, destination, allowed, size > allowed)
-                      try:
-                          final_size = source.stat().st_size
-                      except OSError:
-                          final_size = size
-                      truncated = stored < max(size, final_size)
-                      stored_total += stored
-                      remaining -= stored
-                      entries.append(
-                          f"{relative}\toriginal_bytes={size}\tstored_bytes={stored}"
-                          f"\ttruncated={str(truncated).lower()}"
-                      )
-                  except (OSError, ValueError) as error:
-                      entries.append(f"{relative}\terror={error}")
-
-
-          # Stage the small, high-value summaries before scanning the potentially large
-          # reports. If interrupted, the upload still has useful diagnostics.
-          early_names = {ut_report / name for name in ("top.txt", "ut-checkpoint.log", "ut-stderr.log")}
-          early = {path: size for path, size in sizes.items() if path in early_names}
-          other = {path: size for path, size in sizes.items() if path not in early_names}
-          over_budget = original_total > payload_limit
-          early_budget = remaining // 2 if over_budget else remaining
-          copy_sources(allocate(early, early_budget))
-
-          if over_budget:
-              sources = []
-              for path in sorted(sizes):
-                  relative = path.relative_to(root)
-                  is_batch = any(part.startswith(("failed-prebuilt-", "live-prebuilt-")) for part in relative.parts)
-                  if path == snapshot or (is_batch and ".jsonl" in path.name) or path.name.endswith("-UT-Report.out"):
-                      sources.append((path, sizes[path]))
+              previous = records[source].stored if source in records else 0
+              size = sizes[source]
+              destination = stage / source.relative_to(root)
               try:
-                  digest_limit = min(16 * 1024 * 1024, remaining // 4)
-                  digest_size, digest_truncated = failed_test_digest(sources, stage / "failed-tests.jsonl", digest_limit)
-                  if digest_size:
-                      remaining -= digest_size
-                      stored_total += digest_size
-                      entries.append(f"failed-tests.jsonl\tgenerated=true\tstored_bytes={digest_size}"
-                                     f"\ttruncated={str(digest_truncated).lower()}")
-              except OSError as error:
-                  entries.append(f"failed-tests.jsonl\terror={error}")
-                  print(f"warning: failed to create failure digest: {error}")
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  stored = copy_file(source, destination, allowed, size > allowed, previous)
+                  try:
+                      final_size = source.stat().st_size
+                  except OSError:
+                      final_size = size
+                  records[source] = CopyRecord(stored, stored < max(size, final_size), None)
+                  stored_total += stored - previous
+                  remaining -= stored - previous
+              except (OSError, ValueError) as error:
+                  records[source] = CopyRecord(previous, True, str(error))
 
-          copy_sources(allocate(other, remaining))
 
-          manifest = stage / "manifest.txt"
-          truncated_count = sum(1 for entry in entries if "truncated=true" in entry or "\terror=" in entry)
-          header = (
-              "UT diagnostic artifact budget\n"
-              f"max_bytes={limit}\n"
-              f"original_bytes={original_total}\n"
-              f"stored_bytes={stored_total}\n"
-              f"truncated_or_skipped={truncated_count}\n"
-          )
-          footer_reserve = 128
-          entry_budget = max(0, manifest_reserve - len(header.encode()) - footer_reserve)
-          included = []
-          omitted = 0
-          used = 0
-          for entry in entries:
-              encoded = (entry + "\n").encode("utf-8", "replace")
-              if used + len(encoded) <= entry_budget:
-                  included.append(entry)
-                  used += len(encoded)
+          def copy_sources(paths, budget):
+              allocations = allocate({path: sizes[path] for path in paths}, min(budget, remaining))
+              for source, allowed in allocations.items():
+                  copy_source(source, allowed)
+
+
+          def fill_remaining(paths):
+              # A source may disappear after sizing, or a digest may use less than its
+              # reservation. Reuse that space for already-staged reports before logs.
+              for source in sorted(paths, key=lambda path: (sizes[path], str(path))):
+                  stored, _, error = records[source]
+                  if error is None and remaining and stored < sizes[source]:
+                      copy_source(source, min(sizes[source], stored + remaining))
+
+
+          def write_manifest(complete):
+              listed = list(entries)
+              for source in sorted(sizes):
+                  record = records.get(source)
+                  if record is None:
+                      listed.append(f"{source.relative_to(root)}\toriginal_bytes={sizes[source]}"
+                                    "\tstored_bytes=0\ttruncated=true\tpending=true")
+                      continue
+                  stored, truncated, error = record
+                  entry = (
+                      f"{source.relative_to(root)}\toriginal_bytes={sizes[source]}"
+                      f"\tstored_bytes={stored}\ttruncated={str(truncated).lower()}"
+                  )
+                  if error is not None:
+                      entry += f"\terror={error}"
+                  listed.append(entry)
+              truncated_count = sum(1 for entry in listed if "truncated=true" in entry or "\terror=" in entry)
+              header = (
+                  "UT diagnostic artifact budget\n"
+                  f"max_bytes={limit}\n"
+                  f"original_bytes={original_total}\n"
+                  f"stored_bytes={stored_total}\n"
+                  f"truncated_or_skipped={truncated_count}\n"
+                  f"collection_complete={str(complete).lower()}\n"
+              )
+              entry_budget = max(0, manifest_reserve - len(header.encode()) - 128)
+              included = []
+              omitted = 0
+              used = 0
+              for entry in listed:
+                  encoded = (entry + "\n").encode("utf-8", "replace")
+                  if used + len(encoded) <= entry_budget:
+                      included.append(entry)
+                      used += len(encoded)
+                  else:
+                      omitted += 1
+              footer = f"manifest_entries_omitted={omitted}\n"
+              content = (header + "\n".join(included) + "\n" + footer).encode("utf-8", "replace")
+              temporary = None
+              try:
+                  with tempfile.NamedTemporaryFile(
+                      dir=stage.parent, prefix="ut-manifest-", delete=False
+                  ) as output:
+                      temporary = Path(output.name)
+                      output.write(content[:manifest_reserve])
+                  temporary.replace(stage / "manifest.txt")
+              finally:
+                  if temporary is not None:
+                      temporary.unlink(missing_ok=True)
+
+
+          # Stage summaries and raw reports before scanning. If the scan times out, the
+          # upload still contains the best available raw evidence.
+          early_names = {ut_report / name for name in ("top.txt", "ut-checkpoint.log", "ut-stderr.log")}
+          early = {path for path in sizes if path in early_names}
+          secondary = {
+              path for path in sizes
+              if path.name.endswith("-UT.log") and scratch in path.parents
+          }
+          primary = [path for path in sizes if path not in early and path not in secondary]
+          over_budget = original_total > payload_limit
+          copy_sources(early, remaining // 2 if over_budget else remaining)
+
+          if sum(sizes[path] for path in primary) <= remaining:
+              # A large scratch log alone must not truncate a report that fits.
+              copy_sources(primary, remaining)
+              copy_sources(secondary, remaining)
+          else:
+              # Reserve digest space only when the important reports cannot all fit. The
+              # raw copies are committed before either pass over the source reports.
+              digest_reserve = min(16 * 1024 * 1024, remaining // 4)
+              copy_sources(primary, remaining - digest_reserve)
+              accessible = [path for path in primary if records[path].error is None]
+              missing = sum(max(0, sizes[path] - records[path].stored) for path in accessible)
+              if missing <= remaining:
+                  # An unreadable source may have accounted for the apparent overflow.
+                  fill_remaining(accessible)
               else:
-                  omitted += 1
-          footer = f"manifest_entries_omitted={omitted}\n"
-          manifest_text = header + "\n".join(included) + "\n" + footer
-          manifest.write_bytes(manifest_text.encode("utf-8", "replace")[:manifest_reserve])
+                  sources = []
+                  for path in sorted(primary):
+                      relative = path.relative_to(root)
+                      is_batch = ut_report in path.parents and any(
+                          part.startswith(("failed-prebuilt-", "live-prebuilt-"))
+                          for part in relative.parts
+                      )
+                      if (path == snapshot or (is_batch and ".jsonl" in path.name)
+                              or path.name.endswith("-UT-Report.out")):
+                          sources.append((path, sizes[path]))
+                  # Do not scan or duplicate reports that were retained whole.
+                  if any(
+                      records[path].error is None and records[path].stored < size
+                      for path, size in sources
+                  ):
+                      try:
+                          write_manifest(False)
+                      except OSError as error:
+                          entries.append(f"manifest.txt\terror={error}")
+                          print(f"warning: failed to write interim manifest: {error}")
+                      try:
+                          digest_size, digest_truncated = failed_test_digest(
+                              sources, stage / "failed-tests.jsonl", min(digest_reserve, remaining)
+                          )
+                          if digest_size:
+                              remaining -= digest_size
+                              stored_total += digest_size
+                              entries.append(f"failed-tests.jsonl\tgenerated=true\tstored_bytes={digest_size}"
+                                             f"\ttruncated={str(digest_truncated).lower()}")
+                      except OSError as error:
+                          entries.append(f"failed-tests.jsonl\terror={error}")
+                          print(f"warning: failed to create failure digest: {error}")
+
+              # Spend any unused reservation fairly on incomplete reports and scratch.
+              needs = {
+                  path: sizes[path] - records[path].stored
+                  for path in primary
+                  if records[path].error is None and sizes[path] > records[path].stored
+              }
+              needs.update({path: sizes[path] for path in secondary})
+              for source, extra in allocate(needs, remaining).items():
+                  previous = records[source].stored if source in records else 0
+                  copy_source(source, previous + extra)
+
+          # Reclaim allocations from files that disappeared during copying.
+          fill_remaining(early)
+          fill_remaining(primary)
+          fill_remaining(secondary)
+          write_manifest(True)
           print(
               f"UT diagnostic artifact: original_bytes={original_total} "
-              f"stored_bytes={stored_total} max_bytes={limit} files={len(entries)}"
+              f"stored_bytes={stored_total} max_bytes={limit} files={len(sizes) + len(entries)}"
           )
           PY
       # A timeout exits before the normal UT analyzer can publish its usual

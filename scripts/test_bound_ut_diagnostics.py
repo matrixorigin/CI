@@ -11,6 +11,18 @@ from pathlib import Path
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yaml"
 
+UNREADABLE_REPORT = textwrap.dedent(
+    """
+    from pathlib import Path
+    real_open = Path.open
+    def failing_open(path, *args, **kwargs):
+        if path.name == "ut-report.json":
+            raise PermissionError("simulated read failure")
+        return real_open(path, *args, **kwargs)
+    Path.open = failing_open
+    """
+)
+
 
 def collector_source():
     workflow = WORKFLOW.read_text()
@@ -127,12 +139,30 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
         )
 
     def test_package_failure_and_build_failure_are_preserved(self):
+        filler = event("output", "TestOther", "x" * 140, package="other/pkg")
         report = (
-            event("output", output="TEST_MAIN_SETUP_FAILED")
-            + event("fail")
-            + b'{"Action":"build-output","ImportPath":"example/build","Output":"BUILD_ERROR"}\n'
-            + b'{"Action":"build-fail","ImportPath":"example/build"}\n'
+            filler * 60
+            + (
+                event("output", output="TEST_MAIN_SETUP_FAILED")
+                + event("fail")
+                + b'{"Action":"build-output","ImportPath":"example/build","Output":"BUILD_ERROR"}\n'
+                + b'{"Action":"build-fail","ImportPath":"example/build"}\n'
+            )
+            + filler * 60
         )
+        stage, _ = self.collect({"ut-report/ut-report.json": report})
+        self.assertLess(
+            (stage / "ut-report/ut-report.json").stat().st_size, len(report)
+        )
+        digest = (stage / "failed-tests.jsonl").read_bytes()
+        self.assertIn(b"TEST_MAIN_SETUP_FAILED", digest)
+        self.assertIn(b"BUILD_ERROR", digest)
+        self.assertIn(b"build-fail", digest)
+
+    def test_scratch_log_does_not_truncate_a_report_that_fits(self):
+        filler = event("output", "TestOther", "x" * 140, package="other/pkg")
+        timeout = event("output", "TestTimeout", "panic: test timed out")
+        report = filler * 25 + timeout + filler * 25 + event("fail")
         stage, _ = self.collect(
             {
                 "ut-report/ut-report.json": report,
@@ -140,10 +170,31 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
             }
         )
         self.assertEqual((stage / "ut-report/ut-report.json").read_bytes(), report)
+        self.assertFalse((stage / "failed-tests.jsonl").exists())
+
+    def test_complete_reports_do_not_need_a_digest_for_other_large_logs(self):
+        report = event("output", "TestFailed", "ASSERTION") + event(
+            "fail", "TestFailed"
+        )
+        stage, _ = self.collect(
+            {
+                "ut-report/ut-report.json": report,
+                "ut-report/other.log": b"x" * 50000,
+            }
+        )
+        self.assertEqual((stage / "ut-report/ut-report.json").read_bytes(), report)
+        self.assertFalse((stage / "failed-tests.jsonl").exists())
+
+    def test_package_timeout_retains_unfinished_test_output_in_digest(self):
+        filler = event("output", "TestOther", "x" * 140, package="other/pkg")
+        timeout = event("output", "TestTimeout", "panic: test timed out")
+        report = filler * 100 + timeout + filler * 100 + event("fail")
+        stage, _ = self.collect({"ut-report/ut-report.json": report})
+        raw = (stage / "ut-report/ut-report.json").read_bytes()
         digest = (stage / "failed-tests.jsonl").read_bytes()
-        self.assertIn(b"TEST_MAIN_SETUP_FAILED", digest)
-        self.assertIn(b"BUILD_ERROR", digest)
-        self.assertIn(b"build-fail", digest)
+        self.assertNotIn(b"panic: test timed out", raw)
+        self.assertIn(timeout, digest)
+        self.assertIn(event("fail"), digest)
 
     def test_separate_batch_evidence_and_incomplete_report_are_not_starved(self):
         batch = event("output", "TestBatch", "BATCH_ASSERTION_SQL_ERROR") + event(
@@ -172,8 +223,10 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
         )
 
     def test_malformed_json_records_do_not_prevent_diagnostics(self):
+        filler = event("output", "TestOther", "x" * 140, package="other/pkg")
         report = (
-            b'{"Action":"fail","Package":"p","Test":{"malformed":true}}\n'
+            filler * 50
+            + b'{"Action":"fail","Package":"p","Test":{"malformed":true}}\n'
             + b'{"Action":"fail","Package":["invalid"],"Test":"Test"}\n'
             + b'{"Action":"fail","Package":"p","Test":'
             + b"9" * 5000
@@ -182,16 +235,19 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
             + event("output", "TestBroken", "REAL_FAILURE")
             + event("fail", "TestBroken")
             + b'{"partial":'
+            + b"\n"
+            + filler * 50
         )
         stage, _ = self.collect(
             {
                 "ut-report/top.txt": b"top",
                 "ut-report/ut-report.json": report,
-                "scratch/run-UT.log": b"x" * 50000,
             }
         )
         self.assertEqual((stage / "ut-report/top.txt").read_bytes(), b"top")
-        self.assertEqual((stage / "ut-report/ut-report.json").read_bytes(), report)
+        self.assertLess(
+            (stage / "ut-report/ut-report.json").stat().st_size, len(report)
+        )
         self.assertIn(b"REAL_FAILURE", (stage / "failed-tests.jsonl").read_bytes())
         self.assertTrue((stage / "manifest.txt").is_file())
 
@@ -209,50 +265,78 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
         self.assertIn(b"Failure digest truncated", digest)
         self.assertIn("truncated=true", (stage / "manifest.txt").read_text())
 
-    def test_digest_read_failure_keeps_other_diagnostics(self):
-        prelude = textwrap.dedent(
-            """\
-            from pathlib import Path
-            real_open = Path.open
-            def failing_open(path, *args, **kwargs):
-                if path.name == "ut-report.json":
-                    raise PermissionError("simulated read failure")
-                return real_open(path, *args, **kwargs)
-            Path.open = failing_open
-        """
-        )
-        batch = event("output", "TestBatch", "BATCH_EVIDENCE") + event(
-            "fail", "TestBatch"
+    def test_unreadable_source_does_not_consume_another_reports_budget(self):
+        filler = event("output", "TestBatch", "x" * 140)
+        batch = (
+            filler * 25
+            + event("output", "TestBatch", "BATCH_ASSERTION")
+            + filler * 25
+            + event("fail", "TestBatch")
         )
         stage, _ = self.collect(
             {
-                "ut-report/top.txt": b"top",
-                "ut-report/ut-report.json": b"x" * 50000,
-                "ut-report/failed-prebuilt-run/batch-01.jsonl": batch,
+                "ut-report/ut-report.json": b"x" * 40000,
+                "ut-report/failed-prebuilt-run/batch-00.jsonl": batch,
+                "scratch/run-UT.log": b"x" * 40000,
             },
-            prelude=prelude,
+            prelude=UNREADABLE_REPORT,
         )
-        self.assertEqual((stage / "ut-report/top.txt").read_bytes(), b"top")
         self.assertEqual(
-            (stage / "ut-report/failed-prebuilt-run/batch-01.jsonl").read_bytes(), batch
+            (stage / "ut-report/failed-prebuilt-run/batch-00.jsonl").read_bytes(), batch
+        )
+        self.assertFalse((stage / "failed-tests.jsonl").exists())
+
+    def test_unreadable_report_does_not_abort_digest_for_a_large_batch(self):
+        filler = event("output", "TestBatch", "x" * 140)
+        batch = (
+            filler * 200
+            + event("output", "TestBatch", "LARGE_BATCH_ASSERTION")
+            + event("fail", "TestBatch")
+        )
+        stage, _ = self.collect(
+            {
+                "ut-report/ut-report.json": b"x" * 40000,
+                "ut-report/failed-prebuilt-run/batch-00.jsonl": batch,
+            },
+            prelude=UNREADABLE_REPORT,
+        )
+        self.assertIn(
+            b"LARGE_BATCH_ASSERTION", (stage / "failed-tests.jsonl").read_bytes()
         )
         self.assertIn("simulated read failure", (stage / "manifest.txt").read_text())
 
-    def test_timeout_during_scan_leaves_summaries_ready_to_upload(self):
+    def test_unused_space_is_reclaimed_for_an_early_summary(self):
+        summary = b"s" * 10000
+        stage, _ = self.collect(
+            {
+                "ut-report/top.txt": summary,
+                "ut-report/ut-report.json": b"x" * 50000,
+            },
+            prelude=UNREADABLE_REPORT,
+        )
+        self.assertEqual((stage / "ut-report/top.txt").read_bytes(), summary)
+
+    def test_timeout_during_scan_leaves_raw_reports_ready_to_upload(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             root, runner = base / "workspace", base / "runner"
             (root / "ut-report").mkdir(parents=True)
             runner.mkdir()
             (root / "ut-report/top.txt").write_text("early summary")
-            (root / "ut-report/ut-report.json").write_bytes(b"x" * 50000)
+            report = event("output", "TestSlow", "x" * 200) * 150
+            report += event("output", "TestSlow", "TAIL_EVIDENCE") + event(
+                "fail", "TestSlow"
+            )
+            (root / "ut-report/ut-report.json").write_bytes(report)
             prelude = textwrap.dedent(
                 """\
-                import os, time
+                import inspect, os, time
                 from pathlib import Path
                 real_open = Path.open
                 def slow_open(path, *args, **kwargs):
-                    if path.name == "ut-report.json":
+                    if path.name == "ut-report.json" and any(
+                        frame.function == "report_events" for frame in inspect.stack()
+                    ):
                         (Path(os.environ["RUNNER_TEMP"]) / "scan-started").touch()
                         time.sleep(30)
                     return real_open(path, *args, **kwargs)
@@ -282,6 +366,12 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
                 process.wait(timeout=5)
             stage = runner / "ut-diagnostics"
             self.assertEqual((stage / "ut-report/top.txt").read_text(), "early summary")
+            self.assertIn(
+                b"TAIL_EVIDENCE", (stage / "ut-report/ut-report.json").read_bytes()
+            )
+            self.assertIn(
+                "collection_complete=false", (stage / "manifest.txt").read_text()
+            )
             self.assertFalse(list(stage.rglob("*.partial")))
 
     def test_original_partial_named_and_empty_files_are_preserved(self):
@@ -295,6 +385,20 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
         self.assertEqual((stage / "ut-report/log").read_bytes(), b"larger log")
         self.assertEqual((stage / "ut-report/log.partial").read_bytes(), b"x")
         self.assertEqual((stage / "ut-report/empty").read_bytes(), b"")
+
+    def test_scratch_filename_is_not_mistaken_for_a_batch_report(self):
+        report = event("output", "TestFailure", "x" * 140) * 200
+        report += event("output", "TestFailure", "EXPECTED_ASSERTION")
+        report += event("fail", "TestFailure")
+        stage, _ = self.collect(
+            {
+                "ut-report/ut-report.json": report,
+                "scratch/failed-prebuilt-run/batch.jsonl-UT.log": b"scratch",
+            }
+        )
+        self.assertIn(
+            b"EXPECTED_ASSERTION", (stage / "failed-tests.jsonl").read_bytes()
+        )
 
     def test_fitting_inputs_stay_complete_and_sources_are_unchanged(self):
         report = event("output", "TestFailure", "assertion") + event(
