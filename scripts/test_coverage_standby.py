@@ -206,6 +206,25 @@ class ParentAdmission(IsolatedActionsTestCase):
                 self.assertEqual(observed, expected)
                 sleep.assert_called_once_with(s.PARENT_POLL_SECONDS)
 
+    def test_worker_recognizes_reservation_with_partially_indexed_future_steps(self):
+        reserve = dict(name=s.RESERVE_STEP, status='in_progress', conclusion=None)
+        for steps, active in (([reserve, dict(name=s.GRANT_STEP, status='pending', conclusion=None)], True),
+                              ([reserve, dict(name=s.WAIT_STEP, status='pending', conclusion=None)], True),
+                              ([dict(name=s.WAIT_STEP, status='in_progress', conclusion=None)], True),
+                              ([reserve, dict(name=s.GRANT_STEP, status='completed', conclusion='skipped')], False),
+                              ([reserve, dict(name=s.WAIT_STEP, status='completed', conclusion='skipped')], False)):
+            selector = self.selector(steps=steps)
+            with self.subTest(steps=steps), patch.object(s, 'run', return_value=dict(self.p, status='queued')), \
+                 patch.object(s, 'one', return_value={'jobs': [selector]}), \
+                 patch.object(s, 'PARENT_POLLS', 1), s.admission_window(ticket=self.t):
+                if active:
+                    self.assertEqual(s.parent_meta(self.t)['id'], self.t['parent'])
+                else:
+                    with self.assertRaisesRegex(ValueError, 'still not active'):
+                        s.parent_meta(self.t)
+                with self.assertRaisesRegex(ValueError, 'still not active'):
+                    s.parent_meta(self.t, require_selector=True)
+
     def test_worker_rejects_failure_before_grant_step_is_indexed(self):
         env = dict(TICKET=json.dumps(self.t), GROUP='0', HEAD=self.sha, SOURCE=self.src, POOL='cs',
                    GITHUB_RUN_ATTEMPT='1', GITHUB_RUN_ID='51')
@@ -231,7 +250,7 @@ class ParentAdmission(IsolatedActionsTestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     s.parent_meta(self.t)
 
-    def test_sibling_placement_uses_indexed_reservation_state(self):
+    def test_sibling_placement_uses_indexed_control_steps(self):
         for status, conclusion, grant, expected in (
             ('in_progress', None, False, True),
             ('completed', 'success', False, False),
@@ -244,6 +263,11 @@ class ParentAdmission(IsolatedActionsTestCase):
             if grant:
                 steps.append(dict(name=s.GRANT_STEP, status='pending', conclusion=None))
             with self.subTest(status=status, conclusion=conclusion, grant=grant), \
+                 patch.object(s, 'one', return_value={'jobs': [self.selector(group=1, steps=steps)]}):
+                self.assertIs(s.sibling_needs_runner(self.t, time.monotonic() + 10), expected)
+        for status, expected in (('in_progress', False), ('pending', None)):
+            steps = [dict(name=s.WAIT_STEP, status=status, conclusion=None)]
+            with self.subTest(wait_status=status), \
                  patch.object(s, 'one', return_value={'jobs': [self.selector(group=1, steps=steps)]}):
                 self.assertIs(s.sibling_needs_runner(self.t, time.monotonic() + 10), expected)
 

@@ -301,10 +301,10 @@ def selector_job(t):
         jobs = data["jobs"]
         for job in jobs:
             # GitHub may omit steps that have not started yet. The group and
-            # either control step identify the selector before and after grant.
+            # its indexed control steps identify the selector throughout its run.
             names = job["name"].split(" / ")
             if (len(names) >= 2 and names[-2] == f"Route Coverage group {t['group']}"
-                    and any(step["name"] in (RESERVE_STEP, GRANT_STEP)
+                    and any(step["name"] in (RESERVE_STEP, GRANT_STEP, WAIT_STEP)
                             for step in (job.get("steps") or []))):
                 check(job["run_id"] == t["parent"] and job["run_attempt"] == t["attempt"],
                       "selector identity mismatch")
@@ -348,16 +348,17 @@ def selector_active(t, *, reject_stopped=False, allow_pre_wait=False):
     reserves = [step for step in steps if step["name"] == RESERVE_STEP]
     grants = [step for step in steps if step["name"] == GRANT_STEP]
     waits = [step for step in steps if step["name"] == WAIT_STEP]
-    if waits:
-        phase_active = (len(waits) == len(grants) == 1 and waits[0].get("conclusion") != "skipped"
-                        and grants[0].get("conclusion") in (None, "success"))
-    else:
-        # Before final admission, a running/completed control step is positive
-        # evidence even when the API has not indexed the following step yet.
-        prior = grants or reserves
-        phase_active = (allow_pre_wait and len(reserves) <= 1 and len(grants) <= 1 and len(prior) == 1
-                        and (prior[0].get("status"), prior[0].get("conclusion"))
-                        in (("in_progress", None), ("completed", "success")))
+    phase_active = (len(waits) == len(grants) == 1 and waits[0].get("conclusion") != "skipped"
+                    and grants[0].get("conclusion") in (None, "success"))
+    if allow_pre_wait and not phase_active:
+        # Future steps may be partially indexed. An already-started control
+        # step proves liveness unless a visible later step rules it out.
+        phase_active = (len(reserves) <= 1 and len(grants) <= 1 and len(waits) <= 1
+                        and (not waits or waits[0].get("conclusion") != "skipped")
+                        and (not grants or grants[0].get("conclusion") in (None, "success"))
+                        and any((step.get("status"), step.get("conclusion"))
+                                in (("in_progress", None), ("completed", "success"))
+                                for step in reserves + grants + waits))
     return (selector["status"] == "in_progress"
             and selector["conclusion"] is None
             and phase_active
@@ -379,9 +380,11 @@ def sibling_needs_runner(t, deadline):
         if job:
             grants = [step for step in job["steps"] if step["name"] == GRANT_STEP]
             reserves = [step for step in job["steps"] if step["name"] == RESERVE_STEP]
-            if len(grants) > 1 or len(reserves) > 1:
+            waits = [step for step in job["steps"] if step["name"] == WAIT_STEP]
+            if len(grants) > 1 or len(reserves) > 1 or len(waits) > 1:
                 return None
-            if (job["status"] == "completed" or (grants and
+            if (job["status"] == "completed" or (waits and waits[0].get("status") in ("in_progress", "completed"))
+                    or (grants and
                     (grants[0].get("status") in ("in_progress", "completed")
                      or grants[0].get("conclusion") == "success"))):
                 return False
@@ -391,6 +394,8 @@ def sibling_needs_runner(t, deadline):
                     return False if reserve.get("conclusion") is not None else None
                 if not grants and (reserve.get("status"), reserve.get("conclusion")) != ("in_progress", None):
                     return None
+            if not grants and not reserves:
+                return None
             if job["status"] in ("queued", "in_progress") and job.get("conclusion") is None:
                 return True
     except urllib.error.HTTPError as error:
