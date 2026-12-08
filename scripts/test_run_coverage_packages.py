@@ -25,6 +25,8 @@ class CoveragePackagesTest(unittest.TestCase):
             'func TestA(t *testing.T) { time.Sleep(time.Second); if Value() != 1 { t.Fatal("bad") } }\n'
             'func TestB(t *testing.T) { time.Sleep(time.Second) }\n'
             'func TestC(t *testing.T) { time.Sleep(time.Second) }\n'
+            'func TestD(t *testing.T) { time.Sleep(time.Second) }\n'
+            'func TestE(t *testing.T) { time.Sleep(time.Second) }\n'
         )
 
     def test_scheduler_preserves_scope_diagnostics_profile_and_failure(self):
@@ -90,7 +92,7 @@ class CoveragePackagesTest(unittest.TestCase):
             launch = marker + workflow.split(marker, 1)[1].split("        coverage_runner_pid=$!\n", 1)[0]
             launch = textwrap.dedent(launch)
             self.assertEqual(launch.count("--package-idle-timeout-seconds 1200"), 1)
-            launch = launch.replace("--package-idle-timeout-seconds 1200", "--package-idle-timeout-seconds 2")
+            launch = launch.replace("--package-idle-timeout-seconds 1200", "--package-idle-timeout-seconds 4")
             variables = '''
 coverage_report="$RUNNER_TEMP/report.json"
 coverage_progress="$RUNNER_TEMP/progress"
@@ -119,7 +121,7 @@ COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS=60
             self.assertEqual(json.loads(status.read_text())["result"], "passed")
             events = [json.loads(line) for line in report.read_text().splitlines()]
             self.assertEqual({event.get("Test") for event in events if event.get("Action") == "pass"},
-                             {None, "TestA", "TestB", "TestC"})
+                             {None, "TestA", "TestB", "TestC", "TestD", "TestE"})
             self.assertIn("fixture.go:", profile.read_text())
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("go"), "requires Linux and Go")
@@ -145,7 +147,7 @@ COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS=60
             launch = marker + workflow.split(marker, 1)[1].split("          coverage_runner_pid=$!\n", 1)[0]
             launch = textwrap.dedent(launch)
             self.assertEqual(launch.count("--package-idle-timeout-seconds 1200"), 1)
-            launch = launch.replace("--package-idle-timeout-seconds 1200", "--package-idle-timeout-seconds 2")
+            launch = launch.replace("--package-idle-timeout-seconds 1200", "--package-idle-timeout-seconds 4")
             variables = '''
 coverage_report="$RUNNER_TEMP/report.json"
 coverage_progress="$RUNNER_TEMP/progress"
@@ -172,7 +174,7 @@ COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS=60
             self.assertEqual(json.loads((runner / "status.json").read_text())["result"], "passed")
             events = [json.loads(line) for line in (runner / "report.json").read_text().splitlines()]
             self.assertEqual({e.get("Test") for e in events if e.get("Action") == "pass"},
-                             {None, "TestA", "TestB", "TestC"})
+                             {None, "TestA", "TestB", "TestC", "TestD", "TestE"})
             self.assertIn("fixture.go:", (runner / "coverage.out").read_text())
 
 

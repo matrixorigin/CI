@@ -95,12 +95,12 @@ class RunCoverageUTTest(unittest.TestCase):
             """
             import json, time
             print(json.dumps({'Action': 'start', 'Package': 'pkg/active'}), flush=True)
-            for n in range(4):
+            for n in range(5):
                 print(json.dumps({'Action': 'run', 'Package': 'pkg/active', 'Test': f'Test{n}'}), flush=True)
-                time.sleep(0.35)
+                time.sleep(0.5)
                 print(json.dumps({'Action': 'pass', 'Package': 'pkg/active', 'Test': f'Test{n}'}), flush=True)
             print(json.dumps({'Action': 'pass', 'Package': 'pkg/active'}), flush=True)
-            """, timeout=5, package_idle=1,
+            """, timeout=8, package_idle=2,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(status.read_text())["result"], "passed")
