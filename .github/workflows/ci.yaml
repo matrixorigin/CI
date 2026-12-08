@@ -647,6 +647,7 @@ jobs:
           if sum(sizes[path] for path in primary) <= remaining:
               # A large scratch log alone must not truncate a report that fits.
               copy_sources(primary, remaining)
+              fill_remaining(early)
               copy_sources(secondary, remaining)
           else:
               # Reserve digest space only when the important reports cannot all fit. The
@@ -692,6 +693,7 @@ jobs:
                           entries.append(f"failed-tests.jsonl\terror={error}")
                           print(f"warning: failed to create failure digest: {error}")
 
+              fill_remaining(early)
               # Spend any unused reservation fairly on incomplete reports and scratch.
               needs = {
                   path: sizes[path] - records[path].stored

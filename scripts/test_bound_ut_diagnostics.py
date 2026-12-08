@@ -311,6 +311,7 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
             {
                 "ut-report/top.txt": summary,
                 "ut-report/ut-report.json": b"x" * 50000,
+                "scratch/run-UT.log": b"x" * 10000,
             },
             prelude=UNREADABLE_REPORT,
         )
