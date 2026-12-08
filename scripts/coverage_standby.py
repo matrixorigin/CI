@@ -345,7 +345,7 @@ def reject_stopped_selector(t, selector):
                          f"selector {reason} before worker admission; no PR code executed")
 
 
-def selector_active(t, *, reject_stopped=False, allow_pre_wait=False):
+def selector_active(t, *, reject_stopped=False):
     """Confirm this group's selector is still running in the parent attempt."""
     selector = selector_job(t)
     if reject_stopped:
@@ -353,23 +353,13 @@ def selector_active(t, *, reject_stopped=False, allow_pre_wait=False):
     if selector is None:
         return False
     steps = selector["steps"]
-    reserves = [step for step in steps if step["name"] == RESERVE_STEP]
     grants = [step for step in steps if step["name"] == GRANT_STEP]
     waits = [step for step in steps if step["name"] == WAIT_STEP]
-    phase_active = (len(waits) == len(grants) == 1 and waits[0].get("conclusion") != "skipped"
-                    and grants[0].get("conclusion") in (None, "success"))
-    if allow_pre_wait and not phase_active:
-        # Future steps may be partially indexed. An already-started control
-        # step proves liveness unless a visible later step rules it out.
-        phase_active = (len(reserves) <= 1 and len(grants) <= 1 and len(waits) <= 1
-                        and (not waits or waits[0].get("conclusion") != "skipped")
-                        and (not grants or grants[0].get("conclusion") in (None, "success"))
-                        and any((step.get("status"), step.get("conclusion"))
-                                in (("in_progress", None), ("completed", "success"))
-                                for step in reserves + grants + waits))
     return (selector["status"] == "in_progress"
             and selector["conclusion"] is None
-            and phase_active
+            and len(waits) == len(grants) == 1
+            and waits[0].get("conclusion") != "skipped"
+            and grants[0].get("conclusion") in (None, "success")
             and all("conclusion" in step
                     and step["conclusion"] in (None, "success", "skipped", "neutral")
                     for step in steps)
@@ -593,11 +583,10 @@ def parent_meta(t, require_selector=False, *, deadline=None, verify_pr=None):
         return _parent_meta(t, require_selector, verify_pr)
 
 
-def active_selector_parent(t, *, allow_pre_wait=False, verify_pr=None):
+def active_selector_parent(t, *, verify_pr=None):
     """Recheck the selector, optional PR authorization, and parent together."""
     window = ADMISSION_WINDOW.get()
-    active = selector_active(t, reject_stopped=window is not None and window.ticket == t,
-                             allow_pre_wait=allow_pre_wait)
+    active = selector_active(t, reject_stopped=window is not None and window.ticket == t)
     if verify_pr is not None:
         verify_pr()
     if not active:
@@ -641,8 +630,7 @@ def _parent_meta(t, require_selector, verify_pr):
             # GitHub can report a queued run while one of its jobs is executing.
             # The selector stays active until its worker finishes, so it proves
             # that this group is still live without trusting another group's job.
-            active = required_admission_read(active_selector_parent, t, allow_pre_wait=not require_selector,
-                                             verify_pr=verify_pr)
+            active = required_admission_read(active_selector_parent, t, verify_pr=verify_pr)
             if active is not None:
                 return active
             if worker and not require_selector:

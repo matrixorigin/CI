@@ -246,7 +246,7 @@ class ParentAdmission(IsolatedActionsTestCase):
                 self.assertLessEqual(len(reads), 8 + budget // s.GRANT_SELECTOR_POLL_SECONDS)
                 self.assertLessEqual(pr_reads[0], len(reads) + 1)
 
-    def test_worker_recognizes_reservation_with_partially_indexed_future_steps(self):
+    def test_worker_waits_on_partial_selector_metadata_but_rejects_definite_stop(self):
         reserve = dict(name=s.RESERVE_STEP, status='in_progress', conclusion=None)
         for steps, active in (([reserve, dict(name=s.GRANT_STEP, status='pending', conclusion=None)], True),
                               ([reserve, dict(name=s.WAIT_STEP, status='pending', conclusion=None)], True),
@@ -254,7 +254,7 @@ class ParentAdmission(IsolatedActionsTestCase):
                               ([reserve, dict(name=s.GRANT_STEP, status='completed', conclusion='skipped')], False),
                               ([reserve, dict(name=s.WAIT_STEP, status='completed', conclusion='skipped')], False)):
             selector = self.selector(steps=steps)
-            with self.subTest(steps=steps), patch.object(s, 'run', return_value=dict(self.p, status='queued')), \
+            with self.subTest(steps=steps), patch.object(s, 'run', return_value=dict(self.p, status='queued')) as parent, \
                  patch.object(s, 'one', return_value={'jobs': [selector]}), \
                  patch.object(s, 'PARENT_POLLS', 1), s.admission_window(ticket=self.t):
                 if active:
@@ -262,6 +262,7 @@ class ParentAdmission(IsolatedActionsTestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, 'selector is stopping'):
                         s.parent_meta(self.t)
+                parent.assert_called_once_with(self.t['parent'])
                 if active:
                     self.assertFalse(s.selector_active(self.t, reject_stopped=True))
                 else:
