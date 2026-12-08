@@ -446,13 +446,14 @@ jobs:
           def failed_test_digest(sources, max_bytes):
               marker = json.dumps({
                   "Action": "output",
-                  "Output": "Failure digest truncated or source incomplete; see manifest and retained raw reports.\n",
+                  "Output": "Failure digest truncated or source incomplete; unresolved context does not imply failure; see manifest and retained raw reports.\n",
               }, separators=(",", ":")).encode() + b"\n"
               if max_bytes <= len(marker) + 128:
                   return None, 0, False
 
               failed = set()
               unfinished = {}
+              unframed = {}
               snapshots = {}
               omitted = any(
                   source in uncertain_race_reports
@@ -475,7 +476,8 @@ jobs:
                       elif action in ("pass", "skip", "fail", "build-fail") and self.running:
                           self.running -= 1
 
-              # Discover explicit failures and tests still active at a package failure.
+              # Discover explicit failures and tests still active at a package failure
+              # or at the end of a report snapshot.
               # Completed tests release their tracking immediately, so memory depends on
               # concurrent activity rather than the number of tests in the report.
               for source, selected in sources:
@@ -500,7 +502,10 @@ jobs:
                           state = group.get(test) if group else None
                           if state is None and action in ("run", "output"):
                               cost = 128 + len(package) + len(test)
-                              if active_bytes + cost > active_limit:
+                              # Reserve tracking space for observed runs when a source
+                              # contains many outputs without matching run events.
+                              ceiling = active_limit if action == "run" else active_limit // 2
+                              if active_bytes + cost > ceiling:
                                   omitted = uncertain = True
                               else:
                                   if group is None:
@@ -527,11 +532,10 @@ jobs:
                           active_bytes -= sum(128 + len(package) + len(name) for name in group)
                           for name in group:
                               context = (package, name)
-                              if context not in unfinished:
-                                  if len(unfinished) >= max_keys:
-                                      omitted = True
-                                      break
-                                  unfinished[context] = None
+                              if context not in unfinished and len(unfinished) >= max_keys:
+                                  omitted = True
+                                  break
+                              unfinished[context] = None
                   if observed.get("fingerprint") != selected:
                       omitted = True
                   try:
@@ -540,30 +544,44 @@ jobs:
                       unchanged = False
                   if not unchanged:
                       omitted = uncertain = True
+                  for package, group in active.items():
+                      for test, state in group.items():
+                          context = (package, test)
+                          if not state.running and not state.unframed:
+                              continue
+                          omitted = True
+                          candidates = unfinished if state.running else unframed
+                          if context not in candidates and len(candidates) < max_keys:
+                              candidates[context] = None
                   snapshots[source] = (observed.get("size", selected[2]), observed.get("fingerprint"), uncertain)
 
-              if not failed:
+              if not failed and not unfinished and not unframed:
                   return None, 0, omitted
 
               # Explicit failures take precedence. Split package context only when each
               # selected context can have a useful share of the bounded digest.
               extra = max(0, (max_bytes - len(marker)) // 512 - len(failed))
-              for context in unfinished:
-                  if context in failed:
-                      continue
-                  if not extra or len(failed) >= max_keys:
-                      omitted = True
-                      break
-                  failed.add(context)
-                  extra -= 1
+              candidate_groups = (unfinished,) if failed else (unfinished, unframed)
+              for candidates in candidate_groups:
+                  for context in candidates:
+                      if context in failed:
+                          continue
+                      if not extra or len(failed) >= max_keys:
+                          omitted = True
+                          break
+                      failed.add(context)
+                      extra -= 1
 
+              if not failed:
+                  return None, 0, True
               quota = (max_bytes - len(marker)) // len(failed)
 
               class EventWindow:
                   def __init__(self):
                       self.head = deque()
                       self.tail = deque()
-                      self.header = None
+                      self.headers = deque()
+                      self.header_bytes = 0
                       self.head_bytes = 0
                       self.size = 0
                       self.truncated = False
@@ -572,19 +590,24 @@ jobs:
                       if len(line) > quota:
                           self.truncated = True
                           return
-                      pin_header = runtime_header and self.header is None and len(line) <= quota // 2
+                      pin_header = runtime_header and len(line) <= quota // 2
+                      while pin_header and self.header_bytes + len(line) > quota // 2:
+                          _, removed, _ = self.headers.popleft()
+                          self.header_bytes -= len(removed)
+                          self.size -= len(removed)
+                          self.truncated = True
                       if (not pin_header and self.head_bytes + len(line) <= quota // 4
                               and self.size + len(line) <= quota):
-                          self.head.append((sequence, line))
+                          self.head.append((sequence, line, False))
                           self.head_bytes += len(line)
                           self.size += len(line)
                           return
                       while self.size + len(line) > quota and self.tail:
-                          _, removed = self.tail.popleft()
+                          _, removed, _ = self.tail.popleft()
                           self.size -= len(removed)
                           self.truncated = True
                       while self.size + len(line) > quota and self.head:
-                          _, removed = self.head.pop()
+                          _, removed, _ = self.head.pop()
                           self.size -= len(removed)
                           self.head_bytes -= len(removed)
                           self.truncated = True
@@ -592,18 +615,19 @@ jobs:
                           self.truncated = True
                           return
                       if pin_header:
-                          self.header = (sequence, line)
+                          self.headers.append((sequence, line, True))
+                          self.header_bytes += len(line)
                       else:
-                          self.tail.append((sequence, line))
+                          self.tail.append((sequence, line, False))
                       self.size += len(line)
 
                   def entries(self):
-                      return merge(self.head, self.tail, (self.header,) if self.header else ())
+                      return merge(self.head, self.tail, self.headers)
 
                   def transfer_to(self, destination):
                       destination.truncated |= self.truncated
-                      for sequence, line in self.entries():
-                          destination.add(sequence, line, self.header is not None and sequence == self.header[0])
+                      for sequence, line, runtime_header in self.entries():
+                          destination.add(sequence, line, runtime_header)
 
               class Pending(Activity):
                   def __init__(self):
@@ -665,6 +689,19 @@ jobs:
                                   if test_key[0] == key[0] and test_key[1]:
                                       test_state = pending[test_key]
                                       flush(test_key, retain=bool(test_state.running or test_state.unframed))
+                  for key, state in list(pending.items()):
+                      if not key[1] or not state.window.size:
+                          continue
+                      if not state.running and not state.unframed:
+                          continue
+                      sequence += 1
+                      note = json.dumps({
+                          "Action": "output",
+                          "Output": f"Unfinished or unresolved test context from {source.relative_to(root)}: "
+                                    f"{key[0]} {key[1]} (terminal outcome unconfirmed in this snapshot).\n",
+                      }, separators=(",", ":")).encode() + b"\n"
+                      state.window.add(sequence, note)
+                      flush(key)
                   if uncertain:
                       for key in list(pending):
                           flush(key)
@@ -673,7 +710,7 @@ jobs:
               try:
                   with tempfile.NamedTemporaryFile(dir=stage.parent, prefix="ut-failures-", delete=False) as output:
                       temporary = Path(output.name)
-                      for _, line in merge(*(window.entries() for window in results.values())):
+                      for _, line, _ in merge(*(window.entries() for window in results.values())):
                           output.write(line)
                       omitted |= any(window.truncated for window in results.values())
                       if omitted:

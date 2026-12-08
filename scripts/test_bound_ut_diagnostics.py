@@ -301,14 +301,48 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
 
     def test_missing_digest_reclaims_reserved_space_for_the_raw_report(self):
         payload_budget = 80000 - 65536
-        filler = event("output", "TestRunning", "x" * 140)
-        marker = event("output", "TestRunning", "BEFORE_CANCELLATION")
+        filler = event("output", output="x" * 140)
+        marker = event("output", output="BEFORE_CANCELLATION")
         prefix = filler * ((payload_budget * 7 // 16) // len(filler))
         report = prefix + marker + filler * 200
         stage, _ = self.collect({"ut-report/ut-report.json": report})
         self.assertFalse((stage / "failed-tests.jsonl").exists())
         self.assertIn(marker, (stage / "ut-report/ut-report.json").read_bytes())
         self.assertIn("unused_bytes=0", (stage / "manifest.txt").read_text())
+
+    def test_cancelled_run_without_failure_keeps_unfinished_test_context(self):
+        filler = event("output", output="x" * 140, package="other/pkg")
+        context = event("output", "TestRunning", "CONTEXT_BEFORE_CANCELLATION")
+        for observed_run in (True, False):
+            with self.subTest(observed_run=observed_run):
+                run = event("run", "TestRunning") if observed_run else b""
+                report = filler * 100 + run + context + filler * 100
+                stage, _ = self.collect({"ut-report/ut-report.json": report})
+
+                self.assertNotIn(context, (stage / "ut-report/ut-report.json").read_bytes())
+                digest = (stage / "failed-tests.jsonl").read_bytes()
+                self.assertIn(context, digest)
+                self.assertIn(b"ut-report/ut-report.json", digest)
+                self.assertIn(b"terminal outcome unconfirmed", digest)
+                self.assertIn(b"source incomplete", digest)
+                self.assertFalse(any(json.loads(line).get("Action") == "fail" for line in digest.splitlines()))
+
+    def test_completed_test_does_not_produce_unfinished_context(self):
+        filler = event("output", output="x" * 140, package="other/pkg")
+        report = (filler * 100 + event("run", "TestCompleted")
+                  + event("output", "TestCompleted", "SUCCESS_CONTEXT")
+                  + event("pass", "TestCompleted") + filler * 100)
+        stage, _ = self.collect({"ut-report/ut-report.json": report})
+        self.assertFalse((stage / "failed-tests.jsonl").exists())
+
+    def test_active_test_is_not_starved_by_unframed_output(self):
+        filler = event("output", output="x" * 140, package="other/pkg")
+        unframed = b"".join(event("output", f"TestUnknown{n}", "output") for n in range(1000))
+        active = event("output", "TestActive", "ACTIVE_CONTEXT_AFTER_UNFRAMED")
+        report = filler * 100 + unframed + event("run", "TestActive") + active + filler * 100
+        stage, _ = self.collect({"ut-report/ut-report.json": report})
+        self.assertNotIn(active, (stage / "ut-report/ut-report.json").read_bytes())
+        self.assertIn(active, (stage / "failed-tests.jsonl").read_bytes())
 
     def test_timeout_after_prior_output_survives_a_large_stack(self):
         other = event("output", "TestOther", "x" * 700, package="other/pkg")
@@ -342,6 +376,38 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
                 stage, _ = self.collect({"ut-report/ut-report.json": report})
                 self.assertNotIn(header, (stage / "ut-report/ut-report.json").read_bytes())
                 self.assertIn(header, (stage / "failed-tests.jsonl").read_bytes())
+
+    def test_repeated_failures_keep_each_runtime_header_when_they_fit(self):
+        filler = event("output", "Other", "x" * 140, package="other/pkg")
+        run = event("run", "TestRepeated")
+        progress = event("output", "TestRepeated", "progress " + "p" * 140)
+        stack = event("output", "TestRepeated", "stack s")
+        first = event("output", "TestRepeated", "panic: first invocation")
+        second = event("output", "TestRepeated", "panic: test timed out")
+        report = (filler * 100 + run + progress * 100 + first
+                  + event("fail") + run + progress * 100 + second + stack * 1000
+                  + event("fail") + filler * 100)
+        stage, _ = self.collect({"ut-report/ut-report.json": report})
+        raw = (stage / "ut-report/ut-report.json").read_bytes()
+        self.assertNotIn(first, raw)
+        self.assertNotIn(second, raw)
+        digest = (stage / "failed-tests.jsonl").read_bytes()
+        self.assertIn(first, digest)
+        self.assertIn(second, digest)
+        self.assertEqual(sum(json.loads(line).get("Action") == "fail" for line in digest.splitlines()), 2)
+
+    def test_many_runtime_headers_are_bounded_and_keep_recent_evidence(self):
+        filler = event("output", "Other", "x" * 140, package="other/pkg")
+        report = filler * 100 + b"".join(
+            event("run", "TestRepeated")
+            + event("output", "TestRepeated", f"panic: invocation {n}")
+            + event("fail", "TestRepeated")
+            for n in range(100)
+        ) + filler * 100
+        stage, _ = self.collect({"ut-report/ut-report.json": report})
+        digest = (stage / "failed-tests.jsonl").read_bytes()
+        self.assertIn(event("output", "TestRepeated", "panic: invocation 99"), digest)
+        self.assertIn(b"Failure digest truncated", digest)
 
     def test_passed_tests_do_not_displace_package_timeout_evidence(self):
         other = event("output", "TestOther", "x" * 140, package="other/pkg")
@@ -753,6 +819,25 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
         self.assertIn(b"source incomplete", digest)
         self.assertIn("source_live=true", (stage / "manifest.txt").read_text())
 
+    def test_live_source_keeps_unfinished_context_for_failure_in_another_source(self):
+        filler = event("output", "Other", "x" * 140, package="other/pkg")
+        context = event("output", "TestFailure", "LIVE_BEFORE_FAILURE")
+        directory = "ut-report/live-prebuilt-20261208120000"
+        live = f"{directory}/live.00.jsonl"
+        for observed_run in (True, False):
+            with self.subTest(observed_run=observed_run):
+                run = event("run", "TestFailure") if observed_run else b""
+                stage, _ = self.collect({
+                    live: filler * 100 + run + context + filler * 100,
+                    "ut-report/ut-report.json": filler * 100 + event("fail", "TestFailure") + filler * 100,
+                })
+                self.assertNotIn(context, (stage / live).read_bytes())
+                digest = (stage / "failed-tests.jsonl").read_bytes()
+                self.assertIn(context, digest)
+                self.assertIn(live.encode(), digest)
+                self.assertIn(b"terminal outcome unconfirmed", digest)
+                self.assertEqual(sum(json.loads(line).get("Action") == "fail" for line in digest.splitlines()), 1)
+
     def test_same_size_replacement_before_first_scan_is_marked_incomplete(self):
         filler = event("output", "Other", "x" * 140, package="other/pkg")
         report = filler * 100 + event("output", "TestFailure", "OLD_FAILURE")
@@ -1077,7 +1162,7 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
                     {"ut-report/ut-report.json": report + failure}, prelude, "expansion-started"
                 )
                 self.assertIn(b"TAIL_EVIDENCE", (stage / "ut-report/ut-report.json").read_bytes())
-                self.assertEqual((stage / "failed-tests.jsonl").exists(), bool(failure))
+                self.assertTrue((stage / "failed-tests.jsonl").exists())
                 self.assertIn("collection_complete=false", (stage / "manifest.txt").read_text())
 
     def test_interrupted_shrink_keeps_the_original_staged_report(self):
