@@ -2971,6 +2971,20 @@ class QueueRecovery(IsolatedActionsTestCase):
                                               job_state=lambda child, t: partial if 179 <= t < 192 else {}, winner=51),
                                  [("dispatch", 51, self.primary)])
 
+    def test_live_runner_metadata_replayed_as_queued_never_withdraws(self):
+        # Runner identity is from isolated job 147604594353. GitHub reported
+        # that job completed; queued here is intentionally injected, not a
+        # claim that the transient state was observed in production.
+        pool = 'cs-ruh-nc-n0-pr-v1'
+        runner = 'cs-ruh-nc-n0-pr-v1-jp6k2-runner-bl4mg'
+        def metadata(child, elapsed):
+            if child == 51 and 179 <= elapsed < 192:
+                return {'status': 'queued', 'runner_id': 14693, 'runner_name': runner}
+            return {}
+        self.assertEqual(self.run_case(pool, offers=[[('cs-jed-nc-n1-pr-v1', 1)]],
+                                       assignments=[(51, 192)], job_state=metadata, winner=51),
+                         [('dispatch', 51, pool)])
+
     def test_assignment_during_github_cooldown_uses_the_existing_reservation(self):
         for start in (0, s.POOL_WAIT_SECONDS - 15):
             for cooldown in (119, 120, 300):

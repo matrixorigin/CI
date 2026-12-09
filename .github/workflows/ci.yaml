@@ -19,6 +19,16 @@ on:
         required: false
         type: boolean
         default: false
+      cs_race_runner:
+        description: "Isolated prototype: exact node-pinned CS Race runner pool"
+        required: false
+        type: string
+        default: ''
+      ut_startup_probe:
+        description: "Isolated test-branch-only runner startup probe; never runs UT"
+        required: false
+        type: boolean
+        default: false
     secrets:
       TOKEN_ACTION:
         description: "Token for checkout (e.g. pull from fork/private)"
@@ -56,6 +66,9 @@ on:
 
 jobs:
   ut-linux-x86-shard:
+    if: >-
+      ${{ !inputs.ut_startup_probe || github.repository != 'matrixorigin/matrixone' ||
+          github.ref != 'refs/heads/weilu-runner-test' || github.actor != 'Ariznawlll' }}
     strategy:
       fail-fast: false
       # Bound runner fan-out even if the shard list evolves later.
@@ -63,14 +76,26 @@ jobs:
       matrix:
         ut_shard: ${{ fromJSON(inputs.ut_sharded && '["light","issues","embedded","heavy-plan"]' || '["all"]') }}
     environment: ci
-    runs-on: ${{ vars.UT_RUNNER_LABEL || 'ubuntu-22.04' }}
+    runs-on: ${{ inputs.cs_race_runner || vars.UT_RUNNER_LABEL || 'ubuntu-22.04' }}
     # Preserve the existing check and execution path for every caller that has
     # not opted into sharding. In sharded mode only the summary job below owns
     # the established required-check name.
     name: ${{ inputs.ut_sharded && format('UT Test shard {0} on Ubuntu/x86', matrix.ut_shard) || 'UT Test on Ubuntu/x86' }}
     steps:
       - name: Pre Clean Some Unneeded Images
+        env:
+          CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
         run: |
+          if [[ -n "$CS_RACE_RUNNER" ]]; then
+            [[ "$CS_RACE_RUNNER" =~ ^cs-(jed|mty|mnl2|ruh)-nc-n0-v1$ ]] || exit 1
+            [[ "$RUNNER_NAME" == "$CS_RACE_RUNNER"-*-runner-* ]] || exit 1
+          fi
+          # Never prune host Docker state or rewrite /tmp on a CS runner.
+          # The legacy cleanup path remains unchanged for non-CS runners.
+          if [[ "$RUNNER_NAME" == cs-*-runner-* ]]; then
+            echo 'CS runner: skipping host Docker and workspace cleanup'
+            exit 0
+          fi
           echo "===== disk before clean ====="
           sudo df -h /
           sudo df -h /mnt || true
@@ -523,7 +548,10 @@ jobs:
   # default single-runner mode: its real UT job already owns the required name,
   # so merging this workflow has no extra runner cost for existing callers.
   ut-linux-x86:
-    if: ${{ always() && inputs.ut_sharded }}
+    if: >-
+      ${{ always() && inputs.ut_sharded &&
+          (!inputs.ut_startup_probe || github.repository != 'matrixorigin/matrixone' ||
+           github.ref != 'refs/heads/weilu-runner-test' || github.actor != 'Ariznawlll') }}
     needs: ut-linux-x86-shard
     runs-on: ubuntu-22.04
     name: ${{ inputs.ut_sharded && 'UT Test on Ubuntu/x86' || 'UT shard summary (disabled)' }}
@@ -537,7 +565,27 @@ jobs:
             exit 1
           fi
           echo "Every UT shard succeeded"
+  ut-cs-startup-probe:
+    if: >-
+      ${{ inputs.ut_startup_probe && github.repository == 'matrixorigin/matrixone' &&
+          github.ref == 'refs/heads/weilu-runner-test' && github.actor == 'Ariznawlll' }}
+    runs-on: ${{ inputs.cs_race_runner }}
+    timeout-minutes: 4
+    steps:
+      - name: Verify exact CS Race runner without running UT
+        env:
+          CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
+        run: |
+          set -euo pipefail
+          [[ "$CS_RACE_RUNNER" =~ ^cs-(jed|mty|mnl2|ruh)-nc-n0-v1$ ]]
+          [[ "$RUNNER_NAME" == "$CS_RACE_RUNNER"-*-runner-* ]]
+          echo "CS_RACE_ENTRY startup runner=$RUNNER_NAME"
+          sleep 20
+          echo 'CS_RACE_ENTRY completed no_ut=true'
   sca:
+    if: >-
+      ${{ !inputs.ut_startup_probe || github.repository != 'matrixorigin/matrixone' ||
+          github.ref != 'refs/heads/weilu-runner-test' || github.actor != 'Ariznawlll' }}
     environment: ci
     # SCA is CPU-bound but does not run the database or BVT; validate it on
     # the smaller standard ARM runner. A repository variable remains an
