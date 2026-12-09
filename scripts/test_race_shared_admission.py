@@ -4,6 +4,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 from race_shared_admission import SharedAdmission
+from race_cas_state import UnsafeState
 from test_race_admission import snapshot
 from test_race_cas_state import MemoryCAS
 
@@ -29,10 +30,47 @@ class SharedAdmissionTests(unittest.TestCase):
         self.assertEqual(first, admission.acquire('acquire', 'race', snapshot(), now=100, coverage_reserve=0))
         claim = first['claim']
         self.assertTrue(admission.attach_worker('attach', claim, 'worker-1'))
-        self.assertEqual(admission.expire('expire', now=400), [[claim, 'worker-1']])
+        self.assertEqual(admission.expire('expire', now=401), [[claim, 'worker-1']])
         self.assertFalse(admission.release('unsafe-release', claim, proof='definitely_not_dispatched'))
         self.assertEqual(admission.acquire('other', 'race', snapshot(), now=100, coverage_reserve=0)['action'], 'wait')
         self.assertTrue(admission.release('confirmed-release', claim, proof='verified_terminal', worker='worker-1'))
+
+    def test_rejected_request_can_retry_after_capacity_is_released(self):
+        backend = MemoryCAS()
+        admission = SharedAdmission(backend)
+        first = admission.acquire('pr-1', 'race', snapshot(), now=100, coverage_reserve=0)
+        self.assertEqual(admission.acquire('pr-2', 'race', snapshot(), now=100, coverage_reserve=0)['action'], 'wait')
+        self.assertTrue(admission.release('release-pr-1', first['claim'], proof='definitely_not_dispatched'))
+        self.assertEqual(admission.acquire('pr-2', 'race', snapshot(), now=100, coverage_reserve=0)['action'], 'dispatch')
+
+    def test_same_operation_id_cannot_be_reused_for_another_kind(self):
+        admission = SharedAdmission(MemoryCAS())
+        admission.acquire('pr-1', 'race', snapshot(), now=100, coverage_reserve=0)
+        with self.assertRaises(UnsafeState):
+            admission.acquire('pr-1', 'coverage', snapshot(), now=100, coverage_reserve=0)
+
+    def test_bundle_is_all_or_nothing(self):
+        backend = MemoryCAS()
+        result = SharedAdmission(backend).acquire_bundle('pr-1', snapshot(), now=100, coverage_reserve=0)
+        self.assertEqual(result['action'], 'wait')
+        self.assertIsNone(backend.data)
+
+    def test_three_prs_book_nine_distinct_claims_concurrently(self):
+        backend = MemoryCAS()
+        data = snapshot()
+        for node in data['nodes']:
+            node.update(cpu_m=42000, memory_gib=84, pods=8, race_pool_free=2,
+                        coverage_pool_free=6, coverage_disk_slots=6, race_disk_free_gib=180)
+        gate = threading.Barrier(3)
+        def reserve(pr):
+            gate.wait()
+            return SharedAdmission(backend).acquire_bundle('pr-' + str(pr), data, now=100, coverage_reserve=2)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(reserve, range(3)))
+        self.assertTrue(all(r['action'] == 'dispatch' for r in results))
+        claims = [item['claim'] for result in results for item in result['plan']]
+        self.assertEqual(len(set(claims)), 9)
+        self.assertEqual(len(json.loads(backend.data)['claims']), 9)
 
 
 if __name__ == '__main__':

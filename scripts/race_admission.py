@@ -8,6 +8,7 @@ it cannot coordinate Actions runners on different hosts.
 """
 
 import math
+import re
 import sqlite3
 import time
 import uuid
@@ -50,7 +51,7 @@ class Admission:
                 if not isinstance(node, dict) or node.get("verified") is not True:
                     continue
                 site, name = node.get("site"), node.get("node")
-                if site not in ("jed", "mty", "mnl2", "ruh") or name != "mo-standard-0":
+                if site not in ("jed", "mty", "mnl2", "ruh") or not isinstance(name, str) or not re.fullmatch(r"mo-standard-[012]", name):
                     continue
                 fields = ("cpu_m", "memory_gib", "pods", "race_pool_free", "coverage_pool_free",
                           "coverage_disk_slots", "race_disk_free_gib", "coverage_cpu_m", "coverage_memory_gib")
@@ -67,9 +68,10 @@ class Admission:
                                            pods, node["coverage_pool_free"] - cov,
                                            node["coverage_disk_slots"] - cov)))
                 rows.append(dict(node=node, cpu=cpu, mem=mem, pods=pods, race=race, cov=cov, slots=cov_slots))
-            # Require exactly one verified row per site; duplicate or missing rows
-            # make whole-site Coverage preservation impossible to estimate.
-            if len(rows) != 4 or len({r["node"]["site"] for r in rows}) != 4:
+            # Every site needs a verified node, and duplicate node identities
+            # must never be counted twice toward available capacity.
+            identities = [(r['node']['site'], r['node']['node']) for r in rows]
+            if len({site for site, _ in identities}) != 4 or len(set(identities)) != len(identities):
                 db.rollback()
                 return {"action": "wait", "reason": "incomplete_nodes"}
             total = sum(r["slots"] for r in rows)
@@ -81,7 +83,7 @@ class Admission:
                         continue
                     after = total - 1
                 else:
-                    if (row["cpu"] < 7000 or row["mem"] < 14 or row["pods"] < 1
+                    if (node['node'] != 'mo-standard-0' or row["cpu"] < 7000 or row["mem"] < 14 or row["pods"] < 1
                             or node["race_pool_free"] - row["race"] < 1
                             or node["race_disk_free_gib"] - row["race"] * 60 < 60):
                         continue
@@ -97,7 +99,8 @@ class Admission:
                 db.rollback()
                 return {"action": "wait", "reason": "no_capacity"}
             _, _, site, node = max(choices, key=lambda x: (x[0], x[1], x[2]))
-            pool = f"cs-{site}-nc-n0{'-pr' if kind == 'coverage' else ''}-v1"
+            node_id = node['node'][-1]
+            pool = f"cs-{site}-nc-n{node_id}{'-pr' if kind == 'coverage' else ''}-v1"
             claim_id = uuid.uuid4().hex
             db.execute("INSERT INTO claims VALUES (?, ?, ?, ?, ?, NULL, 'reserved', ?)",
                        (claim_id, kind, pool, site, node["node"], now + TTL_SECONDS))

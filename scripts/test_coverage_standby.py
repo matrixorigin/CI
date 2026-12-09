@@ -2062,6 +2062,15 @@ finally:
                             s.revoke()
                         api.assert_not_called()
 
+    def test_safe_mode_never_cancels_ungranted_worker_on_revoke(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'reservation.json').write_text(json.dumps(self.grant))
+            with patch.dict(os.environ, {**self.selector_env, 'RUNNER_TEMP': tmp,
+                                         'COVERAGE_NO_PREGRANT_CANCEL': 'true'}), \
+                 patch.object(s, 'api') as api:
+                s.revoke()
+                api.assert_not_called()
+
     def test_admitted_worker_is_cancelled_when_selector_fails(self):
         proof = dict(allowed='true', verified_membership_http_status=204, pr_number='32922',
                      author='dev', head_repository=self.src, head_sha=self.sha)
@@ -2984,6 +2993,13 @@ class QueueRecovery(IsolatedActionsTestCase):
         self.assertEqual(self.run_case(pool, offers=[[('cs-jed-nc-n1-pr-v1', 1)]],
                                        assignments=[(51, 192)], job_state=metadata, winner=51),
                          [('dispatch', 51, pool)])
+
+    def test_safe_mode_never_withdraws_a_queued_ungranted_worker(self):
+        with patch.dict(os.environ, {'COVERAGE_NO_PREGRANT_CANCEL': 'true'}):
+            events = self.run_case(self.primary, offers=[[(self.alternate, 1)]],
+                                   assignments=[(51, 240)], winner=51)
+        self.assertEqual(events[0], ('dispatch', 51, self.primary))
+        self.assertFalse(any(event[0] in ('cancel', 'terminal') for event in events))
 
     def test_assignment_during_github_cooldown_uses_the_existing_reservation(self):
         for start in (0, s.POOL_WAIT_SECONDS - 15):

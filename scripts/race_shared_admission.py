@@ -6,6 +6,7 @@ idempotency receipts are updated together; automatic claim expiry is forbidden.
 import os
 import sqlite3
 import tempfile
+import time
 
 from race_admission import Admission
 from race_cas_state import UnsafeState, transact
@@ -15,7 +16,7 @@ class SharedAdmission:
     def __init__(self, backend):
         self.backend = backend
 
-    def _apply(self, operation_id, operation):
+    def _apply(self, operation_id, operation, *, intent):
         def mutate(state):
             # Local SQLite is used only as a deterministic scratch engine;
             # S3 CAS, not this file, is the cross-host serialization point.
@@ -31,17 +32,38 @@ class SharedAdmission:
                     state['claims'] = [list(row) for row in db.execute(
                         'SELECT id,kind,pool,site,node,worker,state,deadline FROM claims ORDER BY id')]
                 return result
-        return transact(self.backend, operation_id, mutate)
+        return transact(self.backend, operation_id, mutate, intent=intent)
 
     def acquire(self, operation_id, kind, snapshot, *, now, coverage_reserve=2):
-        return self._apply(operation_id, lambda a: a.acquire(kind, snapshot, now=now,
-                                                              coverage_reserve=coverage_reserve))
+        started = time.monotonic()
+        intent = {'action': 'acquire', 'kind': kind, 'snapshot': snapshot, 'now': now, 'reserve': coverage_reserve}
+        return self._apply(operation_id, lambda a: a.acquire(kind, snapshot, now=now + time.monotonic() - started,
+                                                              coverage_reserve=coverage_reserve), intent=intent)
+
+    def acquire_bundle(self, operation_id, snapshot, *, now, coverage_reserve=2):
+        started = time.monotonic()
+        intent = {'action': 'bundle', 'snapshot': snapshot, 'now': now, 'reserve': coverage_reserve}
+        def allocate(admission):
+            selected = []
+            for kind in ('coverage', 'coverage', 'race'):
+                result = admission.acquire(kind, snapshot, now=now + time.monotonic() - started,
+                                           coverage_reserve=coverage_reserve)
+                if result['action'] != 'dispatch':
+                    # All mutations are on a private scratch DB; a wait result
+                    # does not commit any of these partial claims to S3.
+                    return {'action': 'wait', 'reason': result['reason']}
+                selected.append({'kind': kind, 'pool': result['pool'], 'claim': result['claim']})
+            return {'action': 'dispatch', 'plan': selected}
+        return self._apply(operation_id, allocate, intent=intent)
 
     def attach_worker(self, operation_id, claim_id, worker):
-        return self._apply(operation_id, lambda a: a.attach_worker(claim_id, worker))
+        return self._apply(operation_id, lambda a: a.attach_worker(claim_id, worker),
+                           intent={'action': 'attach', 'claim': claim_id, 'worker': worker})
 
     def expire(self, operation_id, *, now):
-        return self._apply(operation_id, lambda a: [list(row) for row in a.expire(now=now)])
+        return self._apply(operation_id, lambda a: [list(row) for row in a.expire(now=now)],
+                           intent={'action': 'expire', 'now': now})
 
     def release(self, operation_id, claim_id, *, proof, worker=None):
-        return self._apply(operation_id, lambda a: a.release(claim_id, proof=proof, worker=worker))
+        return self._apply(operation_id, lambda a: a.release(claim_id, proof=proof, worker=worker),
+                           intent={'action': 'release', 'claim': claim_id, 'proof': proof, 'worker': worker})

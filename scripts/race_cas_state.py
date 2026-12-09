@@ -6,6 +6,7 @@ write conflict raises Conflict; uncertain outcomes raise OutcomeUnknown.
 This module performs no dispatch or network I/O by itself.
 """
 import copy
+import hashlib
 import json
 import uuid
 
@@ -39,7 +40,7 @@ def _decode(data):
     return result
 
 
-def transact(backend, operation_id, operation, *, attempts=12):
+def transact(backend, operation_id, operation, *, intent=None, attempts=12):
     """Apply a side-effect-free operation once, even after an unknown result.
 
     All clients must use the same operation ID when retrying an uncertain
@@ -49,6 +50,11 @@ def transact(backend, operation_id, operation, *, attempts=12):
     """
     if not isinstance(operation_id, str) or not operation_id or len(operation_id) > 200:
         raise ValueError("invalid operation id")
+    try:
+        fingerprint = hashlib.sha256(json.dumps(intent, sort_keys=True, separators=(',', ':'),
+                                                allow_nan=False).encode()).hexdigest()
+    except (TypeError, ValueError) as error:
+        raise ValueError('invalid operation intent') from error
     uncertain = False
     for _ in range(attempts):
         try:
@@ -57,10 +63,17 @@ def transact(backend, operation_id, operation, *, attempts=12):
             raise OutcomeUnknown("cannot confirm shared state") from error
         state = _decode(data)
         if operation_id in state["operations"]:
-            return state["operations"][operation_id]
+            receipt = state["operations"][operation_id]
+            if not isinstance(receipt, dict) or receipt.get('fingerprint') != fingerprint or 'result' not in receipt:
+                raise UnsafeState('operation id reused with different intent')
+            return receipt['result']
         updated = copy.deepcopy(state)
         result = operation(updated)
-        updated["operations"][operation_id] = result
+        # A rejected admission is not a durable reservation: the exact same
+        # request must be able to retry once capacity is released.
+        if isinstance(result, dict) and result.get('action') == 'wait':
+            return result
+        updated["operations"][operation_id] = {'fingerprint': fingerprint, 'result': result}
         # A unique nonce prevents an old ETag becoming valid again after ABA.
         updated["nonce"] = uuid.uuid4().hex
         try:
