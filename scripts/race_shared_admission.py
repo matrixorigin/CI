@@ -34,11 +34,13 @@ class SharedAdmission:
                 return result
         return transact(self.backend, operation_id, mutate, intent=intent)
 
-    def acquire(self, operation_id, kind, snapshot, *, now, coverage_reserve=2):
+    def acquire(self, operation_id, kind, snapshot, *, now, coverage_reserve=2, exclude_sites=()):
         started = time.monotonic()
-        intent = {'action': 'acquire', 'kind': kind, 'snapshot': snapshot, 'now': now, 'reserve': coverage_reserve}
+        intent = {'action': 'acquire', 'kind': kind, 'snapshot': snapshot, 'now': now, 'reserve': coverage_reserve,
+                  'exclude_sites': list(exclude_sites)}
         return self._apply(operation_id, lambda a: a.acquire(kind, snapshot, now=now + time.monotonic() - started,
-                                                              coverage_reserve=coverage_reserve), intent=intent)
+                                                              coverage_reserve=coverage_reserve,
+                                                              exclude_sites=exclude_sites), intent=intent)
 
     def acquire_bundle(self, operation_id, snapshot, *, now, coverage_reserve=2):
         started = time.monotonic()

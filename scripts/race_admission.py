@@ -32,10 +32,13 @@ class Admission:
     def _connect(self):
         return sqlite3.connect(self.path, timeout=10, isolation_level=None)
 
-    def acquire(self, kind, snapshot, *, now=None, coverage_reserve=2):
+    def acquire(self, kind, snapshot, *, now=None, coverage_reserve=2, exclude_sites=()):
         now = time.time() if now is None else now
         if kind not in ("coverage", "race"):
             raise ValueError("invalid kind")
+        if (not isinstance(exclude_sites, (tuple, list)) or
+                any(site not in ('jed', 'mty', 'mnl2', 'ruh') for site in exclude_sites)):
+            raise ValueError('invalid excluded site')
         if (not isinstance(snapshot, dict) or snapshot.get("complete") is not True
                 or not _number(now) or not _number(snapshot.get("captured_at"))
                 or not 0 <= now - snapshot["captured_at"] <= MAX_SNAPSHOT_AGE
@@ -78,6 +81,8 @@ class Admission:
             choices = []
             for row in rows:
                 node = row["node"]
+                if node['site'] in exclude_sites:
+                    continue
                 if kind == "coverage":
                     if row["slots"] < 1:
                         continue
