@@ -30,8 +30,17 @@ class ReaperTests(unittest.TestCase):
                 self.assertEqual(len(json.loads(self.backend.data)['claims']), 1)
 
     def test_exact_terminal_worker_releases_capacity(self):
-        self.assertEqual(self.check(dict(self.expected, status='completed', conclusion='cancelled'))['action'], 'released')
+        observed = dict(self.expected, status='completed', conclusion='cancelled',
+                        repository={'full_name': 'matrixorigin/matrixone', 'id': 123})
+        self.assertEqual(self.check(observed)['action'], 'released')
         self.assertEqual(json.loads(self.backend.data)['claims'], [])
+
+    def test_repository_identity_must_match_and_be_present(self):
+        for repository in ({}, {'full_name': 'another/repository'}, None):
+            with self.subTest(repository=repository):
+                result = self.check(dict(self.expected, status='completed', repository=repository))
+                self.assertEqual(result['action'], 'hold')
+                self.assertEqual(len(json.loads(self.backend.data)['claims']), 1)
 
 
 if __name__ == '__main__':

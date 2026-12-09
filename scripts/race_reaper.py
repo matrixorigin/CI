@@ -14,7 +14,16 @@ def release_terminal(backend, *, operation_id, claim, expected, observed):
         return {'action': 'hold', 'reason': 'metadata_unavailable'}
     if any(key not in expected or key not in observed for key in required):
         return {'action': 'hold', 'reason': 'metadata_incomplete'}
-    if any(observed[key] != expected[key] for key in required):
+    def repository_name(value):
+        return value.get('full_name') if isinstance(value, dict) else None
+
+    expected_repo = repository_name(expected['repository'])
+    observed_repo = repository_name(observed['repository'])
+    if not expected_repo or not observed_repo:
+        return {'action': 'hold', 'reason': 'metadata_incomplete'}
+    if expected_repo != observed_repo or any(
+        observed[key] != expected[key] for key in required if key != 'repository'
+    ):
         return {'action': 'hold', 'reason': 'identity_mismatch'}
     if observed.get('status') != 'completed':
         return {'action': 'hold', 'reason': 'worker_not_terminal'}
