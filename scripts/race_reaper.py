@@ -1,5 +1,5 @@
 """Release capacity only after the exact fenced worker is confirmed terminal."""
-from race_shared_admission import SharedAdmission
+from race_cas_state import UnsafeState, transact
 
 
 def release_terminal(backend, *, operation_id, claim, expected, observed):
@@ -27,6 +27,23 @@ def release_terminal(backend, *, operation_id, claim, expected, observed):
         return {'action': 'hold', 'reason': 'identity_mismatch'}
     if observed.get('status') != 'completed':
         return {'action': 'hold', 'reason': 'worker_not_terminal'}
-    released = SharedAdmission(backend).release(operation_id, claim, proof='verified_terminal',
-                                               worker=str(expected['id']))
-    return {'action': 'released' if released else 'hold', 'reason': 'terminal' if released else 'claim_mismatch'}
+    # Update the logical ticket and release the resource in the same CAS.
+    # Otherwise a terminal worker could leave a ticket pointing at a claim
+    # that has already disappeared, preventing any safe retry.
+    def release(state):
+        rows = [row for row in state['claims'] if isinstance(row, list) and len(row) == 8 and row[0] == claim]
+        if len(rows) != 1 or rows[0][5] != str(expected['id']):
+            return {'action': 'hold', 'reason': 'claim_mismatch'}
+        tickets = state.get('tickets', {})
+        if not isinstance(tickets, dict):
+            raise UnsafeState('invalid ticket state')
+        active = [item for item in tickets.values() if isinstance(item, dict) and item.get('claim') == claim]
+        if len(active) > 1:
+            raise UnsafeState('claim belongs to multiple tickets')
+        if active:
+            active[0]['phase'] = 'terminal'
+            active[0]['terminal_worker'] = str(expected['id'])
+        state['claims'].remove(rows[0])
+        return {'action': 'released', 'reason': 'terminal'}
+    return transact(backend, operation_id, release,
+                    intent={'action': 'release_terminal', 'claim': claim, 'expected': expected})

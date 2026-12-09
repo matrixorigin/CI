@@ -2,6 +2,7 @@ import json
 import unittest
 
 from race_reaper import release_terminal
+from race_fencing import Fence
 from race_shared_admission import SharedAdmission
 from test_race_admission import snapshot
 from test_race_cas_state import MemoryCAS
@@ -41,6 +42,26 @@ class ReaperTests(unittest.TestCase):
                 result = self.check(dict(self.expected, status='completed', repository=repository))
                 self.assertEqual(result['action'], 'hold')
                 self.assertEqual(len(json.loads(self.backend.data)['claims']), 1)
+
+    def test_terminal_transition_allows_a_new_worker_without_orphaning_ticket(self):
+        fence = Fence(self.backend)
+        fence.create('ticket', 'pr-1-race', self.claim, 'race')
+        self.assertEqual(fence.start('start', 'pr-1-race', 1, self.claim, '42')['action'], 'start')
+        self.assertEqual(self.check(dict(self.expected, status='completed'))['action'], 'released')
+        state = json.loads(self.backend.data)
+        self.assertEqual(state['tickets']['pr-1-race']['phase'], 'terminal')
+        self.assertEqual(state['claims'], [])
+        admission = SharedAdmission(self.backend)
+        new = admission.acquire('reserve-new', 'race', snapshot(), now=100, coverage_reserve=0)['claim']
+        self.assertEqual(fence.replace_terminal('retry', 'pr-1-race', 1, new)['action'], 'replaced')
+        self.assertTrue(admission.attach_worker('attach-new', new, '43'))
+        self.assertEqual(fence.start('start-new', 'pr-1-race', 2, new, '43')['action'], 'start')
+
+    def test_cannot_replace_a_nonterminal_worker(self):
+        fence = Fence(self.backend)
+        fence.create('ticket', 'pr-1-race', self.claim, 'race')
+        self.assertEqual(fence.replace_terminal('retry', 'pr-1-race', 1, self.claim)['action'], 'hold')
+        self.assertEqual(len(json.loads(self.backend.data)['claims']), 1)
 
 
 if __name__ == '__main__':

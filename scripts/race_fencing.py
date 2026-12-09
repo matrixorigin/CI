@@ -43,6 +43,28 @@ class Fence:
         return transact(self.backend, operation_id, change,
                         intent={'action': 'create', 'ticket': ticket, 'claim': claim, 'kind': kind})
 
+    def replace_terminal(self, operation_id, ticket, generation, new_claim):
+        """Reuse a logical ticket only after a verified terminal transition."""
+        def change(state):
+            tickets = _tickets(state)
+            current = tickets.get(ticket)
+            if not isinstance(current, dict):
+                raise UnsafeState('unknown logical ticket')
+            new = _claim(state, new_claim)
+            if (current.get('generation') != generation or current.get('phase') != 'terminal'):
+                return {'action': 'hold'}
+            if (new[1] != current.get('kind') or new[5] is not None or new[6] != 'reserved'
+                    or any(key != ticket and isinstance(value, dict) and value.get('claim') == new_claim
+                           for key, value in tickets.items())):
+                raise UnsafeState('invalid replacement capacity claim')
+            current.update({'generation': generation + 1, 'claim': new_claim, 'phase': 'pending'})
+            current.pop('worker', None)
+            current.pop('terminal_worker', None)
+            return {'action': 'replaced', 'generation': generation + 1}
+        return transact(self.backend, operation_id, change,
+                        intent={'action': 'replace_terminal', 'ticket': ticket,
+                                'generation': generation, 'claim': new_claim})
+
     def start(self, operation_id, ticket, generation, claim, worker):
         if not isinstance(worker, str) or not worker:
             raise ValueError('invalid worker')
