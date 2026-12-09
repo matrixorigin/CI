@@ -1,0 +1,23 @@
+"""Release capacity only after the exact fenced worker is confirmed terminal."""
+from race_shared_admission import SharedAdmission
+
+
+def release_terminal(backend, *, operation_id, claim, expected, observed):
+    """Fail closed for unavailable, partial, mismatched, or nonterminal metadata.
+
+    The caller must obtain `observed` directly from an authenticated GitHub API,
+    not from a PR input or a stale log. `expected` must be created by the
+    trusted dispatch controller when the worker is first identified.
+    """
+    required = ('id', 'repository', 'path', 'event', 'head_branch', 'head_sha', 'run_attempt', 'display_title')
+    if not isinstance(expected, dict) or not isinstance(observed, dict):
+        return {'action': 'hold', 'reason': 'metadata_unavailable'}
+    if any(key not in expected or key not in observed for key in required):
+        return {'action': 'hold', 'reason': 'metadata_incomplete'}
+    if any(observed[key] != expected[key] for key in required):
+        return {'action': 'hold', 'reason': 'identity_mismatch'}
+    if observed.get('status') != 'completed':
+        return {'action': 'hold', 'reason': 'worker_not_terminal'}
+    released = SharedAdmission(backend).release(operation_id, claim, proof='verified_terminal',
+                                               worker=str(expected['id']))
+    return {'action': 'released' if released else 'hold', 'reason': 'terminal' if released else 'claim_mismatch'}
