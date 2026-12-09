@@ -106,6 +106,10 @@ jobs:
         CS_COVERAGE_CAPACITY_KUBECONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
         CS_COVERAGE_CAPACITY_KUBECONFIG_RUH: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
         ACTIONS_TOKEN: ${{ github.token }}
+        # Isolated-branch safety policy: no cancellation before a grant.
+        # A queued ungranted worker can otherwise acquire a runner between
+        # the last metadata read and GitHub's cancellation request.
+        COVERAGE_NO_PREGRANT_CANCEL: 'true'
       run: python3 -m scripts.coverage_standby choose
     - name: Release exactly one worker
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -137,4 +141,5 @@ jobs:
         SOURCE: ${{ inputs.source }}
         PR: ${{ github.event.pull_request.number }}
         ACTIONS_TOKEN: ${{ github.token }}
+        COVERAGE_NO_PREGRANT_CANCEL: 'true'
       run: python3 -m scripts.coverage_standby revoke
