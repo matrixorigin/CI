@@ -29,6 +29,9 @@ on:
         required: false
         type: boolean
         default: false
+      shared_startup_ticket:
+        type: string
+        default: ''
     secrets:
       TOKEN_ACTION:
         description: "Token for checkout (e.g. pull from fork/private)"
@@ -68,7 +71,7 @@ jobs:
   ut-linux-x86-shard:
     if: >-
       ${{ !inputs.ut_startup_probe || github.repository != 'matrixorigin/matrixone' ||
-          github.ref != 'refs/heads/weilu-runner-test' || github.actor != 'Ariznawlll' }}
+          github.ref != 'refs/heads/weilu-runner-test' || !contains(fromJSON('["Ariznawlll","github-actions[bot]"]'), github.actor) }}
     strategy:
       fail-fast: false
       # Bound runner fan-out even if the shard list evolves later.
@@ -551,7 +554,7 @@ jobs:
     if: >-
       ${{ always() && inputs.ut_sharded &&
           (!inputs.ut_startup_probe || github.repository != 'matrixorigin/matrixone' ||
-           github.ref != 'refs/heads/weilu-runner-test' || github.actor != 'Ariznawlll') }}
+           github.ref != 'refs/heads/weilu-runner-test' || !contains(fromJSON('["Ariznawlll","github-actions[bot]"]'), github.actor)) }}
     needs: ut-linux-x86-shard
     runs-on: ubuntu-22.04
     name: ${{ inputs.ut_sharded && 'UT Test on Ubuntu/x86' || 'UT shard summary (disabled)' }}
@@ -568,7 +571,7 @@ jobs:
   ut-cs-startup-probe:
     if: >-
       ${{ inputs.ut_startup_probe && github.repository == 'matrixorigin/matrixone' &&
-          github.ref == 'refs/heads/weilu-runner-test' && github.actor == 'Ariznawlll' }}
+          github.ref == 'refs/heads/weilu-runner-test' && github.actor == 'Ariznawlll' && inputs.shared_startup_ticket == '' }}
     runs-on: ${{ inputs.cs_race_runner }}
     timeout-minutes: 4
     steps:
@@ -582,10 +585,19 @@ jobs:
           echo "CS_RACE_ENTRY startup runner=$RUNNER_NAME"
           sleep 20
           echo 'CS_RACE_ENTRY completed no_ut=true'
+  ut-shared-startup-probe:
+    if: >-
+      inputs.ut_startup_probe && inputs.shared_startup_ticket != '' &&
+      github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' &&
+      contains(fromJSON('["Ariznawlll","github-actions[bot]"]'), github.actor)
+    uses: ./.github/workflows/isolated-startup-gate.yaml
+    with:
+      ticket: ${{ inputs.shared_startup_ticket }}
+      runner_label: ${{ inputs.cs_race_runner }}
   sca:
     if: >-
       ${{ !inputs.ut_startup_probe || github.repository != 'matrixorigin/matrixone' ||
-          github.ref != 'refs/heads/weilu-runner-test' || github.actor != 'Ariznawlll' }}
+          github.ref != 'refs/heads/weilu-runner-test' || !contains(fromJSON('["Ariznawlll","github-actions[bot]"]'), github.actor) }}
     environment: ci
     # SCA is CPU-bound but does not run the database or BVT; validate it on
     # the smaller standard ARM runner. A repository variable remains an
