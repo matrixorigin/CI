@@ -17,6 +17,10 @@ on:
         description: "Enable the reviewed fixture on the protected 4.2-dev PR route"
         type: boolean
         default: false
+      coverage_entry_probe:
+        description: "Isolated test-branch-only selector replay; never runs Coverage UT"
+        type: boolean
+        default: false
     outputs:
       coverage_ready:
         description: "Whether the UT coverage profile was eligible to run"
@@ -79,6 +83,9 @@ on:
 
 jobs:
   check_coverage_eligibility:
+    if: >-
+      ${{ !inputs.coverage_entry_probe || github.repository != 'matrixorigin/matrixone' ||
+          github.ref != 'refs/heads/weilu-runner-test' || github.actor != 'Ariznawlll' }}
     runs-on: ${{ vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
     environment: ci
     # Runner initialization precedes the first timestamp. Preserve the five-minute
@@ -182,3 +189,23 @@ jobs:
       runner_label: ${{ fromJSON(needs.check_coverage_eligibility.outputs.runner_labels)[matrix.group] }}
       captured_at: ${{ needs.check_coverage_eligibility.outputs.captured_at }}
     secrets: inherit
+  isolated-queued-assignment-replay:
+    if: >-
+      ${{ inputs.coverage_entry_probe && github.repository == 'matrixorigin/matrixone' &&
+          github.ref == 'refs/heads/weilu-runner-test' && github.actor == 'Ariznawlll' }}
+    runs-on: amd64-mo-shanghai-8c16g
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Replay real runner identity with injected queued state
+        run: >-
+          python3 -S -m unittest
+          scripts.test_coverage_standby.QueueRecovery.test_live_runner_metadata_replayed_as_queued_never_withdraws
+          -v
