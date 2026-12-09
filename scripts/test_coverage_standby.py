@@ -2071,6 +2071,18 @@ finally:
                 s.revoke()
                 api.assert_not_called()
 
+    def test_safe_mode_local_grant_without_published_artifact_is_not_cancelled(self):
+        for published in (None, {'child': 999}, OSError('artifact unavailable')):
+            with self.subTest(published=published), tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, 'grant.json').write_text(json.dumps(self.grant))
+                with patch.dict(os.environ, {**self.selector_env, 'RUNNER_TEMP': tmp,
+                                             'COVERAGE_NO_PREGRANT_CANCEL': 'true'}), \
+                     patch.object(s, 'artifact', side_effect=published if isinstance(published, Exception) else None,
+                                  return_value=None if isinstance(published, Exception) else published), \
+                     patch.object(s, 'api') as api:
+                    s.revoke()
+                    api.assert_not_called()
+
     def test_admitted_worker_is_cancelled_when_selector_fails(self):
         proof = dict(allowed='true', verified_membership_http_status=204, pr_number='32922',
                      author='dev', head_repository=self.src, head_sha=self.sha)

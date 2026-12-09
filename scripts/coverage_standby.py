@@ -1781,6 +1781,16 @@ def revoke():
           and type(child) is int and child > 0 and (not selected or selected == str(child))
           and isinstance(t.get("revision"), str) and re.fullmatch("[a-f0-9]{40}", t["revision"])
           and pool in POOLS and digest(receipt["nonce"]) == t["key"], "invalid selector receipt")
+    if granted and os.environ.get('COVERAGE_NO_PREGRANT_CANCEL') == 'true':
+        # grant.json is written before its artifact is published. A local file
+        # alone is not proof that the worker has actually been authorized.
+        try:
+            published = artifact(t['parent'], f'coverage-admit-{child}', 'grant.json')
+        except (OSError, ValueError, KeyError, TypeError):
+            published = None
+        if published != receipt:
+            print('retaining worker; published grant not confirmed', flush=True)
+            return
     # The exact dispatch ticket owns an ungranted reservation even if main moved.
     revision = t["revision"] if granted else None
     deadline = time.monotonic() + WORKER_READ_RECOVERY_SECONDS

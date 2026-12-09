@@ -210,4 +210,5 @@ jobs:
           scripts.test_coverage_standby.QueueRecovery.test_live_runner_metadata_replayed_as_queued_never_withdraws
           scripts.test_coverage_standby.QueueRecovery.test_safe_mode_never_withdraws_a_queued_ungranted_worker
           scripts.test_coverage_standby.ParentAdmission.test_safe_mode_never_cancels_ungranted_worker_on_revoke
+          scripts.test_coverage_standby.ParentAdmission.test_safe_mode_local_grant_without_published_artifact_is_not_cancelled
           -v
