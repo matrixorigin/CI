@@ -72,6 +72,27 @@ class SharedAdmissionTests(unittest.TestCase):
         self.assertEqual(len(set(claims)), 9)
         self.assertEqual(len(json.loads(backend.data)['claims']), 9)
 
+    def test_two_races_share_one_site_while_coverage_uses_another(self):
+        backend = MemoryCAS()
+        data = snapshot()
+        for node in data['nodes']:
+            if node['site'] == 'jed':
+                node.update(cpu_m=14000, memory_gib=28, pods=2, race_pool_free=2,
+                            coverage_pool_free=0, coverage_disk_slots=0, race_disk_free_gib=120)
+            elif node['site'] == 'mty':
+                node.update(cpu_m=28000, memory_gib=48, pods=4, race_pool_free=0,
+                            coverage_pool_free=4, coverage_disk_slots=4, race_disk_free_gib=0)
+            else:
+                node.update(cpu_m=0, memory_gib=0, pods=0, race_pool_free=0,
+                            coverage_pool_free=0, coverage_disk_slots=0, race_disk_free_gib=0)
+        admission = SharedAdmission(backend)
+        for pr in range(2):
+            result = admission.acquire_bundle('pr-' + str(pr), data, now=100, coverage_reserve=0)
+            self.assertEqual(result['action'], 'dispatch')
+            self.assertEqual([item['pool'].split('-')[1] for item in result['plan']],
+                             ['mty', 'mty', 'jed'])
+        self.assertEqual(admission.acquire_bundle('pr-2', data, now=100, coverage_reserve=0)['action'], 'wait')
+
 
 if __name__ == '__main__':
     unittest.main()
