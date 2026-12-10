@@ -98,18 +98,24 @@ jobs:
     name: ${{ inputs.ut_sharded && format('UT Test shard {0} on Ubuntu/x86', matrix.ut_shard) || 'UT Test on Ubuntu/x86' }}
     steps:
       - name: Reject unreserved CS Race UT
-        if: ${{ inputs.cs_race_runner != '' && !inputs.ut_startup_probe }}
         env:
+          CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
           SHARED_RACE_TICKET: ${{ inputs.shared_race_ticket }}
           UT_SHARDED: ${{ inputs.ut_sharded }}
+          UT_STARTUP_PROBE: ${{ inputs.ut_startup_probe }}
         run: |
           set -euo pipefail
           # A node-pinned label alone is not admission. One grant authorizes
           # exactly one full Race worker, never a four-shard fan-out.
-          test -n "$SHARED_RACE_TICKET"
-          test "$UT_SHARDED" = false
+          if [[ -n "$CS_RACE_RUNNER" || "$RUNNER_NAME" == cs-*-runner-* ]]; then
+            test -n "$SHARED_RACE_TICKET"
+            test "$UT_SHARDED" = false
+            test "$UT_STARTUP_PROBE" = false
+          else
+            test -z "$SHARED_RACE_TICKET"
+          fi
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        if: ${{ inputs.shared_race_ticket != '' && !inputs.ut_startup_probe }}
+        if: ${{ inputs.shared_race_ticket != '' }}
         with:
           repository: matrixorigin/CI
           # actionlint's pinned schema predates reusable-workflow job.workflow_sha.
@@ -120,7 +126,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Verify exact PR, runner and shared Race grant before UT
-        if: ${{ inputs.shared_race_ticket != '' && !inputs.ut_startup_probe }}
+        if: ${{ inputs.shared_race_ticket != '' }}
         env:
           SHARED_RACE_TICKET: ${{ inputs.shared_race_ticket }}
           CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
