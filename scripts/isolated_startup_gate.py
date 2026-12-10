@@ -3,6 +3,7 @@ import io
 import json
 import os
 import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -46,6 +47,16 @@ def main():
             try:
                 response = opener.open(request, timeout=15)
             except urllib.error.HTTPError as error:
+                if error.code == 404:
+                    # The artifact listing can become visible before its zip
+                    # endpoint is ready. Recheck the parent and grant on the
+                    # next poll; never authorize from an unreadable artifact.
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError('grant artifact unavailable before deadline; no UT executed') from error
+                    print('SHARED_GATE grant_zip_pending=true', flush=True)
+                    time.sleep(min(5, remaining))
+                    continue
                 if error.code != 302:
                     raise
                 url = error.headers['Location']
