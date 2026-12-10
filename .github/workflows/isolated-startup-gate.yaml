@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           repository: matrixorigin/CI
-          ref: 51476011b3c5e5fa8b05e1dcd259b213f26bb45e
+          ref: 45bd0b554d4f5cba954ee98dd6898dd7c82bf79f
           sparse-checkout: scripts/isolated_startup_gate.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
