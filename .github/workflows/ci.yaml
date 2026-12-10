@@ -32,6 +32,18 @@ on:
       shared_startup_ticket:
         type: string
         default: ''
+      shared_race_ticket:
+        description: "Trusted production controller grant for a single CS Race worker"
+        type: string
+        default: ''
+      race_source:
+        description: "Exact PR head repository; verified against the shared grant before checkout"
+        type: string
+        default: ''
+      race_head:
+        description: "Exact PR head commit; verified against the shared grant before checkout"
+        type: string
+        default: ''
     secrets:
       TOKEN_ACTION:
         description: "Token for checkout (e.g. pull from fork/private)"
@@ -85,6 +97,35 @@ jobs:
     # the established required-check name.
     name: ${{ inputs.ut_sharded && format('UT Test shard {0} on Ubuntu/x86', matrix.ut_shard) || 'UT Test on Ubuntu/x86' }}
     steps:
+      - name: Reject unreserved CS Race UT
+        if: ${{ inputs.cs_race_runner != '' && !inputs.ut_startup_probe }}
+        env:
+          SHARED_RACE_TICKET: ${{ inputs.shared_race_ticket }}
+          UT_SHARDED: ${{ inputs.ut_sharded }}
+        run: |
+          set -euo pipefail
+          # A node-pinned label alone is not admission. One grant authorizes
+          # exactly one full Race worker, never a four-shard fan-out.
+          test -n "$SHARED_RACE_TICKET"
+          test "$UT_SHARDED" = false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        if: ${{ inputs.shared_race_ticket != '' && !inputs.ut_startup_probe }}
+        with:
+          repository: matrixorigin/CI
+          ref: ${{ job.workflow_sha }}
+          path: trusted-race-gate
+          sparse-checkout: scripts/race_pr_gate.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Verify exact PR, runner and shared Race grant before UT
+        if: ${{ inputs.shared_race_ticket != '' && !inputs.ut_startup_probe }}
+        env:
+          SHARED_RACE_TICKET: ${{ inputs.shared_race_ticket }}
+          CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
+          RACE_SOURCE: ${{ inputs.race_source }}
+          RACE_HEAD: ${{ inputs.race_head }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I trusted-race-gate/scripts/race_pr_gate.py
       - name: Pre Clean Some Unneeded Images
         env:
           CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
@@ -131,18 +172,20 @@ jobs:
 
       - name: Parse Time for moc
         id: time
+        env:
+          PR_PUSHED_AT: ${{ inputs.shared_race_ticket != '' && fromJSON(inputs.shared_race_ticket).pushed_at || github.event.pull_request.head.repo.pushed_at }}
         run: |
           export TZ='Asia/Shanghai'
 
           #utcTime="2024-11-15T08:33:52Z"
-          action_time=${{ github.event.pull_request.head.repo.pushed_at }}
+          action_time="$PR_PUSHED_AT"
           ACTION_TIME=$(date -d "${action_time}" '+%Y-%m-%d %H:%M:%S')
 
           # 获取格式化的日期时间字符串
           time=$(date '+%Y-%m-%d %H:%M:%S')
 
           # action link
-          action_link="https://github.com/${{ github.event.pull_request.base.repo.full_name }}/actions/runs/${{ github.run_id }}"
+          action_link="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
           echo "ACTION_TIME=${ACTION_TIME}"
           echo "START_TIME=${time}"
@@ -156,11 +199,11 @@ jobs:
         with:
           token: ${{ secrets.TOKEN_ACTION }}
           fetch-depth: "3"
-          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          repository: ${{ inputs.shared_race_ticket != '' && inputs.race_source || github.event.pull_request.head.repo.full_name }}
           # Every matrix child must test the immutable commit that triggered
           # this run. A mutable branch ref can move while sibling shards queue,
           # producing one green check from tests of different revisions.
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ inputs.shared_race_ticket != '' && inputs.race_head || github.event.pull_request.head.sha }}
       - name: Set up Go
         uses: matrixorigin/CI/actions/setup-env@main
         with:
@@ -596,8 +639,8 @@ jobs:
       runner_label: ${{ inputs.cs_race_runner }}
   sca:
     if: >-
-      ${{ !inputs.ut_startup_probe || github.repository != 'matrixorigin/matrixone' ||
-          github.ref != 'refs/heads/weilu-runner-test' || !contains(fromJSON('["Ariznawlll","github-actions[bot]"]'), github.actor) }}
+      ${{ inputs.shared_race_ticket == '' && (!inputs.ut_startup_probe || github.repository != 'matrixorigin/matrixone' ||
+          github.ref != 'refs/heads/weilu-runner-test' || !contains(fromJSON('["Ariznawlll","github-actions[bot]"]'), github.actor)) }}
     environment: ci
     # SCA is CPU-bound but does not run the database or BVT; validate it on
     # the smaller standard ARM runner. A repository variable remains an

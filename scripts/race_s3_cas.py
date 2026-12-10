@@ -1,4 +1,4 @@
-"""S3-compatible compare-and-swap transport for an isolated coordinator.
+"""S3-compatible compare-and-swap transport for a shared coordinator.
 
 An administrator must provision a dedicated object prefix and least-privilege
 credentials before deployment. This is not wired into production workflows.
@@ -22,15 +22,23 @@ def _sign(key, value):
     return hmac.new(key, value.encode(), hashlib.sha256).digest()
 
 
+PRODUCTION_LEDGER_KEY = 'ci-coverage-race-admission/v1/ledger'
+
+
 class S3CAS:
-    def __init__(self, endpoint, bucket, key, region, access_key, secret_key):
+    def __init__(self, endpoint, bucket, key, region, access_key, secret_key, *, scope='isolated'):
         if not all(isinstance(v, str) and v for v in (endpoint, bucket, key, region, access_key, secret_key)):
             raise ValueError('missing S3 configuration')
         parsed = urllib.parse.urlsplit(endpoint if '://' in endpoint else 'https://' + endpoint)
         if parsed.scheme != 'https' or not parsed.netloc or parsed.query or parsed.fragment or parsed.username:
             raise ValueError('S3 endpoint must be HTTPS with no credentials, query, or fragment')
-        if not key.startswith('ci-isolated-race-admission/') or '..' in key.split('/'):
-            raise ValueError('coordinator key outside isolated prefix')
+        if (scope == 'isolated' and key.startswith('ci-isolated-race-admission/')
+                and '..' not in key.split('/')):
+            pass
+        elif scope == 'production' and key == PRODUCTION_LEDGER_KEY:
+            pass
+        else:
+            raise ValueError('coordinator key outside approved scope')
         self.host = parsed.netloc
         self.path = parsed.path.rstrip('/') + '/' + urllib.parse.quote(bucket, safe='') + '/' + urllib.parse.quote(key, safe='/')
         self.url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, self.path, '', ''))

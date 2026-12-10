@@ -1,7 +1,7 @@
 import unittest
 
 from race_cas_state import Conflict, OutcomeUnknown, UnsafeState
-from race_s3_cas import S3CAS
+from race_s3_cas import PRODUCTION_LEDGER_KEY, S3CAS
 
 
 class S3TransportTests(unittest.TestCase):
@@ -40,6 +40,19 @@ class S3TransportTests(unittest.TestCase):
                               ('https://example.invalid', 'other-key')):
             with self.subTest(endpoint=endpoint, key=key), self.assertRaises(ValueError):
                 S3CAS(endpoint, 'bucket', key, 'region', 'key', 'secret')
+
+    def test_production_ledger_is_one_explicit_key_and_requires_explicit_scope(self):
+        with self.assertRaises(ValueError):
+            S3CAS('https://example.invalid', 'bucket', PRODUCTION_LEDGER_KEY,
+                  'region', 'key', 'secret')
+        production = S3CAS('https://example.invalid', 'bucket', PRODUCTION_LEDGER_KEY,
+                           'region', 'key', 'secret', scope='production')
+        self.assertTrue(production.url.endswith('/' + PRODUCTION_LEDGER_KEY))
+        for key in ('ci-isolated-race-admission/test', PRODUCTION_LEDGER_KEY + '/other',
+                    'ci-coverage-race-admission/v1/../ledger'):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                S3CAS('https://example.invalid', 'bucket', key,
+                      'region', 'key', 'secret', scope='production')
 
 
 if __name__ == '__main__':
