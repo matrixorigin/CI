@@ -112,7 +112,9 @@ jobs:
         if: ${{ inputs.shared_race_ticket != '' && !inputs.ut_startup_probe }}
         with:
           repository: matrixorigin/CI
-          ref: ${{ job.workflow_sha }}
+          # actionlint's pinned schema predates reusable-workflow job.workflow_sha.
+          # The runtime field still pins helpers to this exact called workflow.
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
           path: trusted-race-gate
           sparse-checkout: scripts/race_pr_gate.py
           sparse-checkout-cone-mode: false
