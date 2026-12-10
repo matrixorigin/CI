@@ -74,7 +74,17 @@ class Admission:
             # Every site needs a verified node, and duplicate node identities
             # must never be counted twice toward available capacity.
             identities = [(r['node']['site'], r['node']['node']) for r in rows]
-            if len({site for site, _ in identities}) != 4 or len(set(identities)) != len(identities):
+            verified_sites = {site for site, _ in identities}
+            site_status = snapshot.get('site_status')
+            if site_status is None:
+                complete_sites = verified_sites == {'jed', 'mty', 'mnl2', 'ruh'}
+            else:
+                complete_sites = (isinstance(site_status, dict) and
+                                  set(site_status) == {'jed', 'mty', 'mnl2', 'ruh'} and
+                                  set(site_status.values()) <= {'verified', 'unavailable'} and
+                                  verified_sites == {site for site, status in site_status.items()
+                                                     if status == 'verified'} and bool(verified_sites))
+            if not complete_sites or len(set(identities)) != len(identities):
                 db.rollback()
                 return {"action": "wait", "reason": "incomplete_nodes"}
             total = sum(r["slots"] for r in rows)

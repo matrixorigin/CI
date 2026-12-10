@@ -1,0 +1,82 @@
+name: Shared CS Coverage and Race PR admission
+on:
+  workflow_call:
+    outputs:
+      coverage_ready:
+        value: ${{ jobs.controller.outputs.coverage_ready }}
+      coverage_status:
+        value: ${{ jobs.controller.outputs.coverage_status }}
+      ut_group_runs:
+        value: ${{ format('["{0}","{1}"]', jobs.controller.outputs.group0_child, jobs.controller.outputs.group1_child) }}
+    secrets:
+      CS_SHARED_ADMISSION_ENDPOINT: {required: false}
+      CS_SHARED_ADMISSION_BUCKET: {required: false}
+      CS_SHARED_ADMISSION_REGION: {required: false}
+      CS_SHARED_ADMISSION_ACCESS_KEY: {required: false}
+      CS_SHARED_ADMISSION_SECRET_KEY: {required: false}
+      CS_SHARED_ADMISSION_GRANT_KEY: {required: false}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_JED: {required: false}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_MTY: {required: false}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2: {required: false}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_RUH: {required: false}
+permissions:
+  contents: read
+jobs:
+  controller:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.event_name == 'pull_request_target' &&
+      (github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == '4.2-dev')
+    runs-on: ${{ vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
+    environment: ci
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
+    outputs:
+      group0_child: ${{ steps.select.outputs.group0_child }}
+      group1_child: ${{ steps.select.outputs.group1_child }}
+      coverage_ready: ${{ steps.ready.outputs.coverage_ready }}
+      coverage_status: ${{ steps.ready.outputs.coverage_status }}
+    env:
+      ACTIONS_TOKEN: ${{ github.token }}
+      CS_SHARED_ADMISSION_ENDPOINT: ${{ secrets.CS_SHARED_ADMISSION_ENDPOINT }}
+      CS_SHARED_ADMISSION_BUCKET: ${{ secrets.CS_SHARED_ADMISSION_BUCKET }}
+      CS_SHARED_ADMISSION_REGION: ${{ secrets.CS_SHARED_ADMISSION_REGION }}
+      CS_SHARED_ADMISSION_ACCESS_KEY: ${{ secrets.CS_SHARED_ADMISSION_ACCESS_KEY }}
+      CS_SHARED_ADMISSION_SECRET_KEY: ${{ secrets.CS_SHARED_ADMISSION_SECRET_KEY }}
+      CS_SHARED_ADMISSION_GRANT_KEY: ${{ secrets.CS_SHARED_ADMISSION_GRANT_KEY }}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_JED: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_JED }}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2 }}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_RUH: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
+      - id: select
+        name: Reserve one PR and dispatch three real workers
+        timeout-minutes: 30
+        run: python3 scripts/race_pr_controller.py select
+      - name: Publish signed exact-run grants
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: shared-pr-grants-${{ github.run_id }}-${{ github.run_attempt }}
+          path: grants.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Wait for real Coverage and Race terminal results
+        timeout-minutes: 325
+        run: python3 scripts/race_pr_controller.py wait
+      - id: ready
+        name: Mark all three workers successful
+        run: |
+          echo 'coverage_ready=true' >> "$GITHUB_OUTPUT"
+          echo 'coverage_status=passed' >> "$GITHUB_OUTPUT"
+      - name: Reconcile this PR even when a preceding step fails
+        if: always()
+        timeout-minutes: 3
+        run: python3 scripts/race_pr_controller.py reconcile

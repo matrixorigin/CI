@@ -13,7 +13,7 @@ from race_shared_admission import SharedAdmission
 
 
 def prepare_handoff(backend, *, operation_id, ticket, kind, generation, old_claim, old_site,
-                    old_worker, observation, snapshot, now, coverage_reserve=2):
+                    old_worker, observation, snapshot, now, coverage_reserve=2, owner=None):
     observed_at = observation.get('observed_at') if isinstance(observation, dict) else None
     if (not isinstance(observation, dict) or observation.get('worker') != old_worker
             or observation.get('status') != 'queued' or 'runner_id' not in observation
@@ -24,7 +24,7 @@ def prepare_handoff(backend, *, operation_id, ticket, kind, generation, old_clai
         return {'action': 'hold', 'reason': 'assignment_or_metadata_uncertain'}
     admission = SharedAdmission(backend)
     replacement = admission.acquire(operation_id + '-reserve', kind, snapshot, now=now,
-                                    coverage_reserve=coverage_reserve, exclude_sites=(old_site,))
+                                    coverage_reserve=coverage_reserve, exclude_sites=(old_site,), owner=owner)
     if replacement['action'] != 'dispatch':
         return {'action': 'wait', 'reason': replacement['reason']}
     # If this CAS response is lost, propagate the uncertainty and retain both

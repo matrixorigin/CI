@@ -1,4 +1,4 @@
-"""Isolated CAS-backed admission adapter; not wired to production CI.
+"""CAS-backed admission adapter for isolated and opt-in PR control flows.
 
 Only trusted callers may supply snapshots and terminal proofs. Claims and
 idempotency receipts are updated together; automatic claim expiry is forbidden.
@@ -16,7 +16,7 @@ class SharedAdmission:
     def __init__(self, backend):
         self.backend = backend
 
-    def _apply(self, operation_id, operation, *, intent):
+    def _apply(self, operation_id, operation, *, intent, owner=None):
         def mutate(state):
             # Local SQLite is used only as a deterministic scratch engine;
             # S3 CAS, not this file, is the cross-host serialization point.
@@ -31,20 +31,27 @@ class SharedAdmission:
                 with sqlite3.connect(admission.path) as db:
                     state['claims'] = [list(row) for row in db.execute(
                         'SELECT id,kind,pool,site,node,worker,state,deadline FROM claims ORDER BY id')]
+                if owner is not None and isinstance(result, dict) and result.get('action') == 'dispatch':
+                    reservations = state.setdefault('reservations', {})
+                    if not isinstance(reservations, dict) or operation_id in reservations:
+                        raise UnsafeState('invalid or duplicated reservation')
+                    claims = ([item['claim'] for item in result['plan']] if 'plan' in result
+                              else [result['claim']])
+                    reservations[operation_id] = dict(owner, claims=claims)
                 return result
         return transact(self.backend, operation_id, mutate, intent=intent)
 
-    def acquire(self, operation_id, kind, snapshot, *, now, coverage_reserve=2, exclude_sites=()):
+    def acquire(self, operation_id, kind, snapshot, *, now, coverage_reserve=2, exclude_sites=(), owner=None):
         started = time.monotonic()
         intent = {'action': 'acquire', 'kind': kind, 'snapshot': snapshot, 'now': now, 'reserve': coverage_reserve,
-                  'exclude_sites': list(exclude_sites)}
+                  'exclude_sites': list(exclude_sites), 'owner': owner}
         return self._apply(operation_id, lambda a: a.acquire(kind, snapshot, now=now + time.monotonic() - started,
                                                               coverage_reserve=coverage_reserve,
-                                                              exclude_sites=exclude_sites), intent=intent)
+                                                              exclude_sites=exclude_sites), intent=intent, owner=owner)
 
-    def acquire_bundle(self, operation_id, snapshot, *, now, coverage_reserve=2):
+    def acquire_bundle(self, operation_id, snapshot, *, now, coverage_reserve=2, owner=None):
         started = time.monotonic()
-        intent = {'action': 'bundle', 'snapshot': snapshot, 'now': now, 'reserve': coverage_reserve}
+        intent = {'action': 'bundle', 'snapshot': snapshot, 'now': now, 'reserve': coverage_reserve, 'owner': owner}
         def allocate(admission):
             selected = []
             for kind in ('coverage', 'coverage', 'race'):
@@ -56,7 +63,7 @@ class SharedAdmission:
                     return {'action': 'wait', 'reason': result['reason']}
                 selected.append({'kind': kind, 'pool': result['pool'], 'claim': result['claim']})
             return {'action': 'dispatch', 'plan': selected}
-        return self._apply(operation_id, allocate, intent=intent)
+        return self._apply(operation_id, allocate, intent=intent, owner=owner)
 
     def attach_worker(self, operation_id, claim_id, worker):
         return self._apply(operation_id, lambda a: a.attach_worker(claim_id, worker),

@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
@@ -60,6 +61,17 @@ class CasTests(unittest.TestCase):
         backend.data = b'not-json'
         with self.assertRaises(UnsafeState):
             transact(backend, 'a', lambda state: 'never')
+
+    def test_old_receipts_prune_without_expiring_live_claims(self):
+        backend = MemoryCAS()
+        transact(backend, 'old', lambda state: state['claims'].append(['live']) or 'booked')
+        data = json.loads(backend.data)
+        data['operations']['old']['recorded_at'] = time.time() - 49 * 3600
+        backend.data = json.dumps(data).encode()
+        transact(backend, 'new', lambda state: 'still-safe')
+        current = json.loads(backend.data)
+        self.assertNotIn('old', current['operations'])
+        self.assertEqual(current['claims'], [['live']])
 
 
 if __name__ == '__main__':

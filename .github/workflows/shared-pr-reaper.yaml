@@ -1,0 +1,38 @@
+name: Reconcile shared CS PR reservations
+on:
+  workflow_call:
+    secrets:
+      CS_SHARED_ADMISSION_ENDPOINT: {required: false}
+      CS_SHARED_ADMISSION_BUCKET: {required: false}
+      CS_SHARED_ADMISSION_REGION: {required: false}
+      CS_SHARED_ADMISSION_ACCESS_KEY: {required: false}
+      CS_SHARED_ADMISSION_SECRET_KEY: {required: false}
+      CS_SHARED_ADMISSION_GRANT_KEY: {required: false}
+permissions:
+  contents: read
+jobs:
+  reconcile:
+    if: github.repository == 'matrixorigin/matrixone'
+    runs-on: ${{ vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
+    environment: ci
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    env:
+      ACTIONS_TOKEN: ${{ github.token }}
+      CS_SHARED_ADMISSION_ENDPOINT: ${{ secrets.CS_SHARED_ADMISSION_ENDPOINT }}
+      CS_SHARED_ADMISSION_BUCKET: ${{ secrets.CS_SHARED_ADMISSION_BUCKET }}
+      CS_SHARED_ADMISSION_REGION: ${{ secrets.CS_SHARED_ADMISSION_REGION }}
+      CS_SHARED_ADMISSION_ACCESS_KEY: ${{ secrets.CS_SHARED_ADMISSION_ACCESS_KEY }}
+      CS_SHARED_ADMISSION_SECRET_KEY: ${{ secrets.CS_SHARED_ADMISSION_SECRET_KEY }}
+      CS_SHARED_ADMISSION_GRANT_KEY: ${{ secrets.CS_SHARED_ADMISSION_GRANT_KEY }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Resolve exact dispatches and release verified-terminal claims
+        run: python3 scripts/race_pr_controller.py reconcile-all

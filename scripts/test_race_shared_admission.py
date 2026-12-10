@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from race_shared_admission import SharedAdmission
 from race_cas_state import UnsafeState
+from race_pr_journal import DispatchJournal
 from test_race_admission import snapshot
 from test_race_cas_state import MemoryCAS
 
@@ -92,6 +93,26 @@ class SharedAdmissionTests(unittest.TestCase):
             self.assertEqual([item['pool'].split('-')[1] for item in result['plan']],
                              ['mty', 'mty', 'jed'])
         self.assertEqual(admission.acquire_bundle('pr-2', data, now=100, coverage_reserve=0)['action'], 'wait')
+
+    def test_bundle_owner_is_atomic_and_orphan_claims_are_recoverable(self):
+        backend = MemoryCAS()
+        data = snapshot()
+        for node in data['nodes']:
+            node.update(cpu_m=42000, memory_gib=84, pods=8, race_pool_free=2,
+                        coverage_pool_free=6, coverage_disk_slots=6, race_disk_free_gib=180)
+        owner = dict(parent=1234, attempt=1, created_at=100)
+        admission = SharedAdmission(backend)
+        result = admission.acquire_bundle('parent-1234', data, now=100,
+                                          coverage_reserve=2, owner=owner)
+        self.assertEqual(result['action'], 'dispatch')
+        ledger = DispatchJournal(backend).ledger()
+        claims = [item['claim'] for item in result['plan']]
+        self.assertEqual(ledger['reservations']['parent-1234']['claims'], claims)
+        for claim in claims:
+            self.assertTrue(admission.release('unused-' + claim, claim, proof='definitely_not_dispatched'))
+        journal = DispatchJournal(backend)
+        self.assertEqual(journal.forget_reservation('forget', 'parent-1234')['action'], 'forgotten')
+        self.assertEqual(journal.ledger().get('reservations'), {})
 
 
 if __name__ == '__main__':

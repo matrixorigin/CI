@@ -4,6 +4,8 @@ The controller retains all capacity/S3 credentials. A worker accepts only a
 grant artifact produced by the trusted PR entrypoint, before PR checkout.
 """
 import io
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -61,9 +63,10 @@ def validate_ticket(ticket, env):
         raise ValueError('worker was not dispatched by the trusted controller')
     if env['GITHUB_RUN_ATTEMPT'] != '1':
         raise ValueError('rerun requires a new reservation')
-    if ticket.get('shared') is not True or ticket.get('isolated') is not False or ticket.get('kind') != 'race':
-        raise ValueError('not a production Race reservation')
-    if ticket.get('base') not in ('main', '4.2-dev') or env['GITHUB_REF'] != 'refs/heads/' + ticket['base']:
+    if (ticket.get('shared') is not True or ticket.get('isolated') is not False or
+            ticket.get('kind') not in ('coverage', 'race')):
+        raise ValueError('not a production shared reservation')
+    if ticket.get('base') not in ('main', '4.2-dev') or env['GITHUB_REF'] != 'refs/heads/main':
         raise ValueError('unexpected target branch')
     if ticket.get('revision') != env['GITHUB_SHA'] or not re.fullmatch(r'[0-9a-f]{40}', ticket['revision']):
         raise ValueError('child workflow revision changed')
@@ -86,9 +89,15 @@ def validate_ticket(ticket, env):
             raise ValueError('invalid ' + key)
     if not isinstance(ticket.get('pushed_at'), str) or not re.fullmatch(r'[0-9TZ:.-]{10,40}', ticket['pushed_at']):
         raise ValueError('invalid push timestamp')
-    if ticket.get('label') not in tuple(f'cs-{s}-nc-n0-v1' for s in SITES):
+    race_labels = {f'cs-{s}-nc-n0-v1' for s in SITES}
+    coverage_labels = {f'cs-{s}-nc-n{n}-pr-v1' for s in SITES for n in range(3)
+                       if (s, n) != ('mty', 2)}
+    if ticket.get('kind') == 'race' and ticket.get('label') not in race_labels:
         raise ValueError('unknown Race pool')
-    if (env['CS_RACE_RUNNER'] != ticket['label'] or
+    if ticket.get('kind') == 'coverage' and (ticket.get('label') not in coverage_labels or
+                                              ticket.get('group') not in (0, 1)):
+        raise ValueError('unknown Coverage pool or group')
+    if (env.get('SHARED_RUNNER_LABEL', env.get('CS_RACE_RUNNER')) != ticket['label'] or
             not re.fullmatch(re.escape(ticket['label']) + r'-[a-z0-9]+-runner-[a-z0-9]+', env['RUNNER_NAME'])):
         raise ValueError('wrong runner')
     if env['RACE_SOURCE'] != ticket['source'] or env['RACE_HEAD'] != ticket['head']:
@@ -114,7 +123,18 @@ def validate_parent(ticket, parent, pr):
 
 
 def validate_grants(ticket, grants, child):
-    if not isinstance(grants, dict) or any(grants.get(k) != ticket[k] for k in
+    if not isinstance(grants, dict):
+        raise ValueError('invalid grant document')
+    key = os.environ.get('CS_SHARED_ADMISSION_GRANT_KEY', '')
+    signature = grants.get('signature')
+    if not isinstance(key, str) or len(key) < 32 or not isinstance(signature, str):
+        raise ValueError('missing signed-grant verifier')
+    body = {k: v for k, v in grants.items() if k != 'signature'}
+    payload = json.dumps(body, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+    expected = hmac.new(key.encode(), payload, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        raise ValueError('invalid grant signature')
+    if any(grants.get(k) != ticket[k] for k in
         ('parent', 'attempt', 'pr', 'base', 'head', 'source', 'parent_sha')):
         raise ValueError('grant batch does not match live parent')
     workers = grants.get('workers')
@@ -122,16 +142,18 @@ def validate_grants(ticket, grants, child):
         raise ValueError('invalid grant batch')
     selected = [w for w in workers if isinstance(w, dict) and w.get('id') == child and
                 w.get('nonce') == ticket['nonce'] and w.get('claim') == ticket['claim'] and
-                w.get('generation') == ticket['generation'] and w.get('kind') == 'race' and
+                w.get('generation') == ticket['generation'] and w.get('kind') == ticket['kind'] and
                 w.get('label') == ticket['label']]
     if len(selected) != 1:
-        raise ValueError('this worker has no exact Race grant')
+        raise ValueError('this worker has no exact shared grant')
 
 
 def main():
     ticket = validate_ticket(json.loads(os.environ['SHARED_RACE_TICKET']), os.environ)
     child = int(os.environ['GITHUB_RUN_ID'])
-    deadline = time.monotonic() + 900
+    # The controller can spend 15 minutes acquiring the last of three runners
+    # after the first worker has started waiting at this gate.
+    deadline = time.monotonic() + 1200
     artifact_name = f"shared-pr-grants-{ticket['parent']}-{ticket['attempt']}"
     while time.monotonic() < deadline:
         parent = api('/actions/runs/' + str(ticket['parent']))
@@ -145,7 +167,8 @@ def main():
             grants = artifact_payload(matches[0]['id'])
             if grants is not None:
                 validate_grants(ticket, grants, child)
-                print('SHARED_RACE_GRANT authorized=true child=' + str(child), flush=True)
+                print('SHARED_PR_GRANT authorized=true kind=' + ticket['kind'] +
+                      ' child=' + str(child), flush=True)
                 return
         time.sleep(5)
     raise TimeoutError('shared Race grant unavailable; PR code not checked out')

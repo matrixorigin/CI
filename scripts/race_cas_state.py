@@ -8,6 +8,7 @@ This module performs no dispatch or network I/O by itself.
 import copy
 import hashlib
 import json
+import time
 import uuid
 
 
@@ -73,7 +74,16 @@ def transact(backend, operation_id, operation, *, intent=None, attempts=12):
         # request must be able to retry once capacity is released.
         if isinstance(result, dict) and result.get('action') == 'wait':
             return result
-        updated["operations"][operation_id] = {'fingerprint': fingerprint, 'result': result}
+        # A parent controller cannot live beyond GitHub's bounded job window.
+        # Old idempotency receipts are safe to prune after two days; active
+        # claims and dispatch intents are separate and are never TTL-pruned.
+        cutoff = time.time() - 48 * 3600
+        updated['operations'] = {key: receipt for key, receipt in updated['operations'].items()
+                                 if not isinstance(receipt, dict) or
+                                 not isinstance(receipt.get('recorded_at'), (int, float)) or
+                                 receipt['recorded_at'] >= cutoff}
+        updated["operations"][operation_id] = {'fingerprint': fingerprint, 'result': result,
+                                                'recorded_at': time.time()}
         # A unique nonce prevents an old ETag becoming valid again after ABA.
         updated["nonce"] = uuid.uuid4().hex
         try:

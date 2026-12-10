@@ -71,6 +71,17 @@ class AdmissionTest(unittest.TestCase):
         for data, now in ((snapshot(), 161), ({"complete": False, "captured_at": 100, "nodes": []}, 100)):
             self.assertEqual(self.admission.acquire("race", data, now=now)["action"], "wait")
 
+    def test_unavailable_site_cannot_receive_claim_but_healthy_site_can(self):
+        data = snapshot()
+        data['nodes'] = [row for row in data['nodes'] if row['site'] == 'jed']
+        data['site_status'] = {site: ('verified' if site == 'jed' else 'unavailable')
+                               for site in ('jed', 'mty', 'mnl2', 'ruh')}
+        result = self.admission.acquire('race', data, now=100, coverage_reserve=0)
+        self.assertEqual(result['action'], 'dispatch')
+        self.assertEqual(result['pool'], 'cs-jed-nc-n0-v1')
+        data['site_status']['mty'] = 'verified'
+        self.assertEqual(self.admission.acquire('coverage', data, now=100)['action'], 'wait')
+
     def test_three_pr_mixed_requests_in_separate_processes(self):
         data = snapshot()
         for node in data["nodes"]:

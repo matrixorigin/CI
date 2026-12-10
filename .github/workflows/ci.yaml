@@ -14,6 +14,11 @@ on:
         required: false
         type: number
         default: 6
+      run_ut:
+        description: "Keep SCA but move Race UT to the shared PR controller when false"
+        required: false
+        type: boolean
+        default: true
       ut_sharded:
         description: "Run the complete race UT suite as four disjoint parallel shards"
         required: false
@@ -45,6 +50,9 @@ on:
         type: string
         default: ''
     secrets:
+      CS_SHARED_ADMISSION_GRANT_KEY:
+        description: "Controller-only grant signing key; exposed only to pre-checkout gate"
+        required: false
       TOKEN_ACTION:
         description: "Token for checkout (e.g. pull from fork/private)"
         required: false
@@ -82,8 +90,8 @@ on:
 jobs:
   ut-linux-x86-shard:
     if: >-
-      ${{ !inputs.ut_startup_probe || github.repository != 'matrixorigin/matrixone' ||
-          github.ref != 'refs/heads/weilu-runner-test' || !contains(fromJSON('["Ariznawlll","github-actions[bot]"]'), github.actor) }}
+      ${{ inputs.run_ut && (!inputs.ut_startup_probe || github.repository != 'matrixorigin/matrixone' ||
+          github.ref != 'refs/heads/weilu-runner-test' || !contains(fromJSON('["Ariznawlll","github-actions[bot]"]'), github.actor)) }}
     strategy:
       fail-fast: false
       # Bound runner fan-out even if the shard list evolves later.
@@ -132,6 +140,7 @@ jobs:
           CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
           RACE_SOURCE: ${{ inputs.race_source }}
           RACE_HEAD: ${{ inputs.race_head }}
+          CS_SHARED_ADMISSION_GRANT_KEY: ${{ secrets.CS_SHARED_ADMISSION_GRANT_KEY }}
           GH_TOKEN: ${{ github.token }}
         run: python3 -I trusted-race-gate/scripts/race_pr_gate.py
       - name: Pre Clean Some Unneeded Images
@@ -603,7 +612,7 @@ jobs:
   # so merging this workflow has no extra runner cost for existing callers.
   ut-linux-x86:
     if: >-
-      ${{ always() && inputs.ut_sharded &&
+      ${{ always() && inputs.run_ut && inputs.ut_sharded &&
           (!inputs.ut_startup_probe || github.repository != 'matrixorigin/matrixone' ||
            github.ref != 'refs/heads/weilu-runner-test' || !contains(fromJSON('["Ariznawlll","github-actions[bot]"]'), github.actor)) }}
     needs: ut-linux-x86-shard

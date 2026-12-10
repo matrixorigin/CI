@@ -1,4 +1,9 @@
+import hashlib
+import hmac
+import json
+import os
 import unittest
+from unittest.mock import patch
 
 from race_pr_gate import validate_grants, validate_parent, validate_ticket
 
@@ -24,10 +29,19 @@ def fixture():
                   source='matrixorigin/matrixone', parent_sha='c' * 40,
                   workers=[dict(id=789, nonce='nonce-12345', claim='claim-12345',
                                 generation=1, kind='race', label='cs-jed-nc-n0-v1')])
+    grants['signature'] = hmac.new(b'k' * 32, json.dumps(grants, sort_keys=True,
+        separators=(',', ':')).encode(), hashlib.sha256).hexdigest()
     return ticket, env, parent, pr, grants
 
 
 class ProductionGateTests(unittest.TestCase):
+    def setUp(self):
+        self.key = patch.dict(os.environ, CS_SHARED_ADMISSION_GRANT_KEY='k' * 32)
+        self.key.start()
+
+    def tearDown(self):
+        self.key.stop()
+
     def test_exact_live_pr_and_grant(self):
         ticket, env, parent, pr, grants = fixture()
         self.assertIs(validate_ticket(ticket, env), ticket)
@@ -53,10 +67,32 @@ class ProductionGateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_grants(ticket, dict(grants, workers=[dict(grants['workers'][0], kind='coverage')]), 789)
 
+    def test_unsigned_or_tampered_parent_artifact_rejected(self):
+        ticket, _, _, _, grants = fixture()
+        with self.assertRaises(ValueError):
+            validate_grants(ticket, dict(grants, signature='0' * 64), 789)
+        with patch.dict(os.environ, CS_SHARED_ADMISSION_GRANT_KEY=''):
+            with self.assertRaises(ValueError):
+                validate_grants(ticket, grants, 789)
+
     def test_isolated_ticket_never_runs_real_ut(self):
         ticket, env, _, _, _ = fixture()
         with self.assertRaises(ValueError):
             validate_ticket(dict(ticket, isolated=True), env)
+
+    def test_exact_coverage_group_uses_same_signed_grant(self):
+        ticket, env, parent, pr, grants = fixture()
+        ticket.update(kind='coverage', group=1, label='cs-jed-nc-n1-pr-v1')
+        env.update(SHARED_RUNNER_LABEL=ticket['label'],
+                   RUNNER_NAME=ticket['label'] + '-abc-runner-123')
+        worker = dict(grants['workers'][0], kind='coverage', label=ticket['label'])
+        grants['workers'] = [worker]
+        unsigned = {k: v for k, v in grants.items() if k != 'signature'}
+        grants['signature'] = hmac.new(b'k' * 32, json.dumps(unsigned, sort_keys=True,
+            separators=(',', ':')).encode(), hashlib.sha256).hexdigest()
+        validate_ticket(ticket, env)
+        validate_parent(ticket, parent, pr)
+        validate_grants(ticket, grants, 789)
 
 
 if __name__ == '__main__':
