@@ -152,6 +152,39 @@ class NodeCacheTests(unittest.TestCase):
         pin('b' * 40)
         self.assertNotEqual(n.native_key(source, self.runtime)[0], first)
 
+    def test_prepare_native_accepts_current_headers_and_rejects_missing_required_headers(self):
+        source = self.root / 'source'
+        include = source / 'thirdparties/install/include'
+        include.mkdir(parents=True)
+        (source / 'cgo').mkdir()
+        (source / 'cgo/libmo.so').write_bytes(b'native library')
+        for name in ('xxhash.h', 'usearch.h'):
+            (include / name).write_text(name)
+        state = self.root / 'state.json'
+        c.atomic_json(state, {'source': str(source)})
+        result = self.root / 'native-result.json'
+
+        for restored in (False, True):
+            with self.subTest(restored=restored), \
+                 patch.object(n, 'restore_native', return_value=restored), \
+                 patch.object(n, 'native_manifest', return_value={'outputs': {}}), \
+                 patch.object(n.subprocess, 'run'):
+                result.unlink(missing_ok=True)
+                n.prepare_native(state)
+                self.assertEqual(c.read_json(result)['native_hit'], restored)
+                (include / 'roaring.h').touch()
+                result.unlink()
+                n.prepare_native(state)
+                self.assertEqual(c.read_json(result)['native_hit'], restored)
+                (include / 'roaring.h').unlink()
+                for name in ('xxhash.h', 'usearch.h'):
+                    result.unlink(missing_ok=True)
+                    (include / name).unlink()
+                    with self.assertRaisesRegex(ValueError, 'native required header absent'):
+                        n.prepare_native(state)
+                    self.assertFalse(result.exists())
+                    (include / name).write_text(name)
+
     def test_error_marker_overrides_apparent_test_success(self):
         local=self.root/'private';local.mkdir()
         c.atomic_json(local/'validation-failed.json',{'invalid':True})

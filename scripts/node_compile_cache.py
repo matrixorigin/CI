@@ -324,7 +324,7 @@ def prepare_native(state_path):
                 c.require(c.digest(source/name)==r['sha256'], 'Make changed restored native bytes')
     else:
         subprocess.run([str(Path(__file__).with_name('prepare_coverage_cgo.sh'))],cwd=source,check=True)
-    for name in ('xxhash.h','roaring.h','usearch.h'):
+    for name in ('xxhash.h','usearch.h'):
         c.require((source/'thirdparties/install/include'/name).is_file(), 'native required header absent')
     value=native_digest(source)
     report={'native_hit':restored,'native_seconds':round(time.monotonic()-started,6),'native_output_sha256':value}
