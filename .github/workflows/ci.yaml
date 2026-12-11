@@ -14,12 +14,37 @@ on:
         required: false
         type: number
         default: 6
+      run_ut:
+        description: "Keep SCA but move Race UT to the shared PR controller when false"
+        required: false
+        type: boolean
+        default: true
       ut_sharded:
         description: "Run the complete race UT suite as four disjoint parallel shards"
         required: false
         type: boolean
         default: false
+      cs_race_runner:
+        description: "Exact node-pinned CS Race runner pool"
+        required: false
+        type: string
+        default: ''
+      shared_race_ticket:
+        description: "Trusted production controller grant for a single CS Race worker"
+        type: string
+        default: ''
+      race_source:
+        description: "Exact PR head repository; verified against the shared grant before checkout"
+        type: string
+        default: ''
+      race_head:
+        description: "Exact PR head commit; verified against the shared grant before checkout"
+        type: string
+        default: ''
     secrets:
+      CS_SHARED_ADMISSION_GRANT_KEY:
+        description: "Controller-only grant signing key; exposed only to pre-checkout gate"
+        required: false
       TOKEN_ACTION:
         description: "Token for checkout (e.g. pull from fork/private)"
         required: false
@@ -38,6 +63,18 @@ on:
       S3BUCKET:
         description: "S3BUCKET For Test"
         required: true
+      CS_S3_JED_CONFIG:
+        description: "JED CS test S3 fixture"
+        required: false
+      CS_S3_MTY_CONFIG:
+        description: "MTY CS test S3 fixture"
+        required: false
+      CS_S3_MNL2_CONFIG:
+        description: "MNL2 CS test S3 fixture"
+        required: false
+      CS_S3_RUH_CONFIG:
+        description: "RUH CS test S3 fixture"
+        required: false
       EE_DB_ADDR:
         description: "matrixone cloud host"
         required: true
@@ -56,6 +93,7 @@ on:
 
 jobs:
   ut-linux-x86-shard:
+    if: ${{ inputs.run_ut }}
     strategy:
       fail-fast: false
       # Bound runner fan-out even if the shard list evolves later.
@@ -63,14 +101,64 @@ jobs:
       matrix:
         ut_shard: ${{ fromJSON(inputs.ut_sharded && '["light","issues","embedded","heavy-plan"]' || '["all"]') }}
     environment: ci
-    runs-on: ${{ vars.UT_RUNNER_LABEL || 'ubuntu-22.04' }}
+    runs-on: ${{ inputs.cs_race_runner || vars.UT_RUNNER_LABEL || 'ubuntu-22.04' }}
     # Preserve the existing check and execution path for every caller that has
     # not opted into sharding. In sharded mode only the summary job below owns
     # the established required-check name.
     name: ${{ inputs.ut_sharded && format('UT Test shard {0} on Ubuntu/x86', matrix.ut_shard) || 'UT Test on Ubuntu/x86' }}
     steps:
-      - name: Pre Clean Some Unneeded Images
+      - name: Reject unreserved CS Race UT
+        env:
+          CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
+          SHARED_RACE_TICKET: ${{ inputs.shared_race_ticket }}
+          UT_SHARDED: ${{ inputs.ut_sharded }}
         run: |
+          set -euo pipefail
+          # A node-pinned label alone is not admission. One grant authorizes
+          # exactly one full Race worker, never a four-shard fan-out.
+          if [[ -n "$CS_RACE_RUNNER" || "$RUNNER_NAME" == cs-*-runner-* ]]; then
+            test -n "$SHARED_RACE_TICKET"
+            test "$UT_SHARDED" = false
+          else
+            test -z "$SHARED_RACE_TICKET"
+          fi
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        if: ${{ inputs.shared_race_ticket != '' }}
+        with:
+          repository: matrixorigin/CI
+          # actionlint's pinned schema predates reusable-workflow job.workflow_sha.
+          # The runtime field still pins helpers to this exact called workflow.
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          path: trusted-race-gate
+          sparse-checkout: |
+            scripts/race_pr_gate.py
+            scripts/race_site_s3.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Verify exact PR, runner and shared Race grant before UT
+        if: ${{ inputs.shared_race_ticket != '' }}
+        env:
+          SHARED_RACE_TICKET: ${{ inputs.shared_race_ticket }}
+          CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
+          RACE_SOURCE: ${{ inputs.race_source }}
+          RACE_HEAD: ${{ inputs.race_head }}
+          CS_SHARED_ADMISSION_GRANT_KEY: ${{ secrets.CS_SHARED_ADMISSION_GRANT_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I trusted-race-gate/scripts/race_pr_gate.py
+      - name: Pre Clean Some Unneeded Images
+        env:
+          CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
+        run: |
+          if [[ -n "$CS_RACE_RUNNER" ]]; then
+            [[ "$CS_RACE_RUNNER" =~ ^cs-(jed|mty|mnl2|ruh)-nc-n0-v1$ ]] || exit 1
+            [[ "$RUNNER_NAME" == "$CS_RACE_RUNNER"-*-runner-* ]] || exit 1
+          fi
+          # Never prune host Docker state or rewrite /tmp on a CS runner.
+          # The legacy cleanup path remains unchanged for non-CS runners.
+          if [[ "$RUNNER_NAME" == cs-*-runner-* ]]; then
+            echo 'CS runner: skipping host Docker and workspace cleanup'
+            exit 0
+          fi
           echo "===== disk before clean ====="
           sudo df -h /
           sudo df -h /mnt || true
@@ -103,18 +191,20 @@ jobs:
 
       - name: Parse Time for moc
         id: time
+        env:
+          PR_PUSHED_AT: ${{ inputs.shared_race_ticket != '' && fromJSON(inputs.shared_race_ticket).pushed_at || github.event.pull_request.head.repo.pushed_at }}
         run: |
           export TZ='Asia/Shanghai'
 
           #utcTime="2024-11-15T08:33:52Z"
-          action_time=${{ github.event.pull_request.head.repo.pushed_at }}
+          action_time="$PR_PUSHED_AT"
           ACTION_TIME=$(date -d "${action_time}" '+%Y-%m-%d %H:%M:%S')
 
           # 获取格式化的日期时间字符串
           time=$(date '+%Y-%m-%d %H:%M:%S')
 
           # action link
-          action_link="https://github.com/${{ github.event.pull_request.base.repo.full_name }}/actions/runs/${{ github.run_id }}"
+          action_link="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
           echo "ACTION_TIME=${ACTION_TIME}"
           echo "START_TIME=${time}"
@@ -128,25 +218,58 @@ jobs:
         with:
           token: ${{ secrets.TOKEN_ACTION }}
           fetch-depth: "3"
-          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          repository: ${{ inputs.shared_race_ticket != '' && inputs.race_source || github.event.pull_request.head.repo.full_name }}
           # Every matrix child must test the immutable commit that triggered
           # this run. A mutable branch ref can move while sibling shards queue,
           # producing one green check from tests of different revisions.
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ inputs.shared_race_ticket != '' && inputs.race_head || github.event.pull_request.head.sha }}
       - name: Set up Go
         uses: matrixorigin/CI/actions/setup-env@main
         with:
           setup-java: true
           go-version-file: "${{ github.workspace }}/go.mod"
-      - name: Set env
+      - name: Set UT workdir
+        run: echo "UT_WORKDIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+      - name: Set legacy S3 env
+        if: ${{ inputs.shared_race_ticket == '' }}
         run: |
           echo "endpoint=${{ secrets.S3ENDPOINT }}" >> $GITHUB_ENV
           echo "region=${{ secrets.S3REGION }}" >> $GITHUB_ENV
           echo "apikey=${{ secrets.S3APIKEY }}" >> $GITHUB_ENV
           echo "apisecret=${{ secrets.S3APISECRET }}" >> $GITHUB_ENV
           echo "bucket=${{ secrets.S3BUCKET }}" >> $GITHUB_ENV
-          # set ut workdir
-          echo "UT_WORKDIR=${{ github.workspace }}" >> $GITHUB_ENV
+      # Each CS site has its own test S3. The verified grant pins this worker
+      # to one site, so only that site's fixture is exposed to the PR job.
+      # This preserves the existing Race UT test set: it does not inject
+      # TEST_S3FS_CS or start the separate post-commit live S3 cases.
+      - name: Set JED CS Race S3 env
+        if: ${{ inputs.shared_race_ticket != '' && inputs.cs_race_runner == 'cs-jed-nc-n0-v1' }}
+        env:
+          CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
+          CS_S3_SITE: jed
+          CS_S3_CONFIG: ${{ secrets.CS_S3_JED_CONFIG }}
+        run: python3 -I trusted-race-gate/scripts/race_site_s3.py
+      - name: Set MTY CS Race S3 env
+        if: ${{ inputs.shared_race_ticket != '' && inputs.cs_race_runner == 'cs-mty-nc-n0-v1' }}
+        env:
+          CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
+          CS_S3_SITE: mty
+          CS_S3_CONFIG: ${{ secrets.CS_S3_MTY_CONFIG }}
+        run: python3 -I trusted-race-gate/scripts/race_site_s3.py
+      - name: Set MNL2 CS Race S3 env
+        if: ${{ inputs.shared_race_ticket != '' && inputs.cs_race_runner == 'cs-mnl2-nc-n0-v1' }}
+        env:
+          CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
+          CS_S3_SITE: mnl2
+          CS_S3_CONFIG: ${{ secrets.CS_S3_MNL2_CONFIG }}
+        run: python3 -I trusted-race-gate/scripts/race_site_s3.py
+      - name: Set RUH CS Race S3 env
+        if: ${{ inputs.shared_race_ticket != '' && inputs.cs_race_runner == 'cs-ruh-nc-n0-v1' }}
+        env:
+          CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
+          CS_S3_SITE: ruh
+          CS_S3_CONFIG: ${{ secrets.CS_S3_RUH_CONFIG }}
+        run: python3 -I trusted-race-gate/scripts/race_site_s3.py
       - name: Configure Shanghai Go proxy
         if: ${{ contains(vars.UT_RUNNER_LABEL, 'shanghai') }}
         env:
@@ -523,7 +646,7 @@ jobs:
   # default single-runner mode: its real UT job already owns the required name,
   # so merging this workflow has no extra runner cost for existing callers.
   ut-linux-x86:
-    if: ${{ always() && inputs.ut_sharded }}
+    if: ${{ always() && inputs.run_ut && inputs.ut_sharded }}
     needs: ut-linux-x86-shard
     runs-on: ubuntu-22.04
     name: ${{ inputs.ut_sharded && 'UT Test on Ubuntu/x86' || 'UT shard summary (disabled)' }}
@@ -538,6 +661,7 @@ jobs:
           fi
           echo "Every UT shard succeeded"
   sca:
+    if: ${{ inputs.shared_race_ticket == '' }}
     environment: ci
     # SCA is CPU-bound but does not run the database or BVT; validate it on
     # the smaller standard ARM runner. A repository variable remains an
