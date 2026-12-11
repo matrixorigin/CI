@@ -25,16 +25,8 @@ on:
         type: boolean
         default: false
       cs_race_runner:
-        description: "Isolated prototype: exact node-pinned CS Race runner pool"
+        description: "Exact node-pinned CS Race runner pool"
         required: false
-        type: string
-        default: ''
-      ut_startup_probe:
-        description: "Isolated test-branch-only runner startup probe; never runs UT"
-        required: false
-        type: boolean
-        default: false
-      shared_startup_ticket:
         type: string
         default: ''
       shared_race_ticket:
@@ -72,16 +64,16 @@ on:
         description: "S3BUCKET For Test"
         required: true
       CS_S3_JED_CONFIG:
-        description: "JED CS test S3 fixture (not the shared admission ledger)"
+        description: "JED CS test S3 fixture"
         required: false
       CS_S3_MTY_CONFIG:
-        description: "MTY CS test S3 fixture (not the shared admission ledger)"
+        description: "MTY CS test S3 fixture"
         required: false
       CS_S3_MNL2_CONFIG:
-        description: "MNL2 CS test S3 fixture (not the shared admission ledger)"
+        description: "MNL2 CS test S3 fixture"
         required: false
       CS_S3_RUH_CONFIG:
-        description: "RUH CS test S3 fixture (not the shared admission ledger)"
+        description: "RUH CS test S3 fixture"
         required: false
       EE_DB_ADDR:
         description: "matrixone cloud host"
@@ -101,9 +93,7 @@ on:
 
 jobs:
   ut-linux-x86-shard:
-    if: >-
-      ${{ inputs.run_ut && (!inputs.ut_startup_probe || github.repository != 'matrixorigin/matrixone' ||
-          github.ref != 'refs/heads/weilu-runner-test' || !contains(fromJSON('["Ariznawlll","github-actions[bot]"]'), github.actor)) }}
+    if: ${{ inputs.run_ut }}
     strategy:
       fail-fast: false
       # Bound runner fan-out even if the shard list evolves later.
@@ -122,7 +112,6 @@ jobs:
           CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
           SHARED_RACE_TICKET: ${{ inputs.shared_race_ticket }}
           UT_SHARDED: ${{ inputs.ut_sharded }}
-          UT_STARTUP_PROBE: ${{ inputs.ut_startup_probe }}
         run: |
           set -euo pipefail
           # A node-pinned label alone is not admission. One grant authorizes
@@ -130,7 +119,6 @@ jobs:
           if [[ -n "$CS_RACE_RUNNER" || "$RUNNER_NAME" == cs-*-runner-* ]]; then
             test -n "$SHARED_RACE_TICKET"
             test "$UT_SHARDED" = false
-            test "$UT_STARTUP_PROBE" = false
           else
             test -z "$SHARED_RACE_TICKET"
           fi
@@ -658,10 +646,7 @@ jobs:
   # default single-runner mode: its real UT job already owns the required name,
   # so merging this workflow has no extra runner cost for existing callers.
   ut-linux-x86:
-    if: >-
-      ${{ always() && inputs.run_ut && inputs.ut_sharded &&
-          (!inputs.ut_startup_probe || github.repository != 'matrixorigin/matrixone' ||
-           github.ref != 'refs/heads/weilu-runner-test' || !contains(fromJSON('["Ariznawlll","github-actions[bot]"]'), github.actor)) }}
+    if: ${{ always() && inputs.run_ut && inputs.ut_sharded }}
     needs: ut-linux-x86-shard
     runs-on: ubuntu-22.04
     name: ${{ inputs.ut_sharded && 'UT Test on Ubuntu/x86' || 'UT shard summary (disabled)' }}
@@ -675,36 +660,8 @@ jobs:
             exit 1
           fi
           echo "Every UT shard succeeded"
-  ut-cs-startup-probe:
-    if: >-
-      ${{ inputs.ut_startup_probe && github.repository == 'matrixorigin/matrixone' &&
-          github.ref == 'refs/heads/weilu-runner-test' && github.actor == 'Ariznawlll' && inputs.shared_startup_ticket == '' }}
-    runs-on: ${{ inputs.cs_race_runner }}
-    timeout-minutes: 4
-    steps:
-      - name: Verify exact CS Race runner without running UT
-        env:
-          CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
-        run: |
-          set -euo pipefail
-          [[ "$CS_RACE_RUNNER" =~ ^cs-(jed|mty|mnl2|ruh)-nc-n0-v1$ ]]
-          [[ "$RUNNER_NAME" == "$CS_RACE_RUNNER"-*-runner-* ]]
-          echo "CS_RACE_ENTRY startup runner=$RUNNER_NAME"
-          sleep 20
-          echo 'CS_RACE_ENTRY completed no_ut=true'
-  ut-shared-startup-probe:
-    if: >-
-      inputs.ut_startup_probe && inputs.shared_startup_ticket != '' &&
-      github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' &&
-      contains(fromJSON('["Ariznawlll","github-actions[bot]"]'), github.actor)
-    uses: ./.github/workflows/isolated-startup-gate.yaml
-    with:
-      ticket: ${{ inputs.shared_startup_ticket }}
-      runner_label: ${{ inputs.cs_race_runner }}
   sca:
-    if: >-
-      ${{ inputs.shared_race_ticket == '' && (!inputs.ut_startup_probe || github.repository != 'matrixorigin/matrixone' ||
-          github.ref != 'refs/heads/weilu-runner-test' || !contains(fromJSON('["Ariznawlll","github-actions[bot]"]'), github.actor)) }}
+    if: ${{ inputs.shared_race_ticket == '' }}
     environment: ci
     # SCA is CPU-bound but does not run the database or BVT; validate it on
     # the smaller standard ARM runner. A repository variable remains an
@@ -844,7 +801,6 @@ jobs:
           if [[ "${{ steps.native-cache.outputs.cache-hit }}" == "true" ]] && \
             [[ -f thirdparties/install/include/xxhash.h ]] && \
             [[ -f thirdparties/install/include/usearch.h ]] && \
-            [[ -f thirdparties/install/lib/libroaring.a ]] && \
             [[ -f thirdparties/install/lib/libusearch_c.a ]] && \
             [[ "$onnx_usable" == "true" ]] && \
             [[ -f cgo/libmo.a ]] && \
@@ -913,7 +869,6 @@ jobs:
           fi
           test -f thirdparties/install/include/xxhash.h
           test -f thirdparties/install/include/usearch.h
-          test -f thirdparties/install/lib/libroaring.a
           test -f thirdparties/install/lib/libusearch_c.a
           if [[ "${{ steps.native-requirements.outputs.onnx-required }}" == "true" ]]; then
             find thirdparties/install/lib -maxdepth 1 -type f -name 'onnxruntime*.so' -print -quit | grep -q .

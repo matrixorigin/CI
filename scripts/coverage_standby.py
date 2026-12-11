@@ -1124,8 +1124,6 @@ def reserve(t, pick_label, deadline):
             parent_meta(t, deadline=deadline)
             meta = child_meta(r, t, pool, changed.actual)
             if meta["status"] != "completed":
-                if os.environ.get('COVERAGE_NO_PREGRANT_CANCEL') == 'true':
-                    raise ValueError('worker revision changed; retain ungranted worker without cancellation')
                 withdraw(r, t, pool, changed.actual, deadline)
             print(f"{pool} child {r} ended without a grant after branch movement", flush=True)
     raise ValueError("workflow revision kept changing; no worker granted")
@@ -1361,12 +1359,6 @@ def select_worker(t, deadline):
 
         def may_handoff(retrying):
             nonlocal job, replacement, starting
-            # Isolated safety mode: GitHub does not provide an atomic
-            # cancel-if-unassigned operation. Keep the worker even if a
-            # snapshot says queued/unassigned; it may be assigned immediately
-            # after that read. A completed worker can still be replaced.
-            if os.environ.get('COVERAGE_NO_PREGRANT_CANCEL') == 'true':
-                return False
             job = observe(r, t, pool)
             if not unassigned(job):
                 return False
@@ -1765,12 +1757,6 @@ def revoke():
         if not path.exists():
             return
         verify = partial(reconcile_child_meta, wait_for_display_title=True)
-        # The selector may time out while assignment metadata is lagging.
-        # No pre-grant cancel means no read-to-cancel race; the exact worker
-        # remains ungranted and its own admission/liveness checks stop PR code.
-        if os.environ.get('COVERAGE_NO_PREGRANT_CANCEL') == 'true':
-            print('retaining ungranted worker; cancellation cannot be made atomic', flush=True)
-            return
     receipt = json.loads(path.read_text())
     t, child, pool = receipt["ticket"], receipt["child"], receipt["pool"]
     selected = os.environ.get("CHILD")
@@ -1781,16 +1767,6 @@ def revoke():
           and type(child) is int and child > 0 and (not selected or selected == str(child))
           and isinstance(t.get("revision"), str) and re.fullmatch("[a-f0-9]{40}", t["revision"])
           and pool in POOLS and digest(receipt["nonce"]) == t["key"], "invalid selector receipt")
-    if granted and os.environ.get('COVERAGE_NO_PREGRANT_CANCEL') == 'true':
-        # grant.json is written before its artifact is published. A local file
-        # alone is not proof that the worker has actually been authorized.
-        try:
-            published = artifact(t['parent'], f'coverage-admit-{child}', 'grant.json')
-        except (OSError, ValueError, KeyError, TypeError):
-            published = None
-        if published != receipt:
-            print('retaining worker; published grant not confirmed', flush=True)
-            return
     # The exact dispatch ticket owns an ungranted reservation even if main moved.
     revision = t["revision"] if granted else None
     deadline = time.monotonic() + WORKER_READ_RECOVERY_SECONDS

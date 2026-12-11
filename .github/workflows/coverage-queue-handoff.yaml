@@ -59,7 +59,7 @@ jobs:
       uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
       with:
         repository: matrixorigin/CI
-        ref: 7a8cf1854da5ca4cc5ffb5a1f2cbc454162ad589
+        ref: 5e3bd3f527694410f89a485efc479c34dd993f2f
         path: reviewed
         sparse-checkout: |
           scripts
@@ -106,10 +106,6 @@ jobs:
         CS_COVERAGE_CAPACITY_KUBECONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
         CS_COVERAGE_CAPACITY_KUBECONFIG_RUH: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
         ACTIONS_TOKEN: ${{ github.token }}
-        # Isolated-branch safety policy: no cancellation before a grant.
-        # A queued ungranted worker can otherwise acquire a runner between
-        # the last metadata read and GitHub's cancellation request.
-        COVERAGE_NO_PREGRANT_CANCEL: 'true'
       run: python3 -m scripts.coverage_standby choose
     - name: Release exactly one worker
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -141,5 +137,4 @@ jobs:
         SOURCE: ${{ inputs.source }}
         PR: ${{ github.event.pull_request.number }}
         ACTIONS_TOKEN: ${{ github.token }}
-        COVERAGE_NO_PREGRANT_CANCEL: 'true'
       run: python3 -m scripts.coverage_standby revoke

@@ -2062,27 +2062,6 @@ finally:
                             s.revoke()
                         api.assert_not_called()
 
-    def test_safe_mode_never_cancels_ungranted_worker_on_revoke(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, 'reservation.json').write_text(json.dumps(self.grant))
-            with patch.dict(os.environ, {**self.selector_env, 'RUNNER_TEMP': tmp,
-                                         'COVERAGE_NO_PREGRANT_CANCEL': 'true'}), \
-                 patch.object(s, 'api') as api:
-                s.revoke()
-                api.assert_not_called()
-
-    def test_safe_mode_local_grant_without_published_artifact_is_not_cancelled(self):
-        for published in (None, {'child': 999}, OSError('artifact unavailable')):
-            with self.subTest(published=published), tempfile.TemporaryDirectory() as tmp:
-                Path(tmp, 'grant.json').write_text(json.dumps(self.grant))
-                with patch.dict(os.environ, {**self.selector_env, 'RUNNER_TEMP': tmp,
-                                             'COVERAGE_NO_PREGRANT_CANCEL': 'true'}), \
-                     patch.object(s, 'artifact', side_effect=published if isinstance(published, Exception) else None,
-                                  return_value=None if isinstance(published, Exception) else published), \
-                     patch.object(s, 'api') as api:
-                    s.revoke()
-                    api.assert_not_called()
-
     def test_admitted_worker_is_cancelled_when_selector_fails(self):
         proof = dict(allowed='true', verified_membership_http_status=204, pr_number='32922',
                      author='dev', head_repository=self.src, head_sha=self.sha)
@@ -2991,27 +2970,6 @@ class QueueRecovery(IsolatedActionsTestCase):
                 self.assertEqual(self.run_case(self.primary, offers=[[(self.alternate, 1)]], assignments=[(51, 192)],
                                               job_state=lambda child, t: partial if 179 <= t < 192 else {}, winner=51),
                                  [("dispatch", 51, self.primary)])
-
-    def test_live_runner_metadata_replayed_as_queued_never_withdraws(self):
-        # Runner identity is from isolated job 147604594353. GitHub reported
-        # that job completed; queued here is intentionally injected, not a
-        # claim that the transient state was observed in production.
-        pool = 'cs-ruh-nc-n0-pr-v1'
-        runner = 'cs-ruh-nc-n0-pr-v1-jp6k2-runner-bl4mg'
-        def metadata(child, elapsed):
-            if child == 51 and 179 <= elapsed < 192:
-                return {'status': 'queued', 'runner_id': 14693, 'runner_name': runner}
-            return {}
-        self.assertEqual(self.run_case(pool, offers=[[('cs-jed-nc-n1-pr-v1', 1)]],
-                                       assignments=[(51, 192)], job_state=metadata, winner=51),
-                         [('dispatch', 51, pool)])
-
-    def test_safe_mode_never_withdraws_a_queued_ungranted_worker(self):
-        with patch.dict(os.environ, {'COVERAGE_NO_PREGRANT_CANCEL': 'true'}):
-            events = self.run_case(self.primary, offers=[[(self.alternate, 1)]],
-                                   assignments=[(51, 240)], winner=51)
-        self.assertEqual(events[0], ('dispatch', 51, self.primary))
-        self.assertFalse(any(event[0] in ('cancel', 'terminal') for event in events))
 
     def test_assignment_during_github_cooldown_uses_the_existing_reservation(self):
         for start in (0, s.POOL_WAIT_SECONDS - 15):
