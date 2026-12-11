@@ -1,9 +1,8 @@
 """Trusted per-PR controller for Coverage(2)+Race(1) best-effort placement.
 
-It uses a verified, read-only four-site capacity snapshot. Its state is local
-to this Actions job, not a cross-PR reservation; concurrent PRs may choose the
-same available slot and GitHub/ARC will queue them. Workers run no PR code
-until a signed exact-run grant is published.
+It uses a verified four-site capacity snapshot and job-local state, not a
+cross-PR reservation. Concurrent PRs may choose the same pool; ARC queues
+them. Workers run no PR code until an exact-run grant is published.
 """
 import hashlib
 import hmac
@@ -15,13 +14,8 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from race_failover import prepare_handoff
-from race_fencing import Fence
-from race_local_state import LocalState
+from race_admission import Admission
 from race_pr_capacity import SITES, snapshot
-from race_pr_journal import DispatchJournal
-from race_reaper import release_terminal
-from race_shared_admission import SharedAdmission
 
 API = 'https://api.github.com/repos/matrixorigin/matrixone'
 WORKFLOW = '.github/workflows/coverage-standby-worker.yaml'
@@ -68,17 +62,6 @@ def require_context():
                 pushed_at=pr['head']['repo'].get('pushed_at') or pr['updated_at'])
 
 
-def backend():
-    if len(os.environ.get('CS_SHARED_ADMISSION_GRANT_KEY', '')) < 32:
-        raise ValueError('shared-admission signing key is not provisioned')
-    run = os.environ['GITHUB_RUN_ID']
-    attempt = os.environ['GITHUB_RUN_ATTEMPT']
-    if not run.isdecimal() or not attempt.isdecimal():
-        raise ValueError('invalid controller run identity')
-    return LocalState(Path(os.environ['RUNNER_TEMP']) /
-                      f'shared-pr-local-state-{run}-{attempt}.json')
-
-
 def configs():
     result = {site: os.environ.get('CS_COVERAGE_CAPACITY_KUBECONFIG_' + site.upper(), '') for site in SITES}
     if any(not value for value in result.values()):
@@ -98,16 +81,15 @@ def expected_run(run, nonce, base, revision):
 
 
 class Controller:
-    def __init__(self, *, context=None, store=None, capacity=None, api_call=api, state_path=None):
+    def __init__(self, *, context=None, admission=None, capacity=None, api_call=api, state_path=None):
         self.context = context if context is not None else require_context()
-        self.store = store if store is not None else backend()
         self.capacity = capacity if capacity is not None else lambda: snapshot(configs())
         self.api = api_call
-        self.admission = SharedAdmission(self.store)
-        self.fence = Fence(self.store)
-        self.journal = DispatchJournal(self.store)
-        self.path = Path(state_path) if state_path is not None else Path(os.environ['RUNNER_TEMP']) / 'shared-pr-controller.json'
-        self.state = json.loads(self.path.read_text()) if self.path.exists() else {'plans': [], 'children': [], 'selected': []}
+        self.path = (Path(state_path) if state_path is not None else Path(os.environ['RUNNER_TEMP']) /
+                     f"shared-pr-{self.context['parent']}-{self.context['attempt']}.json")
+        self.admission = admission if admission is not None else Admission()
+        self.state = (json.loads(self.path.read_text()) if self.path.exists() else
+                      {'children': [], 'selected': []})
 
     def save(self):
         self.path.write_text(json.dumps(self.state, sort_keys=True))
@@ -125,25 +107,29 @@ class Controller:
     def book(self):
         identifier = f"pr-{self.context['pr']}-parent-{self.context['parent']}-{self.context['attempt']}"
         deadline = time.monotonic() + 600
-        probe = 0
         while time.monotonic() < deadline:
             self.live_pr()
             current = self.capacity()
             now = time.time()
-            probe += 1
-            owner = dict(parent=self.context['parent'], attempt=self.context['attempt'], created_at=now)
-            result = self.admission.acquire_bundle(identifier + '-bundle-' + str(probe), current, now=now,
-                                                   coverage_reserve=2, owner=owner)
-            if result['action'] == 'dispatch':
-                for number, item in enumerate(result['plan']):
+            chosen = []
+            reason = 'no_capacity'
+            for kind in ('coverage', 'coverage', 'race'):
+                result = self.admission.acquire(kind, current, now=now, coverage_reserve=2)
+                if result['action'] != 'dispatch':
+                    reason = result['reason']
+                    break
+                chosen.append(dict(kind=kind, pool=result['pool'], claim=result['claim']))
+            if len(chosen) == 3:
+                for number, item in enumerate(chosen):
                     item.update(ticket=identifier + '-' + ('coverage-' + str(number) if number < 2 else 'race'),
                                 generation=1, group=number if number < 2 else 0)
-                    self.state['plans'].append(item)
-                self.save()
-                return
-            print('SHARED_PR_WAIT reason=' + result['reason'], flush=True)
+                return chosen
+            for item in chosen:
+                if not self.admission.release_unused(item['claim']):
+                    raise RuntimeError('failed to release unused local selection')
+            print('SHARED_PR_WAIT reason=' + reason, flush=True)
             time.sleep(15)
-        raise TimeoutError('shared admission had no complete PR capacity for 10 minutes')
+        raise TimeoutError('four sites had no complete PR capacity for 10 minutes')
 
     def _runs(self, branch):
         for page in range(1, 11):
@@ -158,7 +144,7 @@ class Controller:
         matches = [r for r in self._runs(branch) if
                    r.get('display_title') == 'SHARED-PR-' + nonce and r.get('head_sha') == revision]
         if len(matches) > 1:
-            raise RuntimeError('ambiguous worker dispatch; claim retained')
+            raise RuntimeError('ambiguous worker dispatch; no grant will be published')
         return matches[0] if matches else None
 
     def dispatch(self, plan):
@@ -168,15 +154,8 @@ class Controller:
         ticket = dict(self.context, revision=revision, nonce=nonce, claim=plan['claim'],
                       generation=plan['generation'], kind=plan['kind'], label=plan['pool'],
                       group=plan['group'], shared=True, isolated=False)
-        record = {key: ticket[key] for key in ('parent', 'attempt', 'pr', 'base', 'head', 'source',
-                                                'claim', 'generation', 'kind', 'nonce')}
-        record.update(ticket=plan['ticket'], pool=plan['pool'], created_at=time.time(),
-                      revision=revision, dispatch_ref=DISPATCH_REF)
-        self.fence.create('create-' + plan['ticket'], plan['ticket'], plan['claim'], plan['kind'])
-        self.journal.record('intent-' + nonce, record)
-        self.save()
-        # A failed/ambiguous POST is never retried. The local intent remains
-        # visible in this job, which searches for this exact nonce.
+        # A failed/ambiguous POST is never retried. If this controller dies
+        # before publishing the exact-run grant, the worker cannot run PR code.
         try:
             self.api('/actions/workflows/coverage-standby-worker.yaml/dispatches',
                      {'ref': DISPATCH_REF, 'inputs': {'ticket': json.dumps(ticket), 'pool': 'cs'}})
@@ -187,7 +166,6 @@ class Controller:
             run = self.find_run(nonce, revision)
             if run:
                 expected = expected_run(run, nonce, DISPATCH_REF, revision)
-                self.journal.attach('attach-' + nonce, plan['ticket'], plan['generation'], plan['claim'], expected)
                 child = dict(plan, id=run['id'], nonce=nonce, revision=revision,
                              expected=expected, dispatched_at=time.time())
                 self.state['children'].append(child)
@@ -225,40 +203,27 @@ class Controller:
                     raise RuntimeError('worker ended before grant; no PR checkout authorized')
                 if seen and (seen['runner_id'] or seen['runner_name']):
                     if not seen['runner_name'] or not seen['runner_name'].startswith(child['pool'] + '-'):
-                        raise RuntimeError('assigned runner does not match reserved pool')
-                    start = self.fence.start('start-' + child['nonce'], logical,
-                                             child['generation'], child['claim'], str(child['id']))
-                    if start['action'] == 'start':
-                        chosen[logical] = child
-                        self.state['selected'].append(child['nonce'])
-                        self.save()
+                        raise RuntimeError('assigned runner does not match selected pool')
+                    chosen[logical] = child
                     continue
                 if (seen and seen['status'] == 'queued' and
                         time.time() - child['dispatched_at'] >= SWITCH_SECONDS and
                         time.time() >= child.get('next_handoff_at', 0)):
                     fresh = self.capacity()
-                    _, seen = self.observation(child)
-                    if seen is None:
+                    refreshed_run, seen = self.observation(child)
+                    if (refreshed_run['status'] == 'completed' or seen is None or
+                            seen['status'] != 'queued' or seen['runner_id'] or seen['runner_name']):
                         continue
-                    child['handoff_attempt'] = child.get('handoff_attempt', 0) + 1
-                    self.save()
                     now = time.time()
-                    result = prepare_handoff(self.store,
-                        operation_id='handoff-' + child['nonce'] + '-' + str(child['handoff_attempt']),
-                        ticket=logical, kind=child['kind'], generation=child['generation'],
-                        old_claim=child['claim'], old_site=child['pool'].split('-')[1],
-                        old_worker=str(child['id']), observation=seen,
-                        snapshot=fresh, now=now, coverage_reserve=2,
-                        owner=dict(parent=self.context['parent'], attempt=self.context['attempt'],
-                                   created_at=now))
+                    result = self.admission.acquire(child['kind'], fresh, now=now, coverage_reserve=2,
+                                                    exclude_sites=(child['pool'].split('-')[1],))
                     child['next_handoff_at'] = time.time() + 30
                     self.save()
                     if result['action'] == 'dispatch':
                         replacement = dict(kind=child['kind'], pool=result['pool'],
-                            claim=result['claim'], generation=result['generation'],
+                            claim=result['claim'], generation=child['generation'] + 1,
                             ticket=logical, group=child['group'])
                         child['superseded'] = True
-                        self.state['plans'].append(replacement)
                         self.save()
                         self.dispatch(replacement)
                         print('SHARED_PR_HANDOFF old=' + str(child['id']) + ' no_cancel=true', flush=True)
@@ -271,14 +236,16 @@ class Controller:
         return list(chosen.values())
 
     def grants(self, selected):
+        signing_key = os.environ.get('CS_SHARED_ADMISSION_GRANT_KEY', '')
+        if len(signing_key) < 32:
+            raise ValueError('shared worker signing key is not provisioned')
         body = {key: self.context[key] for key in ('parent', 'attempt', 'pr', 'base', 'head',
                                                    'source', 'parent_sha')}
         body['workers'] = [dict(id=c['id'], nonce=c['nonce'], claim=c['claim'],
                                 generation=c['generation'], kind=c['kind'], label=c['pool'])
                            for c in selected]
         payload = json.dumps(body, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
-        body['signature'] = hmac.new(os.environ['CS_SHARED_ADMISSION_GRANT_KEY'].encode(),
-                                     payload, hashlib.sha256).hexdigest()
+        body['signature'] = hmac.new(signing_key.encode(), payload, hashlib.sha256).hexdigest()
         Path('grants.json').write_text(json.dumps(body, sort_keys=True))
         output = os.environ.get('GITHUB_OUTPUT')
         if output:
@@ -289,72 +256,10 @@ class Controller:
         print('SHARED_PR_GRANTED coverage=2 race=1', flush=True)
 
     def select(self):
-        self.book()
-        for plan in self.state['plans']:
+        plans = self.book()
+        for plan in plans:
             self.dispatch(plan)
         self.grants(self.assign())
-
-    def reconcile_once(self, *, all_parents=False):
-        for intent in self.journal.list():
-            if not all_parents and (intent.get('parent') != self.context['parent'] or
-                                    intent.get('attempt') != self.context['attempt']):
-                continue
-            expected = intent.get('expected')
-            if expected is None:
-                run = self.find_run(intent['nonce'], intent['revision'], intent['dispatch_ref'])
-                if run:
-                    expected = expected_run(run, intent['nonce'], intent['dispatch_ref'], intent['revision'])
-                    self.journal.attach('attach-' + intent['nonce'], intent['ticket'],
-                                        intent['generation'], intent['claim'], expected)
-                else:
-                    continue  # Ambiguous POST; never release from elapsed time alone.
-            observed = self.api('/actions/runs/' + str(expected['id']))
-            outcome = release_terminal(self.store, operation_id='terminal-' + intent['nonce'],
-                                       claim=intent['claim'], expected=expected, observed=observed)
-            if outcome['action'] == 'released' or (outcome.get('reason') == 'claim_mismatch' and
-                                                   observed.get('status') == 'completed'):
-                self.journal.forget_terminal('forget-' + intent['nonce'], intent['ticket'],
-                                             intent['generation'], intent['claim'])
-                print('SHARED_PR_RELEASE run=' + str(expected['id']), flush=True)
-        # A controller can stop after the atomic three-claim booking but
-        # before recording every dispatch intent. No POST is permitted before
-        # an intent, so these otherwise orphaned claims can be returned once
-        # the exact parent attempt is terminal. Ambiguous POST intents remain.
-        ledger = self.journal.ledger()
-        reservations = ledger.get('reservations', {})
-        if not isinstance(reservations, dict):
-            raise ValueError('invalid reservation journal')
-        intent_claims = {entry.get('claim') for entry in ledger.get('intents', {}).values()}
-        for reservation_id, item in reservations.items():
-            if not isinstance(item, dict):
-                raise ValueError('invalid reservation owner')
-            if not all_parents and (item.get('parent') != self.context['parent'] or
-                                    item.get('attempt') != self.context['attempt']):
-                continue
-            parent = self.api('/actions/runs/' + str(int(item['parent'])))
-            if (parent.get('repository', {}).get('full_name') != 'matrixorigin/matrixone' or
-                    parent.get('event') != 'pull_request_target' or
-                    parent.get('path') != '.github/workflows/entrypoint.yaml' or
-                    not isinstance(parent.get('run_attempt'), int) or
-                    parent['run_attempt'] < item['attempt']):
-                raise ValueError('reservation parent identity mismatch')
-            if parent.get('status') != 'completed':
-                continue
-            for claim in item['claims']:
-                if claim in intent_claims:
-                    continue
-                current = self.journal.ledger()
-                rows = [row for row in current['claims'] if row[0] == claim]
-                if len(rows) > 1:
-                    raise ValueError('duplicate reservation claim')
-                if rows and rows[0][5] is None:
-                    self.admission.release('unused-' + claim, claim, proof='definitely_not_dispatched')
-                    print('SHARED_PR_RELEASE unused_claim=' + claim, flush=True)
-                elif rows:
-                    raise RuntimeError('attached worker without durable dispatch intent')
-            current = self.journal.ledger()
-            if not any(row[0] in item['claims'] for row in current['claims']):
-                self.journal.forget_reservation('forget-reservation-' + reservation_id, reservation_id)
 
     def wait_terminal(self):
         selected = [c for c in self.state['children'] if c['nonce'] in self.state['selected']]
@@ -362,10 +267,8 @@ class Controller:
             raise RuntimeError('exactly three granted workers required')
         deadline = time.monotonic() + TERMINAL_SECONDS
         while time.monotonic() < deadline:
-            self.reconcile_once()
             results = [self.api('/actions/runs/' + str(child['id'])) for child in selected]
             if all(run['status'] == 'completed' for run in results):
-                self.reconcile_once()
                 if any(run['conclusion'] != 'success' for run in results):
                     raise RuntimeError('one or more shared UT workers failed')
                 print('SHARED_PR_RESULT all_three_success=true', flush=True)
@@ -381,8 +284,6 @@ def main():
         controller.select()
     elif sys.argv[1] == 'wait':
         controller.wait_terminal()
-    elif sys.argv[1] == 'reconcile':
-        controller.reconcile_once()
     else:
         raise ValueError('unknown controller command')
 
