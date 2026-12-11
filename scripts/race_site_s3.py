@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Expose only the verified CS Race site's existing test-S3 configuration.
 
-The four CS_S3_*_CONFIG secrets are CSV object-storage fixtures. The shared
-admission ledger has separate credentials and must never be passed to PR UT.
+The four CS_S3_*_CONFIG secrets are CSV object-storage fixtures. They are
+unrelated to the job-local capacity selection state.
 This adapter preserves the legacy Race environment variables; it deliberately
 does not set TEST_S3FS_CS, which would add live-S3 cases to every PR.
 """

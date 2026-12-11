@@ -3,7 +3,7 @@
 This module does not issue GitHub cancellations. Its caller must fetch an
 authenticated observation for the exact old workflow and must dispatch the
 returned replacement at most once, retaining both capacity claims until each
-worker is conclusively terminal. Ambiguous S3/API outcomes must not trigger a
+worker is conclusively terminal. Ambiguous state/API outcomes must not trigger a
 second dispatch or a speculative capacity release.
 """
 import math

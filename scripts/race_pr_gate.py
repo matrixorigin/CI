@@ -1,6 +1,6 @@
 """Fail-closed admission gate for one real PR Race UT on a CS runner.
 
-The controller retains all capacity/S3 credentials. A worker accepts only a
+The controller retains all capacity credentials. A worker accepts only a
 grant artifact produced by the trusted PR entrypoint, before PR checkout.
 """
 import io

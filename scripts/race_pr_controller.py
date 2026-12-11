@@ -1,10 +1,10 @@
-"""Trusted PR controller for one shared Coverage(2)+Race(1) admission.
+"""Trusted per-PR controller for Coverage(2)+Race(1) best-effort placement.
 
-Only this process holds Kubernetes and CAS credentials. Every dispatch is
-journaled before POST; ambiguous POST outcomes retain their capacity claim.
-Workers run no PR code until a signed exact-run grant is published.
+It uses a verified, read-only four-site capacity snapshot. Its state is local
+to this Actions job, not a cross-PR reservation; concurrent PRs may choose the
+same available slot and GitHub/ARC will queue them. Workers run no PR code
+until a signed exact-run grant is published.
 """
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import json
@@ -17,10 +17,10 @@ import uuid
 
 from race_failover import prepare_handoff
 from race_fencing import Fence
+from race_local_state import LocalState
 from race_pr_capacity import SITES, snapshot
 from race_pr_journal import DispatchJournal
 from race_reaper import release_terminal
-from race_s3_cas import PRODUCTION_LEDGER_KEY, S3CAS
 from race_shared_admission import SharedAdmission
 
 API = 'https://api.github.com/repos/matrixorigin/matrixone'
@@ -69,14 +69,14 @@ def require_context():
 
 
 def backend():
-    names = ('ENDPOINT', 'BUCKET', 'REGION', 'ACCESS_KEY', 'SECRET_KEY')
-    values = {name: os.environ.get('CS_SHARED_ADMISSION_' + name, '') for name in names}
-    if any(not value for value in values.values()):
-        raise ValueError('dedicated shared-admission S3 credentials are not provisioned')
     if len(os.environ.get('CS_SHARED_ADMISSION_GRANT_KEY', '')) < 32:
         raise ValueError('shared-admission signing key is not provisioned')
-    return S3CAS(values['ENDPOINT'], values['BUCKET'], PRODUCTION_LEDGER_KEY, values['REGION'],
-                 values['ACCESS_KEY'], values['SECRET_KEY'], scope='production')
+    run = os.environ['GITHUB_RUN_ID']
+    attempt = os.environ['GITHUB_RUN_ATTEMPT']
+    if not run.isdecimal() or not attempt.isdecimal():
+        raise ValueError('invalid controller run identity')
+    return LocalState(Path(os.environ['RUNNER_TEMP']) /
+                      f'shared-pr-local-state-{run}-{attempt}.json')
 
 
 def configs():
@@ -175,8 +175,8 @@ class Controller:
         self.fence.create('create-' + plan['ticket'], plan['ticket'], plan['claim'], plan['kind'])
         self.journal.record('intent-' + nonce, record)
         self.save()
-        # A failed/ambiguous POST is never retried. The durable intent remains
-        # visible to the reconciler, which searches for this exact nonce.
+        # A failed/ambiguous POST is never retried. The local intent remains
+        # visible in this job, which searches for this exact nonce.
         try:
             self.api('/actions/workflows/coverage-standby-worker.yaml/dispatches',
                      {'ref': DISPATCH_REF, 'inputs': {'ticket': json.dumps(ticket), 'pool': 'cs'}})
@@ -196,7 +196,7 @@ class Controller:
                       ' pool=' + plan['pool'], flush=True)
                 return child
             time.sleep(3)
-        raise RuntimeError('worker dispatch unresolved; claim retained for reconciliation')
+        raise RuntimeError('worker dispatch unresolved; no worker was granted PR checkout')
 
     def observation(self, child):
         run = self.api('/actions/runs/' + str(child['id']))
@@ -222,7 +222,7 @@ class Controller:
                     continue
                 run, seen = self.observation(child)
                 if run['status'] == 'completed':
-                    raise RuntimeError('worker ended before grant; claim will be reconciled')
+                    raise RuntimeError('worker ended before grant; no PR checkout authorized')
                 if seen and (seen['runner_id'] or seen['runner_name']):
                     if not seen['runner_name'] or not seen['runner_name'].startswith(child['pool'] + '-'):
                         raise RuntimeError('assigned runner does not match reserved pool')
@@ -371,15 +371,11 @@ class Controller:
                 print('SHARED_PR_RESULT all_three_success=true', flush=True)
                 return
             time.sleep(15)
-        raise TimeoutError('shared UT workers exceeded controller wait budget; reaper retains claims')
+        raise TimeoutError('shared UT workers exceeded controller wait budget')
 
 
 def main():
     import sys
-    if sys.argv[1] == 'reconcile-all':
-        controller = Controller(context={'parent': 0, 'attempt': 0, 'base': 'main'})
-        controller.reconcile_once(all_parents=True)
-        return
     controller = Controller()
     if sys.argv[1] == 'select':
         controller.select()

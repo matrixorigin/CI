@@ -1,10 +1,10 @@
-"""Isolated single-host admission prototype; NOT a distributed production store.
+"""Single-controller placement planner; NOT a distributed reservation store.
 
 All admission decisions sharing this SQLite database are serialized. The
 snapshot must conservatively account for other workloads. Claims are not
-discarded just because a deadline passed: an external controller must first
-confirm the associated worker ended. This store is for isolated validation;
-it cannot coordinate Actions runners on different hosts.
+discarded just because a deadline passed: the controller must first confirm
+the associated worker ended. It cannot coordinate independent Actions jobs
+on different hosts; GitHub/ARC may queue when multiple PRs choose a pool.
 """
 
 import math

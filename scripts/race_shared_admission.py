@@ -1,4 +1,4 @@
-"""CAS-backed admission adapter for isolated and opt-in PR control flows.
+"""State-backed admission adapter for isolated and opt-in PR control flows.
 
 Only trusted callers may supply snapshots and terminal proofs. Claims and
 idempotency receipts are updated together; automatic claim expiry is forbidden.
@@ -18,8 +18,8 @@ class SharedAdmission:
 
     def _apply(self, operation_id, operation, *, intent, owner=None):
         def mutate(state):
-            # Local SQLite is used only as a deterministic scratch engine;
-            # S3 CAS, not this file, is the cross-host serialization point.
+            # SQLite is a deterministic scratch engine. Production controller
+            # state is job-local; this does not serialize independent PRs.
             with tempfile.TemporaryDirectory(prefix='race-admission-') as directory:
                 admission = Admission(os.path.join(directory, 'state.db'))
                 with sqlite3.connect(admission.path) as db:
@@ -59,7 +59,7 @@ class SharedAdmission:
                                            coverage_reserve=coverage_reserve)
                 if result['action'] != 'dispatch':
                     # All mutations are on a private scratch DB; a wait result
-                    # does not commit any of these partial claims to S3.
+                    # does not commit any of these partial claims.
                     return {'action': 'wait', 'reason': result['reason']}
                 selected.append({'kind': kind, 'pool': result['pool'], 'claim': result['claim']})
             return {'action': 'dispatch', 'plan': selected}
