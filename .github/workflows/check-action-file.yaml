@@ -144,7 +144,7 @@ jobs:
       - name: Test coverage UT pass split
         run: python3 scripts/test_run_coverage_ut_phases.py -v
       - name: Test SCA license scope selection
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const tests = require(`${process.env.GITHUB_WORKSPACE}/actions/resolve-sca-license-scope/scope.test.js`);
