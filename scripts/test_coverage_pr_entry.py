@@ -1,7 +1,6 @@
 """Coverage admission, worker placement and coverage profile contracts."""
 import copy
 import hashlib
-from http.client import IncompleteRead, RemoteDisconnected
 import json
 import os
 import subprocess
@@ -13,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 from scripts.coverage_pr_entry import (
-    ENTRY, PROJECT, RELEASE_BASE, RELEASE_ENTRY, main, matches_target_fixture, route,
+    ENTRY, PROJECT, RELEASE_BASE, RELEASE_ENTRY, main, route,
 )
 from scripts.test_cs_s3_coverage import step_script
 
@@ -39,7 +38,7 @@ def github_response(payload):
 
 class EntryTest(unittest.TestCase):
     def setUp(self):
-        self.verify_fixture = mock.Mock(return_value=True)
+        self.verify_retry_identity = mock.Mock(return_value=True)
         self.pr = {"number": 32871, "state": "open", "draft": False, "labels": [{"name": "size/XL"}],
                    "base": {"repo": {"full_name": PROJECT}, "ref": "main"},
                    "head": {"repo": {"full_name": "example/matrixone", "archived": False}, "sha": "a"*40},
@@ -47,7 +46,7 @@ class EntryTest(unittest.TestCase):
         self.event = {"number": 32871, "action": "synchronize", "pull_request": copy.deepcopy(self.pr)}
 
     def test_fork_and_source_are_bound_to_the_event(self):
-        out = route(CALLER, self.event, self.pr, 204, self.verify_fixture)
+        out = route(CALLER, self.event, self.pr, 204, self.verify_retry_identity)
         self.assertEqual((out["head_sha"], out["head_repository"], out["route"]),
                          ("a"*40, "example/matrixone", "cache"))
         for target, key, value in [(self.pr["head"], "sha", "b"*40),
@@ -55,22 +54,22 @@ class EntryTest(unittest.TestCase):
                                    (self.pr, "state", "closed"), (self.pr, "number", 1)]:
             old = target[key]; target[key] = value
             with self.assertRaises(ValueError):
-                route(CALLER, self.event, self.pr, 204, self.verify_fixture)
+                route(CALLER, self.event, self.pr, 204, self.verify_retry_identity)
             target[key] = old
 
     def test_unverified_requests_cannot_get_cache_runners(self):
         for status in (403, 401, 500):
             with self.assertRaises(ValueError):
-                route(CALLER, self.event, self.pr, status, self.verify_fixture)
-        self.assertEqual(route(CALLER, self.event, self.pr, 404, self.verify_fixture)["route"], "legacy")
-        self.assertEqual(route(CALLER, self.event, self.pr, 302, self.verify_fixture)["route"], "legacy")
+                route(CALLER, self.event, self.pr, status, self.verify_retry_identity)
+        self.assertEqual(route(CALLER, self.event, self.pr, 404, self.verify_retry_identity)["route"], "legacy")
+        self.assertEqual(route(CALLER, self.event, self.pr, 302, self.verify_retry_identity)["route"], "legacy")
         for label in ("safe-to-test", "kind/test-ci"):
             self.pr["labels"] = [{"name": label}]
-            self.assertEqual(route(CALLER, self.event, self.pr, 404, self.verify_fixture)["route"], "legacy")
+            self.assertEqual(route(CALLER, self.event, self.pr, 404, self.verify_retry_identity)["route"], "legacy")
         for ctx in [(PROJECT, "workflow_dispatch", ENTRY), (PROJECT, "pull_request", ENTRY),
                     ("example/matrixone", CALLER[1], ENTRY), (*CALLER[:2], ENTRY+"x")]:
             with self.assertRaises(ValueError):
-                route(ctx, self.event, self.pr, 204, self.verify_fixture)
+                route(ctx, self.event, self.pr, 204, self.verify_retry_identity)
 
     def test_only_main_is_enabled_without_rollout_opt_in(self):
         for base, expected in (("main", "cache"), ("4.2-dev", "legacy"),
@@ -78,21 +77,21 @@ class EntryTest(unittest.TestCase):
                                ("v4.2.8-hotfix", "legacy"), ("3.0-dev", "legacy")):
             with self.subTest(base=base):
                 self.event["pull_request"]["base"]["ref"] = self.pr["base"]["ref"] = base
-                self.assertEqual(route(CALLER, self.event, self.pr, 204, self.verify_fixture)["route"], expected)
+                self.assertEqual(route(CALLER, self.event, self.pr, 204, self.verify_retry_identity)["route"], expected)
         self.event["pull_request"]["base"]["ref"] = self.pr["base"]["ref"] = "4.2-dev"
-        self.assertEqual(route(CALLER, self.event, self.pr, 404, self.verify_fixture)["route"], "legacy")
+        self.assertEqual(route(CALLER, self.event, self.pr, 404, self.verify_retry_identity)["route"], "legacy")
         self.event["pull_request"]["base"]["ref"] = self.pr["base"]["ref"] = "main"
         for labels in ([], [{"name": "kind/refactor"}]):
             self.pr["labels"] = labels
-            self.assertEqual(route(CALLER, self.event, self.pr, 204, self.verify_fixture)["route"], "cache")
+            self.assertEqual(route(CALLER, self.event, self.pr, 204, self.verify_retry_identity)["route"], "cache")
         self.pr["head"]["repo"]["archived"] = True
-        self.assertEqual(route(CALLER, self.event, self.pr, 204, self.verify_fixture)["route"], "legacy")
+        self.assertEqual(route(CALLER, self.event, self.pr, 204, self.verify_retry_identity)["route"], "legacy")
         self.pr["head"]["repo"]["archived"] = False
         self.pr["base"]["ref"] = "4.2-dev"
         with self.assertRaisesRegex(ValueError, "stale or invalid PR identity"):
-            route(CALLER, self.event, self.pr, 204, self.verify_fixture)
+            route(CALLER, self.event, self.pr, 204, self.verify_retry_identity)
 
-    def test_release_requires_opt_in_membership_and_exact_fixture(self):
+    def test_release_requires_opt_in_membership_and_retry_authorization(self):
         self.event["pull_request"]["base"]["ref"] = self.pr["base"]["ref"] = RELEASE_BASE
         self.pr["draft"] = self.event["pull_request"]["draft"] = True
         self.pr["labels"] = self.event["pull_request"]["labels"] = []
@@ -102,21 +101,21 @@ class EntryTest(unittest.TestCase):
                     (True, 204, False, "legacy"), (True, 302, True, "legacy"),
                     (True, 404, True, "legacy")):
                 with self.subTest(caller=caller, enabled=enabled, member=member, valid=valid):
-                    fixture = mock.Mock(return_value=valid)
-                    result = route(caller, self.event, self.pr, member, fixture, enable_4_2_dev=enabled)
+                    retry = mock.Mock(return_value=valid)
+                    result = route(caller, self.event, self.pr, member, retry, enable_4_2_dev=enabled)
                     self.assertEqual(result["route"], expected)
                     if enabled and member == 204:
-                        fixture.assert_called_once_with("example/matrixone", "a"*40)
+                        retry.assert_called_once_with("example/matrixone", "a"*40)
                     else:
-                        fixture.assert_not_called()
+                        retry.assert_not_called()
         self.pr["head"]["sha"] = "b"*40
         with self.assertRaisesRegex(ValueError, "stale or invalid PR identity"):
-            route(RELEASE_CALLER, self.event, self.pr, 204, self.verify_fixture, enable_4_2_dev=True)
+            route(RELEASE_CALLER, self.event, self.pr, 204, self.verify_retry_identity, enable_4_2_dev=True)
         self.pr["head"]["sha"] = "a"*40
         self.event["pull_request"]["base"]["ref"] = self.pr["base"]["ref"] = "4.1-dev"
         with self.assertRaisesRegex(ValueError, "unexpected base"):
-            route(RELEASE_CALLER, self.event, self.pr, 204, self.verify_fixture, enable_4_2_dev=True)
-        self.assertEqual(route(CALLER, self.event, self.pr, 204, self.verify_fixture,
+            route(RELEASE_CALLER, self.event, self.pr, 204, self.verify_retry_identity, enable_4_2_dev=True)
+        self.assertEqual(route(CALLER, self.event, self.pr, 204, self.verify_retry_identity,
                                enable_4_2_dev=True)["route"], "legacy")
 
     def test_drafts_use_the_same_routing_and_identity_checks(self):
@@ -130,88 +129,50 @@ class EntryTest(unittest.TestCase):
                         self.event["action"] = action
                         self.event["pull_request"]["base"]["ref"] = self.pr["base"]["ref"] = base
                         self.pr["labels"] = labels
-                        self.assertEqual(route(CALLER, self.event, self.pr, member, self.verify_fixture)["route"], expected)
+                        self.assertEqual(route(CALLER, self.event, self.pr, member, self.verify_retry_identity)["route"], expected)
         self.pr["base"]["ref"] = self.event["pull_request"]["base"]["ref"] = "main"
         self.pr["head"]["repo"]["archived"] = True
-        self.assertEqual(route(CALLER, self.event, self.pr, 204, self.verify_fixture)["route"], "legacy")
+        self.assertEqual(route(CALLER, self.event, self.pr, 204, self.verify_retry_identity)["route"], "legacy")
         self.pr["head"]["repo"]["archived"] = False
         self.pr["head"]["sha"] = "b"*40
         with self.assertRaisesRegex(ValueError, "stale or invalid PR identity"):
-            route(CALLER, self.event, self.pr, 204, self.verify_fixture)
+            route(CALLER, self.event, self.pr, 204, self.verify_retry_identity)
 
-    def test_compares_storage_tests_with_the_protected_merge_base(self):
+    def test_changed_s3_tests_do_not_prevent_local_only_cs_coverage(self):
         files = storage_files()
-        revision = dict(files["object_storage_arguments_test"], oid="f"*40)
-        updated = dict(files, object_storage_arguments_test=revision)
-        missing = dict(files, s3_fs_test=None)
-        symlink = dict(files, s3_fs_test=dict(files["s3_fs_test"], mode=0o120000))
-        executable = dict(files, s3_fs_test=dict(files["s3_fs_test"], mode=0o100755))
-        cases = [
-            ("main", files, files, "cache"),
-            (RELEASE_BASE, updated, updated, "cache"),
-            (RELEASE_BASE, updated, files, "legacy"),
-            ("main", files, missing, "legacy"),
-            ("main", missing, missing, "legacy"),
-            ("main", files, symlink, "legacy"),
-            ("main", symlink, symlink, "legacy"),
-            ("main", files, executable, "cache"),
-        ]
-        for name in files:
-            cases.append(("main", files, {**files, name: revision}, "legacy"))
-
-        for base, target, head, expected in cases:
-            with self.subTest(base=base, head=head, expected=expected), \
-                 mock.patch("scripts.coverage_pr_entry.build_opener") as opener:
-                self.event["pull_request"]["base"]["ref"] = self.pr["base"]["ref"] = base
-                payload = {"data": {"target": {"object": target}, "source": {"object": head}}}
-                comparison = {"base_commit": {"sha": "c"*40}, "merge_base_commit": {"sha": "b"*40}}
-                opener.return_value.open.side_effect = [github_response(comparison), github_response(payload)]
-                verify = lambda source, sha: matches_target_fixture(source, sha, base, "fixture-only")
-                result = route(CALLER, self.event, self.pr, 204, verify, enable_4_2_dev=True)
-                self.assertEqual(result["route"], expected)
-                compare, fixture = [call.args[0] for call in opener.return_value.open.call_args_list]
-                self.assertEqual(compare.full_url,
-                                 f"https://api.github.com/repos/{PROJECT}/compare/{base}...{'a'*40}?page=2&per_page=1")
-                self.assertEqual(json.loads(fixture.data)["variables"],
-                                 {"ancestor": "b"*40, "owner": "example", "name": "matrixone", "head": "a"*40})
-
-    def test_fixture_transport_errors_keep_legacy_route(self):
-        verify = lambda source, sha: matches_target_fixture(source, sha, "main", "fixture-only")
-        for error in (RemoteDisconnected("peer closed the connection"), ConnectionResetError(),
-                      IncompleteRead(b"[", 10)):
-            with self.subTest(error=type(error).__name__), \
-                 mock.patch("scripts.coverage_pr_entry.build_opener") as opener:
-                open_request = opener.return_value.open
-                if isinstance(error, IncompleteRead):
-                    response = open_request.return_value.__enter__.return_value
-                    response.getheader.return_value = None
-                    response.read.side_effect = error
-                else:
-                    open_request.side_effect = error
-                self.assertEqual(route(CALLER, self.event, self.pr, 204, verify),
-                                 {"route": "legacy", "allowed": "false"})
-
-    def test_incomplete_github_response_keeps_legacy_route(self):
-        files = storage_files()
-        data = {key: {"object": files} for key in ("target", "source")}
-        comparison = {"merge_base_commit": {"sha": "b"*40}}
-        for ancestor, payload, incomplete in (
-                ({"merge_base_commit": None}, {}, False),
-                (comparison, {"data": data}, True),
-                (comparison, {"data": data, "errors": [{}]}, False),
-                (comparison, {"data": {"target": {"object": files}, "source": None}}, False)):
-            with self.subTest(ancestor=ancestor, incomplete=incomplete, payload=payload), \
-                 mock.patch("scripts.coverage_pr_entry.build_opener") as opener:
-                fixture = github_response(payload)
-                if incomplete:
-                    fixture.getheader.return_value = str(len(fixture.read.return_value) + 1)
-                opener.return_value.open.side_effect = [github_response(ancestor), fixture]
-                self.assertFalse(matches_target_fixture("example/matrixone", "a"*40, "main", "fixture-only"))
+        for base in ("main", RELEASE_BASE):
+            self.event["pull_request"]["base"]["ref"] = self.pr["base"]["ref"] = base
+            for name, entry in files.items():
+                with self.subTest(base=base, fixture=name), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / "event").write_text(json.dumps(self.event))
+                    env = dict(zip(("GITHUB_REPOSITORY", "GITHUB_EVENT_NAME", "GITHUB_WORKFLOW_REF"), CALLER))
+                    env.update(GITHUB_EVENT_PATH=str(root / "event"), GITHUB_OUTPUT=str(root / "output"),
+                               RUNNER_TEMP=tmp, CS_PR_METADATA_TOKEN="test-token",
+                               CS_CACHE_READ_TOKEN="test-token", COVERAGE_ENABLE_4_2_DEV="true")
+                    client = SimpleNamespace(
+                        read=mock.Mock(return_value=(200, self.pr)),
+                        membership=mock.Mock(return_value=(204, [])),
+                        c=SimpleNamespace(atomic_json=lambda path, obj: path.write_text(json.dumps(obj))),
+                    )
+                    changed = {**files, name: dict(entry, oid="f"*40)}
+                    comparison = {"merge_base_commit": {"sha": "b"*40}}
+                    fixtures = {"data": {"target": {"object": files}, "source": {"object": changed}}}
+                    with mock.patch.dict(os.environ, env, clear=True), \
+                         mock.patch.dict(sys.modules, node_cache_real_pr_gate=client), \
+                         mock.patch("urllib.request.OpenerDirector.open",
+                                    side_effect=[github_response(comparison), github_response(fixtures)]) as lookup:
+                        main()
+                    output = dict(line.split("=", 1) for line in (root / "output").read_text().splitlines())
+                    self.assertEqual(output, {"route": "cache", "allowed": "true",
+                                              "head_sha": "a"*40, "head_repository": "example/matrixone"})
+                    self.assertTrue((root / "real-pr-authorization.json").is_file())
+                    lookup.assert_not_called()
 
     def test_pr_number_does_not_pin_either_group(self):
         for i in range(1, 9):
             self.pr["number"] = self.event["number"] = self.event["pull_request"]["number"] = i
-            self.assertEqual(route(CALLER, self.event, self.pr, 204, self.verify_fixture), {
+            self.assertEqual(route(CALLER, self.event, self.pr, 204, self.verify_retry_identity), {
                 "route":"cache", "allowed":"true", "head_sha":"a"*40, "head_repository":"example/matrixone"})
         wf = (ROOT/".github/workflows/coverage-ut.yaml").read_text()
         self.assertIn("(steps.placement.outcome == 'success' && steps.placement.outputs.runner_labels) || '[\"\",\"\"]'", wf)
@@ -330,10 +291,8 @@ class EntryTest(unittest.TestCase):
             env = dict(zip(("GITHUB_REPOSITORY", "GITHUB_EVENT_NAME", "GITHUB_WORKFLOW_REF"), CALLER))
             env.update(GITHUB_EVENT_PATH=str(root/"event"), GITHUB_OUTPUT=str(root/"outputs"), RUNNER_TEMP=tmp,
                        CS_PR_METADATA_TOKEN="fixture-only", CS_CACHE_READ_TOKEN="fixture-only")
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch.dict(sys.modules, node_cache_real_pr_gate=client), \
-                 mock.patch("scripts.coverage_pr_entry.matches_target_fixture", self.verify_fixture):
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.dict(sys.modules, node_cache_real_pr_gate=client):
                 main()
-            self.verify_fixture.assert_called_once_with("example/matrixone", "a"*40, "main", "fixture-only")
             self.assertIn("route=cache\n", (root/"outputs").read_text())
             raw = (root/"real-pr-authorization.json").read_text()
             self.assertNotIn("fixture-only", raw)
@@ -357,19 +316,21 @@ class EntryTest(unittest.TestCase):
         self.assertLess(selector.index(marker), selector.index("scripts.coverage_standby choose"))
         source = self.pr["head"]["repo"]["full_name"]
         head = self.pr["head"]["sha"]
-        for base, attempt, admitted_source, admitted_head, member, stale, matches, allowed in (
-                ("main", "2", source, head, 204, False, True, True),
-                (RELEASE_BASE, "2", source, head, 204, False, True, True),
-                (RELEASE_BASE, "2", source, head, 204, False, False, False),
-                ("main", "2", source, head, 204, False, False, False),
-                ("main", "2", source, "b"*40, 204, False, None, False),
-                ("main", "2", "another/matrixone", head, 204, False, None, False),
-                ("main", "2", "", head, 204, False, None, False),
-                ("main", "2", source, head, 404, False, None, False),
-                ("main", "1", source, head, 204, False, None, False),
-                ("main", "2", source, head, 204, True, None, False)):
+        for base, attempt, admitted_source, admitted_head, member, stale, allowed in (
+                ("main", "2", source, head, 204, False, True),
+                (RELEASE_BASE, "2", source, head, 204, False, True),
+                ("main", "2", source, "b"*40, 204, False, False),
+                ("main", "2", "another/matrixone", head, 204, False, False),
+                ("main", "2", "", head, 204, False, False),
+                ("main", "2", source, "", 204, False, False),
+                ("main", "2", source, head, 404, False, False),
+                ("main", "1", source, head, 204, False, False),
+                ("main", "", source, head, 204, False, False),
+                ("main", "２", source, head, 204, False, False),
+                ("main", "2", source, head, 204, True, False)):
             self.event["pull_request"]["base"]["ref"] = self.pr["base"]["ref"] = base
-            with self.subTest(base=base, attempt=attempt, matches=matches, allowed=allowed), tempfile.TemporaryDirectory() as tmp:
+            with self.subTest(base=base, attempt=attempt, source=admitted_source, head=admitted_head,
+                              member=member, stale=stale, allowed=allowed), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "event").write_text(json.dumps(self.event))
                 live = copy.deepcopy(self.pr)
@@ -386,17 +347,12 @@ class EntryTest(unittest.TestCase):
                            CS_CACHE_READ_TOKEN="fixture-only", COVERAGE_ADMITTED_SOURCE=admitted_source,
                            COVERAGE_ADMITTED_HEAD=admitted_head, COVERAGE_ENABLE_4_2_DEV="true")
                 with mock.patch.dict(os.environ, env, clear=True), \
-                     mock.patch.dict(sys.modules, node_cache_real_pr_gate=client), \
-                     mock.patch("scripts.coverage_pr_entry.matches_target_fixture", return_value=matches) as lookup:
+                     mock.patch.dict(sys.modules, node_cache_real_pr_gate=client):
                     if stale:
                         with self.assertRaisesRegex(ValueError, "stale or invalid PR identity"):
                             main()
                     else:
                         main()
-                    if matches is None:
-                        lookup.assert_not_called()
-                    else:
-                        lookup.assert_called_once_with(source, head, base, "fixture-only")
                 client.read.assert_called_once()
                 client.membership.assert_called_once()
                 self.assertEqual((root / "real-pr-authorization.json").exists(), allowed)
