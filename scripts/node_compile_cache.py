@@ -264,7 +264,9 @@ def native_manifest(state):
     m=c.read_json(path)
     c.require(m['schema']==2 and m['key']==state['native_key'] and m['runtime']==state['config']['runtime'], 'native compatibility differs')
     c.require({k:v['sha256'] for k,v in m['inputs'].items()}==state['native_inputs'], 'native input content differs')
-    c.require(m.get('compile_only') is True and 'cgo/libmo.so' in m['outputs'], 'incomplete native generation')
+    # libmo, or Make's provenance stamp for MatrixOne without libmo (matrixone#34495).
+    c.require(m.get('compile_only') is True and any(p in m['outputs'] for p in ('cgo/libmo.so','cgo/.mo-native-provenance')),
+              'incomplete native generation')
     return m
 
 
@@ -306,7 +308,9 @@ def native_digest(source):
         path=source/directory
         if path.exists():
             paths.extend(p for p in path.rglob('*') if p.is_file() and p.suffix in ('.a','.so','.dylib','.h','.hpp'))
-    c.require((source/'cgo/libmo.so').is_file(), 'native library absent')
+    # MatrixOne's own native library: libmo, or after matrixone#34495, which
+    # removes libmo, the XCall SDK.
+    c.require(any((source/p).is_file() for p in ('cgo/libmo.so','cgo/xcall/xcall_sdk.so')), 'native library absent')
     return hash_value({str(p.relative_to(source)):c.digest(p) for p in sorted(paths)})
 
 

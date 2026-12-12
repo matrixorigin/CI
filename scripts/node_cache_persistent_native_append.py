@@ -45,7 +45,7 @@ def append(candidate,shared,catalog,entry,base,request):
         and index['native_generation']==next(iter(entry['native_manifests'])),'native-only index/source differs')
     for mid in entry['native_manifests'].values():
         manifest=c.read_json(candidate/'native'/(mid+'.json'))
-        c.require({'cgo/libmo.so','cgo/.mo-native-provenance'}<=set(manifest['outputs']),'native provenance incomplete')
+        c.require('cgo/.mo-native-provenance' in manifest['outputs'],'native provenance incomplete')
     def check():
         old.verify_base(shared,base,entry)
         authorized(catalog,base,entry,request)

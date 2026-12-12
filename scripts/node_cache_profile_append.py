@@ -124,7 +124,7 @@ def append(candidate,shared,entry,base,request):
         c.require(bool(entry.get('native_manifests')),'new CPU profile lacks native generation')
         for mid in entry['native_manifests'].values():
             m=c.read_json(candidate/'native'/(mid+'.json'))
-            c.require({'cgo/libmo.so','cgo/.mo-native-provenance'}<=set(m['outputs']),'CPU native provenance incomplete')
+            c.require('cgo/.mo-native-provenance' in m['outputs'],'CPU native provenance incomplete')
     def check():
         parents=verify_base(shared,base,entry)
         for action,record in index['actions'].items():

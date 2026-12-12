@@ -37,7 +37,7 @@ def export_native(source,local,runtime):
         total+=size;c.require(total<=8*c.GIB,'native generation exceeds 8 GiB')
         outputs[name]={'sha256':digest,'size':size,'mode':0o755 if path.stat().st_mode&0o111 else 0o644,
                        'mtime_ns':path.stat().st_mtime_ns}
-    c.require('cgo/libmo.so' in outputs and 'cgo/.mo-native-provenance' in outputs,'native provenance missing')
+    c.require('cgo/.mo-native-provenance' in outputs,'native provenance missing')
     import shutil
     c.require(shutil.disk_usage(local).free>=3*total+20*c.GIB,'native export headroom insufficient')
     for name,r in outputs.items():

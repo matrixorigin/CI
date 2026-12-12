@@ -185,6 +185,39 @@ class NodeCacheTests(unittest.TestCase):
                     self.assertFalse(result.exists())
                     (include / name).write_text(name)
 
+    def test_native_digest_accepts_libmo_or_the_xcall_sdk(self):
+        # MatrixOne after matrixone#34495 builds no libmo; its own native
+        # library is the XCall SDK. 4.2-dev builds libmo without the SDK.
+        source = self.root / 'source'
+        (source / 'cgo/xcall').mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, 'native library absent'):
+            n.native_digest(source)
+        digests = set()
+        for library in ('cgo/libmo.so', 'cgo/xcall/xcall_sdk.so'):
+            with self.subTest(library=library):
+                (source / library).write_bytes(library.encode())
+                digests.add(n.native_digest(source))
+                (source / library).unlink()
+        self.assertEqual(len(digests), 2)
+
+    def test_native_manifest_accepts_libmo_or_provenance(self):
+        state = {'native_key': 'k', 'native_inputs': {}, 'entries': [{'native_manifests': {'k': 'a' * 64}}],
+                 'config': {'shared': str(self.root), 'runtime': self.runtime}}
+        for outputs, accepted in (({'cgo/.mo-native-provenance': {}}, True),
+                                  ({'cgo/libmo.so': {}, 'cgo/.mo-native-provenance': {}}, True),
+                                  ({'cgo/libmo.so': {}}, True),
+                                  ({'cgo/libusearch.so': {}}, False)):
+            with self.subTest(outputs=sorted(outputs)):
+                manifest = {'schema': 2, 'key': 'k', 'runtime': self.runtime, 'inputs': {},
+                            'compile_only': True, 'outputs': outputs}
+                with patch.object(n.c, 'digest', return_value='a' * 64), \
+                     patch.object(n.c, 'read_json', return_value=manifest):
+                    if accepted:
+                        self.assertEqual(n.native_manifest(state), manifest)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'incomplete native generation'):
+                            n.native_manifest(state)
+
     def test_error_marker_overrides_apparent_test_success(self):
         local=self.root/'private';local.mkdir()
         c.atomic_json(local/'validation-failed.json',{'invalid':True})

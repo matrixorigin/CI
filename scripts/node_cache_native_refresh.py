@@ -86,7 +86,7 @@ def freeze(state_path,request,destination):
     destination.mkdir();native_key,mid=p.export_native(source,local,cfg['runtime'])
     c.require(native_key==key,'native key changed while freezing')
     manifest_path=local/'native'/(mid+'.json');native=c.read_json(manifest_path)
-    c.require({'cgo/libmo.so','cgo/.mo-native-provenance'}<=set(native['outputs']),
+    c.require('cgo/.mo-native-provenance' in native['outputs'],
         'native candidate lacks original Make provenance')
     # Empty action map by design: no ordinary Go cache is reproduced/exported.
     # Native generation identity keeps immutable indexes unique across keys.

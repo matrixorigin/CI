@@ -157,7 +157,9 @@ def check_native_inputs(source, recorded):
 
 
 def verify_native(source, manifest, stamp_refresh=False):
-    require('cgo/libmo.so' in manifest['native_hashes'], 'native library missing from manifest')
+    # libmo, or Make's provenance stamp for MatrixOne without libmo (matrixone#34495).
+    require(any(p in manifest['native_hashes'] for p in ('cgo/libmo.so', 'cgo/.mo-native-provenance')),
+            'native library missing from manifest')
     for name, digest in manifest['native_hashes'].items():
         require(native_allowed(name), 'native output not allowlisted')
         if stamp_refresh and name == 'cgo/.mo-native-provenance':
