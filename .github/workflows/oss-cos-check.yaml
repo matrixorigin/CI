@@ -73,7 +73,9 @@ jobs:
         set -euo pipefail
         unset endpoint region apikey apisecret bucket TEST_S3FS_CS
         export CGO_CFLAGS="-I$PWD/cgo -I$PWD/thirdparties/install/include"
-        export CGO_LDFLAGS="-L$PWD/cgo -lmo -Wl,-rpath,$PWD/cgo -L$PWD/thirdparties/install/lib -lusearch_c -Wl,-rpath,$PWD/thirdparties/install/lib -lm"
+        # libmo only in MatrixOne generations that still build it.
+        libmo_ldflags=$( [ -f "$PWD/cgo/libmo.so" ] && echo "-L$PWD/cgo -lmo -Wl,-rpath,$PWD/cgo" || true )
+        export CGO_LDFLAGS="${libmo_ldflags} -L$PWD/thirdparties/install/lib -lusearch_c -Wl,-rpath,$PWD/thirdparties/install/lib -lm"
         report="$RUNNER_TEMP/release-storage-test.json"
         go test -mod=readonly -count=1 -short -json -tags matrixone_test -timeout=20m \
           -run '^(TestObjectStorages|TestS3FSFromSpecs|TestQCloudSDK)$' ./pkg/fileservice > "$report" || {

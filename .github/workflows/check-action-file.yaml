@@ -161,7 +161,11 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/.coverage-helper-test/scripts
           PYTHONDONTWRITEBYTECODE: '1'
-        run: python3 -m unittest -v test_node_compile_cache.NodeCacheTests.test_prepare_native_accepts_current_headers_and_rejects_missing_required_headers
+        run: >-
+          python3 -m unittest -v
+          test_node_compile_cache.NodeCacheTests.test_prepare_native_accepts_current_headers_and_rejects_missing_required_headers
+          test_node_compile_cache.NodeCacheTests.test_native_digest_accepts_libmo_or_the_xcall_sdk
+          test_node_compile_cache.NodeCacheTests.test_native_manifest_accepts_libmo_or_provenance
       - name: Test Coverage worker placement and PR admission
         timeout-minutes: 3
         run: python3 -m unittest scripts.test_cs_s3_coverage scripts.test_coverage_cs_build_tools scripts.test_coverage_pr_entry scripts.test_coverage_cs_capacity scripts.test_coverage_standby -v

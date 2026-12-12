@@ -200,7 +200,11 @@ jobs:
           rm -rf "$GITHUB_WORKSPACE/mo-runtime"
           mkdir -p "$GITHUB_WORKSPACE/mo-runtime/lib"
           cp ./mo-service "$GITHUB_WORKSPACE/mo-runtime/mo-service"
-          cp ./lib/*.so ./cgo/*.so "$GITHUB_WORKSPACE/mo-runtime/lib/"
+          cp ./lib/*.so "$GITHUB_WORKSPACE/mo-runtime/lib/"
+          # libmo only in MatrixOne generations that still build it.
+          for library in ./cgo/*.so; do
+            if [ -e "$library" ]; then cp "$library" "$GITHUB_WORKSPACE/mo-runtime/lib/"; fi
+          done
           cp -a ./dict "$GITHUB_WORKSPACE/mo-runtime/dict"
           cp -a ./etc "$GITHUB_WORKSPACE/mo-runtime/etc"
           {
