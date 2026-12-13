@@ -37,6 +37,18 @@ def github_response(payload):
     return response
 
 
+
+# MatrixOne after matrixone#34495 builds no libmo; both coverage sites link it
+# only when the checked-out generation has it. The snapshots below normalize
+# that intentional change back to the unconditional -lmo they were taken with.
+LIBMO_REQUIRED = '{indent}cgo_ldflags="-L${{GITHUB_WORKSPACE}}/cgo -lmo -Wl,-rpath,${{GITHUB_WORKSPACE}}/cgo '
+LIBMO_OPTIONAL = (
+    '{indent}# libmo only in MatrixOne generations that still build it.\n'
+    '{indent}libmo_ldflags=$( [ -f "${{GITHUB_WORKSPACE}}/cgo/libmo.so" ] && '
+    'echo "-L${{GITHUB_WORKSPACE}}/cgo -lmo -Wl,-rpath,${{GITHUB_WORKSPACE}}/cgo" || true )\n'
+    '{indent}cgo_ldflags="${{libmo_ldflags}} '
+)
+
 class EntryTest(unittest.TestCase):
     def setUp(self):
         self.verify_fixture = mock.Mock(return_value=True)
@@ -499,6 +511,7 @@ class EntryTest(unittest.TestCase):
             ('python "$RUNNER_TEMP/coverage-workflow/run_measured_coverage_packages.py"',
              'python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_measured_coverage_packages.py"'),
             ('          --package-idle-timeout-seconds 1200 \\\n', ''),
+            (LIBMO_OPTIONAL.format(indent="        "), LIBMO_REQUIRED.format(indent="        ")),
         )
         for new, old in substitutions:
             self.assertEqual(measured.count(new), 1)
@@ -553,6 +566,7 @@ class EntryTest(unittest.TestCase):
              'python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_coverage_ut.py"'),
             ('            --package-idle-timeout-seconds 1200 \\\n', ''),
             ('-timeout="${COVERAGE_UT_TEST_TIMEOUT_SECONDS}s"', '-timeout=20m'),
+            (LIBMO_OPTIONAL.format(indent="          "), LIBMO_REQUIRED.format(indent="          ")),
         )
         for new, old in substitutions:
             self.assertEqual(s.count(new), 1)

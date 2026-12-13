@@ -28,13 +28,25 @@ class CoverageNativeRuntimeTest(unittest.TestCase):
                 ["cc", "-fPIC", "-shared", str(source), "-o", str(directory / f"lib{name}.so")],
                 check=True,
             )
-        source = tmp_path / "main.c"
-        source.write_text(
+        with_libmo = tmp_path / "main.c"
+        with_libmo.write_text(
             "int mo_probe(void); int usearch_c_probe(void);\n"
             "int main(void) { return mo_probe() + usearch_c_probe() == 42 ? 0 : 1; }\n"
         )
+        # MatrixOne without libmo (matrixone#34495): only thirdparty libraries.
+        without_libmo = tmp_path / "main_no_libmo.c"
+        without_libmo.write_text(
+            "int usearch_c_probe(void);\n"
+            "int main(void) { return usearch_c_probe() == 23 ? 0 : 1; }\n"
+        )
+        libmo = cgo / "libmo.so"
+        self.check_workflows(env, tmp_path, workspace, repository, cgo, thirdparty, with_libmo, "libmo.so")
+        libmo.unlink()
+        self.check_workflows(env, tmp_path, workspace, repository, cgo, thirdparty, without_libmo, None)
+
+    def check_workflows(self, env, tmp_path, workspace, repository, cgo, thirdparty, source, cgo_library):
         for workflow_name, workspace_root, variables, assignment_count, result_variable in [
-            ("coverage-worker.yaml", repository, "thirdparties_install_dir|cgo_ldflags", 2, "cgo_ldflags"),
+            ("coverage-worker.yaml", repository, "thirdparties_install_dir|libmo_ldflags|cgo_ldflags", 3, "cgo_ldflags"),
             (
                 "robot.yaml",
                 workspace,
@@ -43,7 +55,7 @@ class CoverageNativeRuntimeTest(unittest.TestCase):
                 "CGO_LDFLAGS",
             ),
         ]:
-            with self.subTest(workflow=workflow_name):
+            with self.subTest(workflow=workflow_name, libmo=cgo_library is not None):
                 env["GITHUB_WORKSPACE"] = str(workspace_root)
                 workflow = (Path(__file__).parents[1] / ".github/workflows" / workflow_name).read_text()
                 assignments = re.findall(r"^ +(?:" + variables + r")=.*$", workflow, re.MULTILINE)
@@ -58,19 +70,23 @@ class CoverageNativeRuntimeTest(unittest.TestCase):
                     env=env,
                     text=True,
                 )
-                for name, link_flags, missing_library in [
-                    ("complete", flags, None),
-                    ("missing_cgo_runtime_path", flags.replace(f"-Wl,-rpath,{cgo}", ""), "libmo.so"),
+                if cgo_library is None:
+                    self.assertNotIn("-lmo", shlex.split(flags))
+                cases = [("complete", flags, None)]
+                if cgo_library is not None:
+                    cases.append(("missing_cgo_runtime_path", flags.replace(f"-Wl,-rpath,{cgo}", ""), cgo_library))
+                cases.append(
                     (
                         "missing_thirdparty_runtime_path",
                         flags.replace(f"-Wl,-rpath,{thirdparty}", ""),
                         "libusearch_c.so",
-                    ),
-                ]:
+                    )
+                )
+                for name, link_flags, missing_library in cases:
                     with self.subTest(workflow=workflow_name, runtime_path=name):
                         if missing_library is not None:
                             self.assertNotEqual(link_flags, flags, "negative control must remove its rpath")
-                        binary = tmp_path / (workflow_name + "-" + name)
+                        binary = tmp_path / (workflow_name + "-" + name + ("" if cgo_library else "-no-libmo"))
                         # The real Go cgo package supplies -lusearch_c even when
                         # the nightly workflow leaves it out of CGO_LDFLAGS.
                         subprocess.run(
