@@ -18,7 +18,7 @@ from scripts.coverage_pr_entry import (
 from scripts.test_cs_s3_coverage import step_script
 
 ROOT = Path(__file__).resolve().parents[1]
-LEGACY_HELPER_SHA = "96874e708fa46db2af5a6f833b64bbd448b2d4d8"
+LEGACY_HELPER_SHA = "7e9cbf80745e2686bd1322a0c1263ea4b36f66f0"
 CALLER = (PROJECT, "pull_request_target", ENTRY)
 RELEASE_CALLER = (PROJECT, "pull_request_target", RELEASE_ENTRY)
 
