@@ -1,6 +1,9 @@
 name: Shared CS Coverage and Race PR admission
 on:
   workflow_call:
+    inputs:
+      admitted_head: {type: string, required: true}
+      admitted_source: {type: string, required: true}
     outputs:
       coverage_ready:
         value: ${{ jobs.controller.outputs.coverage_ready }}
@@ -9,6 +12,8 @@ on:
       ut_group_runs:
         value: ${{ format('["{0}","{1}"]', jobs.controller.outputs.group0_child, jobs.controller.outputs.group1_child) }}
     secrets:
+      TOKEN_ACTION: {required: false}
+      CS_COVERAGE_CACHE_READ_TOKEN: {required: false}
       CS_SHARED_ADMISSION_GRANT_KEY: {required: false}
       CS_COVERAGE_CAPACITY_KUBECONFIG_JED: {required: false}
       CS_COVERAGE_CAPACITY_KUBECONFIG_MTY: {required: false}
@@ -34,6 +39,8 @@ jobs:
       coverage_ready: ${{ steps.ready.outputs.coverage_ready }}
       coverage_status: ${{ steps.ready.outputs.coverage_status }}
     env:
+      ADMITTED_HEAD: ${{ inputs.admitted_head }}
+      ADMITTED_SOURCE: ${{ inputs.admitted_source }}
       ACTIONS_TOKEN: ${{ github.token }}
       CS_SHARED_ADMISSION_GRANT_KEY: ${{ secrets.CS_SHARED_ADMISSION_GRANT_KEY }}
       CS_COVERAGE_CAPACITY_KUBECONFIG_JED: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_JED }}
@@ -47,10 +54,37 @@ jobs:
           ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
           sparse-checkout: scripts
           persist-credentials: false
+      # Failed-job retries can reuse preflight outputs from an earlier attempt.
+      # Repeat the existing Coverage eligibility check before a new dispatch.
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        if: github.run_attempt > 1
+        with:
+          repository: matrixorigin/CI
+          ref: e926784698ae04035a645f3538f166dbee272414
+          path: reviewed
+          sparse-checkout: scripts
+          persist-credentials: false
+      - id: retry_entry
+        if: github.run_attempt > 1
+        name: Recheck the admitted head on retry
+        env:
+          CS_PR_METADATA_TOKEN: ${{ secrets.TOKEN_ACTION }}
+          CS_CACHE_READ_TOKEN: ${{ secrets.CS_COVERAGE_CACHE_READ_TOKEN || github.token }}
+          COVERAGE_ENABLE_4_2_DEV: ${{ github.base_ref == '4.2-dev' }}
+          COVERAGE_ADMITTED_HEAD: ${{ inputs.admitted_head }}
+          COVERAGE_ADMITTED_SOURCE: ${{ inputs.admitted_source }}
+        run: PYTHONPATH="$GITHUB_WORKSPACE/reviewed/scripts" python3 scripts/coverage_pr_entry.py
       - id: select
         name: Select sites and dispatch three real workers
         timeout-minutes: 30
-        run: python3 scripts/race_pr_controller.py select
+        env:
+          RETRY_ALLOWED: ${{ steps.retry_entry.outputs.allowed }}
+        run: |
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 && "$RETRY_ALLOWED" != true ]]; then
+            echo "::error::Coverage eligibility changed. Rerun the full PR workflow to select the current route."
+            exit 1
+          fi
+          python3 scripts/race_pr_controller.py select
       - name: Publish signed exact-run grants
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

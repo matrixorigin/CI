@@ -6,6 +6,7 @@ grant artifact produced by the trusted PR entrypoint, before PR checkout.
 import io
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
@@ -23,12 +24,45 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def retry_read(read):
+    """Bound transient GET retries. Never replay a dispatch or retry a permission error."""
+    for backoff in (2, 4, 8, None):
+        try:
+            return read()
+        except urllib.error.HTTPError as error:
+            headers = error.headers or {}
+            error.close()
+            throttled = error.code == 429 or (error.code == 403 and
+                ('Retry-After' in headers or headers.get('X-RateLimit-Remaining') == '0'))
+            if backoff is None or not (throttled or error.code in (500, 502, 503, 504)):
+                raise
+            delay = backoff
+            if throttled:
+                hint = headers.get('Retry-After')
+                reset = headers.get('X-RateLimit-Reset')
+                if hint and hint.isdigit():
+                    delay = max(delay, int(hint))
+                elif headers.get('X-RateLimit-Remaining') == '0' and reset and reset.isdigit():
+                    delay = max(delay, int(reset) - int(time.time()) + 1)
+                else:
+                    delay = 60
+                if delay > 120:
+                    raise  # Do not retry earlier than the server allows.
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead):
+            if backoff is None:
+                raise
+            delay = backoff
+        time.sleep(delay)
+
+
 def api(path):
     request = urllib.request.Request(API + path, headers={
         'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
         'Accept': 'application/vnd.github+json'})
-    with urllib.request.urlopen(request, timeout=15) as response:
-        return json.load(response)
+    def read():
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return json.load(response)
+    return retry_read(read)
 
 
 def artifact_payload(artifact_id):
@@ -108,11 +142,16 @@ def validate_ticket(ticket, env):
 def validate_parent(ticket, parent, pr):
     if parent.get('event') != 'pull_request_target' or parent.get('path') != '.github/workflows/entrypoint.yaml':
         raise ValueError('wrong parent workflow')
-    if parent.get('head_branch') != ticket['base'] or parent.get('head_sha') != ticket['parent_sha']:
-        raise ValueError('parent revision changed')
+    # The REST run describes the PR head, while GITHUB_SHA on pull_request_target
+    # identifies the trusted workflow context. The PR object supplies the target.
+    if (parent.get('id') != ticket['parent'] or parent.get('head_sha') != ticket['head'] or
+            parent.get('head_repository', {}).get('full_name') != ticket['source'] or
+            not parent.get('head_branch') or parent['head_branch'] != pr['head']['ref']):
+        raise ValueError('parent PR head changed')
     if parent.get('repository', {}).get('full_name') != 'matrixorigin/matrixone':
         raise ValueError('wrong parent repository')
-    if parent.get('run_attempt') != ticket['attempt'] or parent.get('status') == 'completed':
+    if (parent.get('run_attempt') != ticket['attempt'] or parent.get('status') == 'completed'
+            or parent.get('conclusion') is not None):
         raise ValueError('parent attempt no longer active')
     if pr.get('number') != ticket['pr'] or pr.get('state') != 'open':
         raise ValueError('PR no longer open')
@@ -164,13 +203,13 @@ def main():
         if len(matches) > 1:
             raise ValueError('ambiguous grant artifact')
         if matches:
-            grants = artifact_payload(matches[0]['id'])
+            grants = retry_read(lambda: artifact_payload(matches[0]['id']))
             if grants is not None:
                 validate_grants(ticket, grants, child)
                 print('SHARED_PR_GRANT authorized=true kind=' + ticket['kind'] +
                       ' child=' + str(child), flush=True)
                 return
-        time.sleep(5)
+        time.sleep(10)
     raise TimeoutError('shared Race grant unavailable; PR code not checked out')
 
 

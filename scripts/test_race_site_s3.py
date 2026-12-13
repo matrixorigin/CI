@@ -2,6 +2,8 @@ import contextlib
 import importlib.util
 import io
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -99,6 +101,35 @@ class RaceSiteS3Test(unittest.TestCase):
             self.assertEqual(step["env"]["CS_S3_CONFIG"], "${{ secrets.CS_S3_" + site.upper() + "_CONFIG }}")
             self.assertIn(f"cs-{site}-nc-n0-v1", step["if"])
         self.assertNotIn("TEST_S3FS_CS", "\n".join(str(step) for step in steps))
+
+    def test_site_commands_survive_replacing_the_workspace(self):
+        steps = yaml.safe_load((SCRIPT.parents[1] / ".github/workflows/ci.yaml").read_text())[
+            "jobs"]["ut-linux-x86-shard"]["steps"]
+        gate = next(i for i, step in enumerate(steps) if "race_pr_gate.py" in step.get("run", ""))
+        checkout = next(i for i, step in enumerate(steps) if "race_source" in
+                        step.get("with", {}).get("repository", ""))
+        self.assertLess(gate, checkout)
+        with tempfile.TemporaryDirectory() as root:
+            workspace = Path(root) / "workspace"
+            helpers = workspace / "trusted-race-gate/scripts"
+            helpers.mkdir(parents=True)
+            (helpers / "race_pr_gate.py").write_text("# Gate has accepted this worker.\n")
+            shutil.copy(SCRIPT, helpers)
+            env = dict(PATH=os.environ["PATH"], RUNNER_TEMP=root)
+            subprocess.run(["bash", "-ec", steps[gate]["run"]], env=env, cwd=workspace, check=True)
+            shutil.rmtree(workspace)
+            workspace.mkdir()
+            for site in ("jed", "mty", "mnl2", "ruh"):
+                index = next(i for i, step in enumerate(steps)
+                             if step.get("env", {}).get("CS_S3_SITE") == site)
+                self.assertGreater(index, checkout)
+                output = Path(root) / (site + ".env")
+                pool = f"cs-{site}-nc-n0-v1"
+                env.update(CS_S3_SITE=site, CS_S3_CONFIG=FIXTURE, CS_RACE_RUNNER=pool,
+                           RUNNER_NAME=pool + "-abc-runner-def", GITHUB_ENV=str(output))
+                subprocess.run(["bash", "-ec", steps[index]["run"]], env=env, cwd=workspace,
+                               check=True, stdout=subprocess.DEVNULL)
+                self.assertIn("bucket=ci-ut\n", output.read_text())
 
 
 if __name__ == "__main__":

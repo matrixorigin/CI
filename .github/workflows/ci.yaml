@@ -144,7 +144,11 @@ jobs:
           RACE_HEAD: ${{ inputs.race_head }}
           CS_SHARED_ADMISSION_GRANT_KEY: ${{ secrets.CS_SHARED_ADMISSION_GRANT_KEY }}
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I trusted-race-gate/scripts/race_pr_gate.py
+        run: |
+          set -euo pipefail
+          python3 -I trusted-race-gate/scripts/race_pr_gate.py
+          # The source checkout below replaces the entire workspace.
+          install -m 0444 trusted-race-gate/scripts/race_site_s3.py "$RUNNER_TEMP/race_site_s3.py"
       - name: Pre Clean Some Unneeded Images
         env:
           CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
@@ -248,28 +252,28 @@ jobs:
           CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
           CS_S3_SITE: jed
           CS_S3_CONFIG: ${{ secrets.CS_S3_JED_CONFIG }}
-        run: python3 -I trusted-race-gate/scripts/race_site_s3.py
+        run: python3 -I "$RUNNER_TEMP/race_site_s3.py"
       - name: Set MTY CS Race S3 env
         if: ${{ inputs.shared_race_ticket != '' && inputs.cs_race_runner == 'cs-mty-nc-n0-v1' }}
         env:
           CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
           CS_S3_SITE: mty
           CS_S3_CONFIG: ${{ secrets.CS_S3_MTY_CONFIG }}
-        run: python3 -I trusted-race-gate/scripts/race_site_s3.py
+        run: python3 -I "$RUNNER_TEMP/race_site_s3.py"
       - name: Set MNL2 CS Race S3 env
         if: ${{ inputs.shared_race_ticket != '' && inputs.cs_race_runner == 'cs-mnl2-nc-n0-v1' }}
         env:
           CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
           CS_S3_SITE: mnl2
           CS_S3_CONFIG: ${{ secrets.CS_S3_MNL2_CONFIG }}
-        run: python3 -I trusted-race-gate/scripts/race_site_s3.py
+        run: python3 -I "$RUNNER_TEMP/race_site_s3.py"
       - name: Set RUH CS Race S3 env
         if: ${{ inputs.shared_race_ticket != '' && inputs.cs_race_runner == 'cs-ruh-nc-n0-v1' }}
         env:
           CS_RACE_RUNNER: ${{ inputs.cs_race_runner }}
           CS_S3_SITE: ruh
           CS_S3_CONFIG: ${{ secrets.CS_S3_RUH_CONFIG }}
-        run: python3 -I trusted-race-gate/scripts/race_site_s3.py
+        run: python3 -I "$RUNNER_TEMP/race_site_s3.py"
       - name: Configure Shanghai Go proxy
         if: ${{ contains(vars.UT_RUNNER_LABEL, 'shanghai') }}
         env:

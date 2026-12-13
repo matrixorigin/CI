@@ -20,11 +20,12 @@ def fixture():
                GITHUB_REF='refs/heads/main', GITHUB_SHA='a' * 40,
                CS_RACE_RUNNER='cs-jed-nc-n0-v1', RUNNER_NAME='cs-jed-nc-n0-v1-abc-runner-123',
                RACE_SOURCE='matrixorigin/matrixone', RACE_HEAD='b' * 40)
-    parent = dict(event='pull_request_target', path='.github/workflows/entrypoint.yaml',
-                  head_branch='main', head_sha='c' * 40, run_attempt=1, status='in_progress',
+    parent = dict(id=123, event='pull_request_target', path='.github/workflows/entrypoint.yaml',
+                  head_branch='feature/check', head_sha=ticket['head'],
+                  head_repository={'full_name': ticket['source']}, run_attempt=1, status='in_progress',
                   repository=dict(full_name='matrixorigin/matrixone'))
     pr = dict(number=456, state='open', base=dict(ref='main'),
-              head=dict(sha='b' * 40, repo=dict(full_name='matrixorigin/matrixone')))
+              head=dict(sha='b' * 40, ref='feature/check', repo=dict(full_name='matrixorigin/matrixone')))
     grants = dict(parent=123, attempt=1, pr=456, base='main', head='b' * 40,
                   source='matrixorigin/matrixone', parent_sha='c' * 40,
                   workers=[dict(id=789, nonce='nonce-12345', claim='claim-12345',
@@ -55,6 +56,19 @@ class ProductionGateTests(unittest.TestCase):
             changed = dict(env, **{key: value})
             with self.subTest(key=key), self.assertRaises(ValueError):
                 validate_ticket(ticket, changed)
+
+    def test_rest_parent_uses_fork_head_even_for_release_target(self):
+        ticket, _, parent, pr, _ = fixture()
+        ticket.update(source='developer/matrixone', base='4.2-dev')
+        pr['head']['repo']['full_name'] = ticket['source']
+        pr['base']['ref'] = ticket['base']
+        parent['head_repository'] = dict(full_name=ticket['source'])
+        validate_parent(ticket, parent, pr)
+        for change in (dict(id=999), dict(head_branch=ticket['base']), dict(head_sha=ticket['parent_sha']),
+                       dict(head_repository={'full_name': 'other/matrixone'}), dict(run_attempt=2),
+                       dict(path='.github/workflows/another.yaml'), dict(conclusion='cancelled')):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate_parent(ticket, dict(parent, **change), pr)
 
     def test_stale_head_closed_parent_and_wrong_grant_rejected(self):
         ticket, _, parent, pr, grants = fixture()

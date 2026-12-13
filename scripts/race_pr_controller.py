@@ -10,12 +10,14 @@ import json
 import os
 from pathlib import Path
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
 from race_admission import Admission
 from race_pr_capacity import SITES, snapshot
+from race_pr_gate import retry_read, validate_parent
 
 API = 'https://api.github.com/repos/matrixorigin/matrixone'
 WORKFLOW = '.github/workflows/coverage-standby-worker.yaml'
@@ -30,11 +32,13 @@ def api(path, data=None):
         data=None if data is None else json.dumps(data, separators=(',', ':')).encode(),
         headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_TOKEN'],
                  'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'})
-    with urllib.request.urlopen(request, timeout=20) as response:
-        raw = response.read(2 * 1024 * 1024 + 1)
-    if len(raw) > 2 * 1024 * 1024:
-        raise ValueError('GitHub API response too large')
-    return json.loads(raw) if raw else {}
+    def send():
+        with urllib.request.urlopen(request, timeout=20) as response:
+            raw = response.read(2 * 1024 * 1024 + 1)
+        if len(raw) > 2 * 1024 * 1024:
+            raise ValueError('GitHub API response too large')
+        return json.loads(raw) if raw else {}
+    return retry_read(send) if data is None else send()
 
 
 def require_context():
@@ -43,23 +47,18 @@ def require_context():
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
     pr = event['pull_request']
     base = pr['base']['ref']
-    if base not in ('main', '4.2-dev') or pr.get('draft') is True:
-        raise ValueError('PR base or draft state not eligible')
+    if (base not in ('main', '4.2-dev') or
+            os.environ.get('ADMITTED_HEAD') != pr['head']['sha'] or
+            os.environ.get('ADMITTED_SOURCE') != pr['head']['repo']['full_name']):
+        raise ValueError('shared UT requires the exact Coverage-admitted PR head')
+    context = dict(parent=int(os.environ['GITHUB_RUN_ID']), attempt=int(os.environ['GITHUB_RUN_ATTEMPT']),
+                   parent_sha=os.environ['GITHUB_SHA'], pr=int(pr['number']), base=base,
+                   head=pr['head']['sha'], source=pr['head']['repo']['full_name'],
+                   pushed_at=pr['head']['repo'].get('pushed_at') or pr['updated_at'])
     live = api('/pulls/' + str(pr['number']))
-    if (live.get('state') != 'open' or live.get('base', {}).get('ref') != base or
-            live.get('head', {}).get('sha') != pr['head']['sha'] or
-            live.get('head', {}).get('repo', {}).get('full_name') != pr['head']['repo']['full_name']):
-        raise ValueError('PR changed before shared reservation')
     parent = api('/actions/runs/' + os.environ['GITHUB_RUN_ID'])
-    if (parent.get('event') != 'pull_request_target' or parent.get('path') != '.github/workflows/entrypoint.yaml' or
-            parent.get('head_sha') != os.environ['GITHUB_SHA'] or
-            parent.get('run_attempt') != int(os.environ['GITHUB_RUN_ATTEMPT']) or
-            parent.get('status') == 'completed'):
-        raise ValueError('parent run identity changed')
-    return dict(parent=int(os.environ['GITHUB_RUN_ID']), attempt=int(os.environ['GITHUB_RUN_ATTEMPT']),
-                parent_sha=os.environ['GITHUB_SHA'], pr=int(pr['number']), base=base,
-                head=pr['head']['sha'], source=pr['head']['repo']['full_name'],
-                pushed_at=pr['head']['repo'].get('pushed_at') or pr['updated_at'])
+    validate_parent(context, parent, live)
+    return context
 
 
 def configs():
@@ -113,13 +112,16 @@ class Controller:
             now = time.time()
             chosen = []
             reason = 'no_capacity'
-            for kind in ('coverage', 'coverage', 'race'):
-                result = self.admission.acquire(kind, current, now=now, coverage_reserve=2)
+            # Race has fewer eligible pools. Maximize the remaining Coverage
+            # slots and require two for this PR plus the two spare slots.
+            for kind in ('race', 'coverage', 'coverage'):
+                result = self.admission.acquire(kind, current, now=now, coverage_reserve=4)
                 if result['action'] != 'dispatch':
                     reason = result['reason']
                     break
                 chosen.append(dict(kind=kind, pool=result['pool'], claim=result['claim']))
             if len(chosen) == 3:
+                chosen.append(chosen.pop(0))  # Stable dispatch order: groups 0, 1, then Race.
                 for number, item in enumerate(chosen):
                     item.update(ticket=identifier + '-' + ('coverage-' + str(number) if number < 2 else 'race'),
                                 generation=1, group=number if number < 2 else 0)
@@ -156,14 +158,30 @@ class Controller:
                       group=plan['group'], shared=True, isolated=False)
         # A failed/ambiguous POST is never retried. If this controller dies
         # before publishing the exact-run grant, the worker cannot run PR code.
+        response = {}
         try:
-            self.api('/actions/workflows/coverage-standby-worker.yaml/dispatches',
-                     {'ref': DISPATCH_REF, 'inputs': {'ticket': json.dumps(ticket), 'pool': 'cs'}})
+            response = self.api('/actions/workflows/coverage-standby-worker.yaml/dispatches',
+                                {'ref': DISPATCH_REF, 'return_run_details': True,
+                                 'inputs': {'ticket': json.dumps(ticket), 'pool': 'cs'}})
         except Exception as error:
             print('SHARED_PR_DISPATCH outcome=unknown nonce=' + nonce + ' error=' + type(error).__name__, flush=True)
+        run_id = response.get('workflow_run_id')
+        if run_id is not None and (type(run_id) is not int or run_id <= 0):
+            raise ValueError('invalid dispatch run ID')
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
-            run = self.find_run(nonce, revision)
+            if run_id is None:
+                run = self.find_run(nonce, revision)
+            else:
+                try:
+                    run = self.api('/actions/runs/' + str(run_id))
+                except urllib.error.HTTPError as error:
+                    if error.code != 404:
+                        raise
+                    error.close()
+                    run = None  # A newly returned run can still be indexing.
+                if run and run.get('id') != run_id:
+                    raise ValueError('dispatch returned a different worker')
             if run:
                 expected = expected_run(run, nonce, DISPATCH_REF, revision)
                 child = dict(plan, id=run['id'], nonce=nonce, revision=revision,
@@ -265,15 +283,29 @@ class Controller:
         selected = [c for c in self.state['children'] if c['nonce'] in self.state['selected']]
         if len(selected) != 3:
             raise RuntimeError('exactly three granted workers required')
+        pending = {child['id']: child for child in selected}
+        if len(pending) != 3:
+            raise RuntimeError('three distinct worker IDs required')
         deadline = time.monotonic() + TERMINAL_SECONDS
+        delay = 15
+        failed = []
         while time.monotonic() < deadline:
-            results = [self.api('/actions/runs/' + str(child['id'])) for child in selected]
-            if all(run['status'] == 'completed' for run in results):
-                if any(run['conclusion'] != 'success' for run in results):
-                    raise RuntimeError('one or more shared UT workers failed')
+            for run_id, child in list(pending.items()):
+                run = self.api(f'/actions/runs/{run_id}/attempts/1')
+                expected_run(run, child['nonce'], DISPATCH_REF, child['revision'])
+                if run['id'] != run_id:
+                    raise ValueError('unexpected worker result')
+                if run['status'] == 'completed':
+                    del pending[run_id]
+                    if run['conclusion'] != 'success':
+                        failed.append(str(run_id))
+            if not pending:
+                if failed:
+                    raise RuntimeError('shared UT workers failed: ' + ', '.join(failed))
                 print('SHARED_PR_RESULT all_three_success=true', flush=True)
                 return
-            time.sleep(15)
+            time.sleep(min(delay, max(0, deadline - time.monotonic())))
+            delay = min(90, delay * 2)
         raise TimeoutError('shared UT workers exceeded controller wait budget')
 
 
