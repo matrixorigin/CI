@@ -27,7 +27,9 @@ permissions:
   contents: read
 jobs:
   select:
-    name: GROUP${{ inputs.group }}
+    # Keep "select" stable across attempts. Changing a matrix key re-executes
+    # the successful sibling on a failed-only rerun.
+    name: ${{ matrix.role == 'watch' && 'Check startup / ' || '' }}GROUP${{ inputs.group }}
     if: >-
       github.event_name == 'pull_request_target' &&
       (github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/main' ||
@@ -35,8 +37,17 @@ jobs:
       github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/4.2-dev')) &&
       (github.event.pull_request.base.ref == 'main' ||
       (inputs.enable_4_2_dev && github.event.pull_request.base.ref == '4.2-dev'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
+    strategy:
+      fail-fast: true
+      matrix:
+        role: >-
+          ${{ fromJSON(github.run_attempt == 1 && vars.COVERAGE_SELECTOR_RUNNER_LABEL == 'cs-coverage-selector'
+              && '["select","watch"]' || '["select"]') }}
+    runs-on: >-
+      ${{ matrix.role == 'select' && github.run_attempt == 1 &&
+          vars.COVERAGE_SELECTOR_RUNNER_LABEL == 'cs-coverage-selector' &&
+          fromJSON('{"group":"cs-coverage-selector","labels":"cs-coverage-selector"}') || 'ubuntu-latest' }}
+    timeout-minutes: ${{ matrix.role == 'watch' && 8 || 360 }}
     environment: ci
     permissions:
       contents: read
@@ -44,7 +55,10 @@ jobs:
     outputs:
       child: ${{ steps.select.outputs.child }}
     steps:
-    - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+    - id: scripts
+      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      continue-on-error: ${{ matrix.role == 'watch' }}
+      timeout-minutes: ${{ matrix.role == 'watch' && 1 || 360 }}
       with:
         repository: matrixorigin/CI
         ref: ${{ job.workflow_sha }}
@@ -52,9 +66,32 @@ jobs:
           scripts/coverage_standby.py
           scripts/coverage_failure.py
           scripts/coverage_cs_capacity.py
+          scripts/coverage_prepare_kubectl.sh
           scripts/coverage_pr_entry.py
         sparse-checkout-cone-mode: false
         persist-credentials: false
+    # A failed observer must not cancel a selector or its admitted worker.
+    - id: startup
+      name: Check that the selector started
+      if: matrix.role == 'watch' && steps.scripts.outcome == 'success'
+      continue-on-error: true
+      timeout-minutes: 5
+      env:
+        GROUP: ${{ inputs.group }}
+        ACTIONS_TOKEN: ${{ github.token }}
+      run: python3 -m scripts.coverage_standby startup
+    - name: Stop a confirmed queue stall
+      if: matrix.role == 'watch'
+      env:
+        CHECK: ${{ steps.startup.outcome }}
+        QUEUED: ${{ steps.startup.outputs.queued }}
+      run: |
+        if [[ "$CHECK" != success ]]; then
+          echo "::warning::Startup check unavailable. Leaving the selector running."
+        elif [[ "$QUEUED" == true ]]; then
+          echo "::error::Selector still queued after the startup check. Re-run failed jobs to use ubuntu-latest."
+          exit 1
+        fi
     - if: github.run_attempt > 1
       uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
       with:
@@ -91,6 +128,7 @@ jobs:
         path: ${{ runner.temp }}/real-pr-authorization.json
         if-no-files-found: error
     - id: select
+      if: matrix.role == 'select'
       name: Reserve a runner with bounded reassignment
       timeout-minutes: 85
       env:
@@ -108,6 +146,7 @@ jobs:
         ACTIONS_TOKEN: ${{ github.token }}
       run: python3 -m scripts.coverage_standby choose
     - name: Release exactly one worker
+      if: matrix.role == 'select'
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
         name: coverage-admit-${{ steps.select.outputs.child }}
@@ -117,6 +156,7 @@ jobs:
     # A failed child must fail the job that dispatched it. Failed-only reruns
     # now create a new child for this group, not a new poll of the dead child.
     - id: wait
+      if: matrix.role == 'select'
       name: Wait for selected group, including its UT result
       env:
         CHILD: ${{ steps.select.outputs.child }}
@@ -127,7 +167,7 @@ jobs:
       run: python3 -m scripts.coverage_standby wait
     - name: Cancel the selected worker if the selector stops
       if: >-
-        ${{ always() && steps.wait.outcome != 'success' &&
+        ${{ matrix.role == 'select' && always() && steps.wait.outcome != 'success' &&
             (steps.select.outputs.child != '' || steps.select.outcome == 'failure' || steps.select.outcome == 'cancelled') }}
       timeout-minutes: 2
       env:

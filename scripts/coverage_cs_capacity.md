@@ -1,5 +1,41 @@
 # Coverage runner placement
 
+## Selector runner capacity
+
+Each Coverage group holds a selector runner while it reserves a worker and
+waits for its result. By default, selectors run on `ubuntu-latest` and share
+the standard GitHub-hosted runner concurrency limit with other CI jobs.
+
+Only `COVERAGE_SELECTOR_RUNNER_LABEL=cs-coverage-selector` on MatrixOne opts
+in. The first attempt then requires both the matching organization runner
+group and label. Unset or unrecognized values and all retries use
+`ubuntu-latest`. Removing the variable affects new jobs only.
+
+Before enabling, restrict the group to MatrixOne and the reviewed full SHA
+of the workflow that defines the job,
+`matrixorigin/CI/.github/workflows/coverage-queue-handoff.yaml`. Keep the
+workflow permission in sync with CI pins. A label or repository restriction
+alone cannot isolate workflows in a public repository. Leave the variable
+unset if workflow isolation is unavailable. Validate ephemeral Linux runners,
+network access, cold starts, capacity and cancellation first. Selectors use
+an Actions write token and read-only capacity credentials.
+
+On an opted-in first attempt, each group also starts a short hosted check.
+It only reads that attempt's Jobs API and exits once the selector has started
+or finished. After four minutes, the check fails its group only if both the
+attempt's job list and a lookup by job ID still show an unassigned, queued
+selector with no steps. GitHub then cancels that group's selector via
+matrix fail-fast. Assignment can race with cancellation. The budget excludes
+the hosted check's own queue, checkout and final lookup. If checkout or the
+status read fails, the check warns and leaves the selector alone. In that
+case there is no four-minute bound on queue time.
+
+Use **Re-run failed jobs** to retry on hosted capacity. The selector keeps
+its matrix identity across attempts so the other group's successful child
+can be reused. The check never dispatches or authorizes a worker.
+
+## Worker placement
+
 For an eligible PR to `main` or `4.2-dev`, the entry workflow checks that the
 four S3 test files used with site credentials match the PR's common ancestor
 with the protected target branch. A PR that inherits those files stays eligible
@@ -15,10 +51,17 @@ both groups request the shared CS label. At the first dispatch, the selector
 refreshes any preflight decision older than three minutes. This includes time
 spent reading the worker revision and checking the parent.
 Each group has its own reservation, so it can move independently if another
-run takes the observed capacity. This costs one hosted selector and one initial
+run takes the observed capacity. This costs one selector runner and one initial
 child dispatch per group. A failed-job rerun rechecks the live PR and confirms the group's
 previously granted workers have finished. It takes a fresh capacity snapshot
 before dispatching its first reservation.
+
+Preflight and selectors prepare `kubectl` only on the first capacity read
+that needs a kubeconfig. A fresh preflight decision can avoid setup on the
+selector entirely. If the client is missing, the reader allows up to 20
+seconds to extract a pinned, checksum-verified client in runner temp.
+Setup failure skips kubeconfig sites, keeps direct API reads available and
+uses the existing incomplete-inventory placement rules.
 
 For fewer than two spare runners, preflight checks CPU, memory, the node's
 allocatable Pod count and space for a complete DirectPV work volume. Pending ARC replicas consume slots.
@@ -74,7 +117,7 @@ pool can serve any remaining group. Each group can try up to four placements,
 including its first. After the fourth, it waits for assignment without further
 capacity reads. A live reservation with no verified alternative keeps its
 queue position for the remainder of the 84-minute selection budget. Selection
-and waiting for the UT result share the hosted job's six-hour limit.
+and waiting for the UT result share the selector job's six-hour limit.
 
 The selector checks assignment immediately before withdrawal. If GitHub rejects
 cancellation with a rate limit or a metadata read outlasts the 15-second offer,

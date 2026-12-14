@@ -1,4 +1,4 @@
-"""Exclusive admission for ONE coverage group. All writes are confined to trusted hosted jobs."""
+"""Exclusive admission for one Coverage group. Only trusted selectors can dispatch workers."""
 import hashlib
 import io
 import json
@@ -44,6 +44,8 @@ MAX_RESERVATIONS = 4
 # unchanged ARC state must eventually yield to another verified cold offer.
 LONG_QUEUE_SECONDS = 30 * 60
 SELECTOR_RESERVATION_SECONDS = 84 * 60
+SELECTOR_STARTUP_SECONDS = 4 * 60
+HTTP_TIMEOUT_SECONDS = 30
 WORKER_READ_RECOVERY_SECONDS = 90
 # A running or completed worker can outlast one GitHub quota window.
 RESULT_RATE_LIMIT_RECOVERY_SECONDS = 60 * 60
@@ -135,14 +137,14 @@ def admission_remaining():
 def http_deadline():
     """Bound the whole synchronous HTTP operation, including a streaming body."""
     remaining = admission_remaining()
-    timeout = min(30, remaining)
+    timeout = min(HTTP_TIMEOUT_SECONDS, remaining)
     # These helpers run in single-threaded Linux CLI steps. A socket timeout
     # only bounds idle reads, so use one scoped process timer for the full I/O.
     if any(signal.getitimer(signal.ITIMER_REAL)):
         raise RuntimeError("cannot use the HTTP deadline while another SIGALRM timer is active")
 
     def expired(_signum, _frame):
-        if remaining <= 30:
+        if remaining <= HTTP_TIMEOUT_SECONDS:
             raise AdmissionDeadlineExceeded("admission deadline exceeded; no PR code executed")
         raise TimeoutError("GitHub HTTP request timed out")
 
@@ -289,10 +291,11 @@ def parent_identity(t, p):
         check(actual == value, f"parent {t['parent']} identity mismatch: {field}")
 
 
-def selector_job(t):
-    """Find the exact group's selector from its indexed control steps."""
+def selector_job(t, *, include_unstarted=False):
+    """Only the startup check can use a job before its control steps are indexed."""
     page = 1
     matches = []
+    route = [f"Route Coverage group {t['group']}", short_title(t)]
     while True:
         admission_remaining()
         data = one(f"/actions/runs/{t['parent']}/attempts/{t['attempt']}/jobs?"
@@ -300,12 +303,11 @@ def selector_job(t):
         admission_remaining()
         jobs = data["jobs"]
         for job in jobs:
-            # GitHub may omit steps that have not started yet. The group and
-            # its indexed control steps identify the selector throughout its run.
-            names = job["name"].split(" / ")
-            if (len(names) >= 2 and names[-2] == f"Route Coverage group {t['group']}"
-                    and any(step["name"] in (RESERVE_STEP, GRANT_STEP, WAIT_STEP, REVOKE_STEP)
-                            for step in (job.get("steps") or []))):
+            # Both matrix roles may list the same steps, including skipped ones.
+            if job["name"].split(" / ")[-2:] != route:
+                continue
+            if include_unstarted or any(step["name"] in (RESERVE_STEP, GRANT_STEP, WAIT_STEP, REVOKE_STEP)
+                                        for step in (job.get("steps") or [])):
                 check(job["run_id"] == t["parent"] and job["run_attempt"] == t["attempt"],
                       "selector identity mismatch")
                 matches.append(job)
@@ -314,6 +316,44 @@ def selector_job(t):
         page += 1
     check(len(matches) <= 1, "ambiguous parent selector")
     return matches[0] if matches else None
+
+
+def startup():
+    """Only positive queue evidence at the deadline can stop the selector."""
+    t = dict(parent=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
+             group=int(os.environ["GROUP"]))
+    deadline = time.monotonic() + SELECTOR_STARTUP_SECONDS
+    polls = 0
+    # Allow one extra HTTP budget for a fresh read at the deadline. A stale
+    # list, a missing job or a failed read must never revoke a running worker.
+    with admission_window(deadline + HTTP_TIMEOUT_SECONDS):
+        while True:
+            final = time.monotonic() >= deadline
+            try:
+                job = selector_job(t, include_unstarted=True)
+            except OSError as error:
+                delay, _ = metadata_read_retry(error)
+                delay = delay or RATE_LIMIT_FALLBACK_SECONDS
+                if final or delay > deadline - time.monotonic():
+                    print("::warning::Selector status unavailable. Skipping startup check.")
+                    return
+            else:
+                if job and job["status"] in ("in_progress", "completed"):
+                    return
+                if final:
+                    break
+                delay = PARENT_POLL_SECONDS
+            polls += 1
+            remaining = max(0, deadline - time.monotonic())
+            time.sleep(min(remaining, metadata_poll_delay(delay, polls, remaining, fast_polls=1)))
+
+        if not unassigned(job) or job.get("steps"):
+            print("::warning::Could not confirm the selector is queued. Skipping cancellation.")
+            return
+        current = one(f"/actions/jobs/{int(job['id'])}")
+        if (current["id"] == job["id"] and current["run_id"] == t["parent"]
+                and current["run_attempt"] == t["attempt"] and unassigned(current) and not current.get("steps")):
+            output(queued="true")
 
 
 def selector_stop_reason(selector):
@@ -1280,14 +1320,16 @@ def wait_for_assignment(r, t, pool, job, cache, interval, checkpoint, deadline):
 def select_worker(t, deadline):
     """Hold one reservation at a time and bound the number of handoffs."""
     attempted = []
-    configs = capacity.capacity_configs(os.environ)
+    configs = None
     sibling_done_selecting = False
     peer_pool = None
     label = None
     offer_valid_until = 0
 
     def offers(ended, queued_at):
-        nonlocal peer_pool, offer_valid_until
+        nonlocal peer_pool, offer_valid_until, configs
+        if configs is None and deadline - time.monotonic() > capacity.SNAPSHOT_SECONDS:
+            configs = capacity.placement_configs()
         if deadline - time.monotonic() <= capacity.SNAPSHOT_SECONDS:
             offer_valid_until = deadline
             return None, None, False
@@ -1931,4 +1973,4 @@ if __name__ == "__main__":
             raise
         print(json.dumps(value))
     else:
-        {"choose": choose, "admit": admit, "wait": wait, "revoke": revoke}[sys.argv[1]]()
+        {"startup": startup, "choose": choose, "admit": admit, "wait": wait, "revoke": revoke}[sys.argv[1]]()

@@ -98,7 +98,7 @@ class ParentAdmission(IsolatedActionsTestCase):
             'id': 123,
             'run_id': 42,
             'run_attempt': 1,
-            'name': f'Matrixone UT Coverage execution / Route Coverage group {group} / select',
+            'name': f'Matrixone UT Coverage execution / Route Coverage group {group} / GROUP{group}',
             'status': 'in_progress',
             'conclusion': None,
             'steps': [
@@ -393,10 +393,69 @@ class ParentAdmission(IsolatedActionsTestCase):
             with self.assertRaisesRegex(ValueError,'ambiguous parent selector'):
                 s.selector_active(self.t)
 
-    def test_selector_is_identified_by_group_and_grant_step(self):
-        job = self.selector(name='Matrixone UT Coverage execution / Route Coverage group 0 / GROUP0')
-        with patch.object(s,'one',return_value={'jobs':[job]}):
+    def test_startup_ignores_watch_and_sibling_without_relaxing_worker_admission(self):
+        watch = self.selector(name='Route Coverage group 0 / Check startup / GROUP0')
+        others = [watch, self.selector(group=1)]
+        for state in ('in_progress', 'completed'):
+            started = self.selector(status=state, steps=[])
+            responses = [{'jobs': others}, {'jobs': others + [self.selector(status='queued', steps=[])]},
+                         {'jobs': others + [started]}]
+            with self.subTest(state=state), patch.dict(os.environ, self.selector_env), \
+                 patch.object(s, 'one', side_effect=responses) as read, patch.object(s.time, 'sleep'):
+                s.startup()
+                self.assertEqual(read.call_count, 3)
+            with patch.object(s, 'one', return_value=responses[-1]):
+                self.assertFalse(s.selector_active(self.t))
+        with patch.object(s, 'one', return_value={'jobs': others + [self.selector()]}):
             self.assertTrue(s.selector_active(self.t))
+
+    def test_startup_respects_github_cooldown_and_bounds_a_missing_runner(self):
+        now = 0
+        queued = self.selector(status='queued', steps=[], runner_id=0, runner_name='')
+        reads = []
+
+        def sleep(delay):
+            nonlocal now
+            now += delay
+
+        def read(path):
+            if path == '/actions/jobs/123':
+                self.assertEqual(now, s.SELECTOR_STARTUP_SECONDS)
+                return queued
+            self.assertEqual(path, '/actions/runs/42/attempts/1/jobs?per_page=100&page=1')
+            reads.append(now)
+            if len(reads) <= 2:
+                headers = {'Retry-After': '45'} if len(reads) == 1 else {}
+                raise urllib.error.HTTPError('test', 429, 'slow down', headers, None)
+            return {'jobs': [queued]}
+
+        with patch.dict(os.environ, self.selector_env), patch.object(s, 'one', side_effect=read), \
+             patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', sleep), \
+             patch.object(s, 'output') as output:
+            s.startup()
+            output.assert_called_once_with(queued='true')
+            self.assertEqual(reads[:3], [0, 45, 45 + s.RATE_LIMIT_FALLBACK_SECONDS])
+            self.assertEqual(now, s.SELECTOR_STARTUP_SECONDS)
+
+    def test_startup_never_cancels_on_a_stale_list_or_missing_evidence(self):
+        queued = self.selector(status='queued', steps=[], runner_id=0, runner_name='')
+        for current in (self.selector(), self.selector(status='completed'), dict(queued, runner_id=7),
+                        self.selector(status='queued', steps=[]), dict(queued, runner_name='started'),
+                        dict(queued, steps=[{'name': 'Checkout'}]),
+                        dict(queued, run_attempt=2), dict(queued, id=77), None):
+            replies = [{'jobs': [queued]}, current] if current else [{'jobs': []}]
+            with self.subTest(current=current), patch.dict(os.environ, self.selector_env), \
+                 patch.object(s, 'SELECTOR_STARTUP_SECONDS', 0), patch.object(s, 'one', side_effect=replies), \
+                 patch.object(s, 'output') as output:
+                s.startup()
+                output.assert_not_called()
+
+        throttle = urllib.error.HTTPError('test', 429, 'busy', {'Retry-After': '300'}, None)
+        with patch.dict(os.environ, self.selector_env), patch.object(s, 'one', side_effect=throttle), \
+             patch.object(s.time, 'sleep') as sleep, patch.object(s, 'output') as output:
+            s.startup()
+            sleep.assert_not_called()
+            output.assert_not_called()
 
     def test_parent_is_rechecked_after_active_selector(self):
         for changed in (dict(self.p,status='completed',conclusion='cancelled'),
@@ -2860,7 +2919,9 @@ class QueueRecovery(IsolatedActionsTestCase):
             with self.subTest(delay=delay):
                 events = self.run_case(shared, assignments={51: delay}, winner=51)
                 self.assertEqual([e for e in events if e[0] != "refresh"], [("dispatch", 51, shared)])
-        events = self.run_case(shared, error=(TimeoutError, "within its queue budget"), cleanup=True)
+        with patch.object(s.capacity, "placement_configs", return_value={}) as prepare:
+            events = self.run_case(shared, error=(TimeoutError, "within its queue budget"), cleanup=True)
+            prepare.assert_called_once_with()
         self.assertEqual([e for e in events if e[0] != "refresh"], [("dispatch", 51, shared), ("cancel", 51)])
         self.assertLessEqual(events.count(("refresh",)), s.SELECTOR_RESERVATION_SECONDS // s.CAPACITY_RECHECK_SECONDS)
 
@@ -2880,10 +2941,11 @@ class QueueRecovery(IsolatedActionsTestCase):
                 (s.FIRST_POOL_MAX_AGE, [("dispatch", 51, shared)]),
                 (s.FIRST_POOL_MAX_AGE + 1, [("refresh",), ("dispatch", 51, self.alternate)]),
                 (-1, [("refresh",), ("dispatch", 51, self.alternate)])):
-            with self.subTest(age=age):
+            with self.subTest(age=age), patch.object(s.capacity, "placement_configs", return_value={}) as prepare:
                 self.assertEqual(self.run_case(shared, placement_time=str(1000 - age), group=0,
                                                offers=[[(self.alternate, 1)]], assignments={51: 0}, winner=51),
                                  expected)
+                self.assertEqual(prepare.call_count, int(("refresh",) in expected))
 
     def test_preflight_expires_while_reading_worker_revision(self):
         for delay, age in ((240, 0), (2, s.FIRST_POOL_MAX_AGE - 1)):
