@@ -212,12 +212,32 @@ jobs:
       - name: Unit Testing
         id: ut
         run: |
-          # Keep the explicit config and time it separately for the proxy canary.
-          cd $GITHUB_WORKSPACE && make clean && time make config
           # Unsharded callers retain the repository-variable override. An
           # explicit sharded canary owns its per-runner budget so an inherited
           # variable cannot silently replace the requested experiment value.
-          time make ut UT_CONFIGURED=1 UT_PARALLEL=${{ inputs.ut_sharded && inputs.ut_parallel || vars.UT_PARALLEL || inputs.ut_parallel }} UT_TIMEOUT=${{ vars.UT_TIMEOUT || 40 }} UT_SHARD=${{ matrix.ut_shard }}
+          ut_parallel=${{ inputs.ut_sharded && inputs.ut_parallel || vars.UT_PARALLEL || inputs.ut_parallel }}
+          cd $GITHUB_WORKSPACE && make clean
+          # The native build needs no Go modules, and config only reads the
+          # module graph: build native libraries while config downloads
+          # modules, so the network-bound and CPU-bound steps overlap. make ut
+          # then finds the native outputs current. Keep the explicit config
+          # and time it separately for the proxy canary.
+          native_log=$(mktemp)
+          make cgo UT_PARALLEL=$ut_parallel > "$native_log" 2>&1 &
+          native_pid=$!
+          config_status=0
+          time make config || config_status=$?
+          native_status=0
+          wait "$native_pid" || native_status=$?
+          echo "::group::Native build (overlapped with config, exit $native_status)"
+          cat "$native_log"
+          echo "::endgroup::"
+          rm -f "$native_log"
+          if (( config_status != 0 || native_status != 0 )); then
+            echo "::error::config exited $config_status, native build exited $native_status"
+            exit 1
+          fi
+          time make ut UT_CONFIGURED=1 UT_PARALLEL=$ut_parallel UT_TIMEOUT=${{ vars.UT_TIMEOUT || 40 }} UT_SHARD=${{ matrix.ut_shard }}
       - name: Print Result(Old)
         if: ${{ always() }}
         continue-on-error: true
