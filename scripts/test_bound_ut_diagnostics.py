@@ -1468,6 +1468,65 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
         self.assertIn(location + reason + detail, digest)
         self.assertIn(event("fail", name), digest)
 
+    def test_evicted_location_cannot_attach_details_to_setup(self):
+        padding = event("output", package="other/pkg", output="x" * 512) * 200
+        name = "TestCopy"
+        reason = event("output", name, "        SQLSTATE HY000: lock wait timeout\n")
+        detail = event("output", name, "        statement: alter table outbox\n")
+        # Evict on the first detail, on the location itself, or reject an oversized line.
+        for setup_size, location_size in ((510, 430), (600, 430), (600, 2000)):
+            with self.subTest(setup_size=setup_size, location_size=location_size):
+                setup = event("output", name, "    setup.go:12: start " + "a" * setup_size + "\n")
+                location = event("output", name, "    copy.go:116: COPY failed:" +
+                                 "b" * location_size + "\n")
+                report = (padding + event("start") + event("run", name) + setup + location
+                          + reason + detail + event("fail", name) + event("fail") + padding)
+                stage, _ = self.collect({"ut-report/ut-report.json": report}, limit=65536 + 10240)
+                digest = (stage / "failed-tests.jsonl").read_bytes()
+                self.assertIn(setup, digest)
+                self.assertIn(event("fail", name), digest)
+                for line in (location, reason, detail):
+                    self.assertNotIn(line, digest)
+
+    def test_snapshot_expansion_retries_only_unchanged_verified_copies(self):
+        source = "scratch/runner/20261208120000-UT-Report.out"
+        snapshot = "ut-report/ut-report.json"
+        padding = event("output", package="other/pkg", output="p" * 200) * 20
+        report = padding + event("output", "TestCopy", "SQL_FAILURE") + event("fail", "TestCopy") + padding
+        for change in (None, "before", "during"):
+            with self.subTest(change=change):
+                prelude = textwrap.dedent(f"""
+                    import inspect, os
+                    from pathlib import Path
+                    real_open = Path.open
+                    def failing_open(path, *args, **kwargs):
+                        candidate = Path(os.environ["GITHUB_WORKSPACE"]) / {source!r}
+                        if args == ("rb",) and any(
+                            f.function == "copy_file" and f.frame.f_locals.get("minimum")
+                            for f in inspect.stack()
+                        ):
+                            if path.name == "ut-report.json":
+                                if {change!r} == "before":
+                                    candidate.write_bytes(b"X" * {len(report)})
+                                raise OSError("snapshot read failure")
+                            if path == candidate and {change!r} == "during":
+                                candidate.write_bytes(b"X" * {len(report)})
+                        return real_open(path, *args, **kwargs)
+                    Path.open = failing_open
+                """)
+                stage, _ = self.collect({source: report, snapshot: report}, prelude=prelude)
+                manifest = (stage / "manifest.txt").read_text()
+                self.assertIn(f"{source}\tcopy_of={snapshot}", manifest)
+                raw = (stage / snapshot).read_bytes()
+                if change:
+                    self.assertIn("source_changed=true", manifest)
+                    self.assertIn("error=snapshot read failure", manifest)
+                    self.assertTrue(raw.startswith(padding[:100]))
+                    self.assertLess(len(raw), len(report))
+                else:
+                    self.assertEqual(raw, report)
+                    self.assertNotIn("error=", manifest)
+
     def test_copied_aggregate_uses_one_allocation_and_one_digest_entry(self):
         source = "scratch/runner/20261208120000-UT-Report.out"
         snapshot = "ut-report/ut-report.json"

@@ -637,7 +637,7 @@ jobs:
                       self.assertions = deque()
                       self.failures = deque()
 
-                  def add(self, sequence, line, kind=None):
+                  def add(self, sequence, line, kind=None, parent=None):
                       # A source location can be ordinary t.Logf output. Keep it below
                       # explicit diagnostics. Borrow all unused space until the window
                       # actually fills, then evict only from equal or lower priorities.
@@ -655,13 +655,14 @@ jobs:
                       else:
                           queue = self.tail
 
-                      entry = (sequence, line, kind)
+                      entry = (sequence, line, kind, parent)
                       # Keep the source and its indented details together on eviction.
                       # Store sequence numbers separately for interleaved parallel tests.
                       if queue is self.locations:
                           if kind == "location":
                               queue.append([])
-                          if not queue:
+                          elif not queue or queue[-1][0][0] != parent:
+                              # The parent may have been dropped here or during transfer.
                               self.truncated = True
                               return
                           queue[-1].append(entry)
@@ -683,9 +684,9 @@ jobs:
                                   del bucket[index]
                                   continue
                               if bucket is self.head:
-                                  _, removed, _ = bucket.pop()
+                                  removed = bucket.pop()[1]
                               else:
-                                  _, removed, _ = bucket.popleft()
+                                  removed = bucket.popleft()[1]
                               self.size -= len(removed)
                               if bucket is self.head:
                                   self.head_bytes -= len(removed)
@@ -706,7 +707,7 @@ jobs:
                       super().__init__()
                       self.window = EventWindow(quota)
                       self.followup = 0
-                      self.location_indent = None
+                      self.location = None
 
               results = {key: EventWindow(size) for key, size in quotas.items()}
               sequence = 0
@@ -720,7 +721,7 @@ jobs:
                       if retain:
                           state.window = EventWindow(quotas[key])
                           state.followup = 0
-                          state.location_indent = None
+                          state.location = None
                       else:
                           del pending[key]
 
@@ -745,8 +746,8 @@ jobs:
                       output = event.get("Output")
                       action = event.get("Action")
                       kind = None
-                      previous_indent = state.location_indent
-                      state.location_indent = None
+                      previous = state.location
+                      state.location = parent = None
                       if action in ("fail", "build-fail"):
                           kind = "failure"
                       elif action in ("output", "build-output") and isinstance(output, str):
@@ -762,12 +763,14 @@ jobs:
                               state.followup -= 1
                           elif location.match(text):
                               kind = "location"
-                              state.location_indent = len(output) - len(text)
-                          elif (previous_indent is not None and len(output) - len(text) > previous_indent
-                                and state.window.locations and len(state.window.locations[-1]) < 3):
-                              kind = "continuation"
-                              state.location_indent = previous_indent
-                      state.window.add(sequence, line, kind)
+                              state.location = (key, sequence, len(output) - len(text), 2)
+                          elif previous is not None:
+                              owner, origin, indent, left = previous
+                              if key == owner and len(output) - len(text) > indent:
+                                  kind, parent = "continuation", origin
+                                  if left > 1:
+                                      state.location = (owner, origin, indent, left - 1)
+                      state.window.add(sequence, line, kind, parent)
                       if target != key:
                           state.unframed = True
                           continue
@@ -807,7 +810,7 @@ jobs:
               try:
                   with tempfile.NamedTemporaryFile(dir=stage.parent, prefix="ut-failures-", delete=False) as output:
                       temporary = Path(output.name)
-                      for _, line, _ in merge(*(window.entries() for window in results.values())):
+                      for _, line, _, _ in merge(*(window.entries() for window in results.values())):
                           output.write(line)
                       refresh_batch_provenance()
                       omitted |= any(source in uncertain_sources for source, _ in sources)
@@ -878,6 +881,8 @@ jobs:
                                   written += transfer(tail_limit)
                           else:
                               written = transfer(allowed)
+                  if source in copies and (written != allowed or source_changed(source) or source_changed(snapshot)):
+                      raise OSError("verified aggregate changed during recovery")
                   if written < (allowed if allow_shrink else minimum):
                       temporary.unlink(missing_ok=True)
                       return minimum
@@ -1014,7 +1019,23 @@ jobs:
               destination = stage / source.relative_to(root)
               try:
                   destination.parent.mkdir(parents=True, exist_ok=True)
-                  stored = copy_file(source, destination, allowed, size > allowed, previous, allow_shrink)
+                  try:
+                      stored = copy_file(source, destination, allowed, size > allowed, previous, allow_shrink)
+                  except (OSError, ValueError):
+                      # Deduplication removed only the staged duplicate. Retry a failed
+                      # expansion from a verified original, keeping the old output atomic.
+                      if source != snapshot or not previous or allowed <= previous or source_changed(snapshot):
+                          raise
+                      for candidate in sorted(copies):
+                          if source_changed(candidate):
+                              continue
+                          try:
+                              stored = copy_file(candidate, destination, allowed, size > allowed, previous)
+                              break
+                          except (OSError, ValueError):
+                              continue
+                      else:
+                          raise
                   try:
                       final_size = stat_source(source).st_size
                   except OSError:
