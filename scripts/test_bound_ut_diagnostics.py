@@ -1427,6 +1427,47 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
         self.assertFalse((stage / source).exists())
         self.assertIn(source + "\talias_of=ut-report/ut-report.json", (stage / "manifest.txt").read_text())
 
+    def test_interrupt_during_copy_comparison_keeps_staged_diagnostics(self):
+        snapshot = "ut-report/ut-report.json"
+        source = "scratch/runner-UT-Report.out"
+        report = event("output", "TestCopy", "x" * 8192) * 145
+        batch = "ut-report/failed-prebuilt-run/batch-01.jsonl"
+        checkpoint = "ut-report/ut-checkpoint.log"
+        files = {snapshot: report, source: report, batch: event("fail", "TestLost"),
+                 checkpoint: b"checkpoint"}
+        prelude = textwrap.dedent("""
+            import inspect, os, time
+            from pathlib import Path
+            original = Path.open
+            def block_comparison(path, *args, **kwargs):
+                if path.name == "ut-report.json" and any(
+                        frame.function == "same_aggregate" for frame in inspect.stack()):
+                    (Path(os.environ["RUNNER_TEMP"]) / "comparing").touch()
+                    time.sleep(30)
+                return original(path, *args, **kwargs)
+            Path.open = block_comparison
+        """)
+        stage, _ = self.collect_interrupted(files, prelude, "comparing", limit=2 * 1024 * 1024)
+        self.assertIn("collection_complete=false", (stage / "manifest.txt").read_text())
+        for path in (batch, checkpoint):
+            self.assertEqual((stage / path).read_bytes(), files[path])
+        self.assertGreater((stage / snapshot).stat().st_size, 0)
+
+    def test_multiline_source_error_survives_verbose_output_on_both_sides(self):
+        name = "TestCopy"
+        padding = event("output", package="other/pkg", output="x" * 512) * 300
+        noise = event("output", name, "progress " + "x" * 240) * 300
+        location = event("output", name, "    tenant_test.go:116: COPY failed:\n")
+        reason = event("output", name, "        SQLSTATE HY000: lock wait timeout\n")
+        detail = event("output", name, "        statement: alter table outbox\n")
+        report = (padding + event("start") + event("run", name) + noise
+                  + event("output", name, "short") * 100 + location + reason + detail
+                  + noise + event("fail", name) + event("fail") + padding)
+        stage, _ = self.collect({"ut-report/ut-report.json": report}, limit=262144)
+        digest = (stage / "failed-tests.jsonl").read_bytes()
+        self.assertIn(location + reason + detail, digest)
+        self.assertIn(event("fail", name), digest)
+
     def test_copied_aggregate_uses_one_allocation_and_one_digest_entry(self):
         source = "scratch/runner/20261208120000-UT-Report.out"
         snapshot = "ut-report/ut-report.json"
@@ -1477,6 +1518,37 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
         stage, _ = self.collect({snapshot: prefix, source: prefix}, prelude=prelude)
         self.assertEqual((stage / source).read_bytes(), prefix + failure)
         self.assertNotIn("copy_of=", (stage / "manifest.txt").read_text())
+
+    def test_late_append_after_comparison_is_reported_without_rescanning(self):
+        source = "scratch/run-UT-Report.out"
+        snapshot = "ut-report/ut-report.json"
+        prefix = event("start")
+        late = event("fail", "TestLate")
+        prelude = textwrap.dedent(f"""
+            import inspect, os
+            from pathlib import Path
+            real_open = Path.open
+            def append_during_scan(path, *args, **kwargs):
+                if any(frame.function == "report_events" for frame in inspect.stack()):
+                    Path.open = real_open
+                    with (Path(os.environ["GITHUB_WORKSPACE"]) / {source!r}).open("ab") as out:
+                        out.write({late!r})
+                return real_open(path, *args, **kwargs)
+            Path.open = append_during_scan
+        """)
+        filler = event("output", output="x" * 200, package="other/pkg")
+        stage, _ = self.collect({
+            source: prefix, snapshot: prefix,
+            "ut-report/failed-prebuilt-run/batch-01.jsonl": filler * 100 + event("fail", "TestOther"),
+            "ut-report/failed-prebuilt-run/origin.txt": "state=complete\n",
+        }, prelude=prelude)
+        manifest = (stage / "manifest.txt").read_text().splitlines()
+        entry = next(line for line in manifest if line.startswith(source + "\t"))
+        self.assertIn("source_changed=true", entry)
+        self.assertIn(f"compared_bytes={len(prefix)}", entry)
+        self.assertIn(f"observed_bytes={len(prefix) + len(late)}", entry)
+        self.assertIn("truncated=true", next(line for line in manifest
+                                             if line.startswith("failed-tests.jsonl\t")))
 
     def test_source_prefixed_cleanup_logs_cannot_evict_sql_error(self):
         name = "TestCopy"

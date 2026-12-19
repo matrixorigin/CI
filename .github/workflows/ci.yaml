@@ -312,6 +312,7 @@ jobs:
           import tempfile
           from collections import deque, namedtuple
           from heapq import merge
+          from itertools import chain
           from pathlib import Path
 
           root = Path(os.environ["GITHUB_WORKSPACE"])
@@ -647,7 +648,7 @@ jobs:
                           queue = self.failures
                       elif kind == "assertion":
                           queue = self.assertions
-                      elif kind == "location":
+                      elif kind in ("location", "continuation"):
                           queue = self.locations
                       elif self.head_bytes + len(line) <= self.quota // 4:
                           queue = self.head
@@ -655,7 +656,17 @@ jobs:
                           queue = self.tail
 
                       entry = (sequence, line, kind)
-                      queue.append(entry)
+                      # Keep the source and its indented details together on eviction.
+                      # Store sequence numbers separately for interleaved parallel tests.
+                      if queue is self.locations:
+                          if kind == "location":
+                              queue.append([])
+                          if not queue:
+                              self.truncated = True
+                              return
+                          queue[-1].append(entry)
+                      else:
+                          queue.append(entry)
                       self.size += len(line)
                       if queue is self.head:
                           self.head_bytes += len(line)
@@ -666,10 +677,12 @@ jobs:
                       # a cleanup failure can follow a long stream of t.Logf.
                       for bucket in (self.tail, self.head, self.locations, self.assertions, self.failures):
                           while bucket and self.size > self.quota:
-                              if bucket is self.locations and len(bucket) > 1:
-                                  _, removed, _ = bucket[1]
-                                  del bucket[1]
-                              elif bucket is self.head:
+                              if bucket is self.locations:
+                                  index = 1 if len(bucket) > 1 else 0
+                                  self.size -= sum(len(item[1]) for item in bucket[index])
+                                  del bucket[index]
+                                  continue
+                              if bucket is self.head:
                                   _, removed, _ = bucket.pop()
                               else:
                                   _, removed, _ = bucket.popleft()
@@ -680,7 +693,8 @@ jobs:
                               break
 
                   def entries(self):
-                      return merge(self.head, self.tail, self.locations, self.assertions, self.failures)
+                      return merge(self.head, self.tail, chain.from_iterable(self.locations),
+                                   self.assertions, self.failures)
 
                   def transfer_to(self, destination):
                       destination.truncated |= self.truncated
@@ -692,6 +706,7 @@ jobs:
                       super().__init__()
                       self.window = EventWindow(quota)
                       self.followup = 0
+                      self.location_indent = None
 
               results = {key: EventWindow(size) for key, size in quotas.items()}
               sequence = 0
@@ -705,6 +720,7 @@ jobs:
                       if retain:
                           state.window = EventWindow(quotas[key])
                           state.followup = 0
+                          state.location_indent = None
                       else:
                           del pending[key]
 
@@ -729,6 +745,8 @@ jobs:
                       output = event.get("Output")
                       action = event.get("Action")
                       kind = None
+                      previous_indent = state.location_indent
+                      state.location_indent = None
                       if action in ("fail", "build-fail"):
                           kind = "failure"
                       elif action in ("output", "build-output") and isinstance(output, str):
@@ -744,6 +762,11 @@ jobs:
                               state.followup -= 1
                           elif location.match(text):
                               kind = "location"
+                              state.location_indent = len(output) - len(text)
+                          elif (previous_indent is not None and len(output) - len(text) > previous_indent
+                                and state.window.locations and len(state.window.locations[-1]) < 3):
+                              kind = "continuation"
+                              state.location_indent = previous_indent
                       state.window.add(sequence, line, kind)
                       if target != key:
                           state.unframed = True
@@ -976,11 +999,7 @@ jobs:
                   return False
 
 
-          copies = {path for path in sizes if scratch in path.parents
-                    and path.name.endswith("-UT-Report.out") and same_aggregate(path)}
-          for source in copies:
-              del sizes[source]
-
+          copies = set()
           original_total = sum(sizes.values())
           stored_total = 0
           remaining = payload_limit
@@ -1032,7 +1051,10 @@ jobs:
 
           def write_manifest(complete):
               refresh_batch_provenance()
-              incomplete_digest = any(source in uncertain_sources for source in report_sources)
+              # Equality is a snapshot at comparison time. Report later changes
+              # without chasing a still-active writer until the step times out.
+              changed_copies = {path for path in copies if source_changed(path) or source_changed(snapshot)}
+              incomplete_digest = bool(changed_copies) or any(source in uncertain_sources for source in report_sources)
               listed = [
                   entry.replace("\ttruncated=false", "\ttruncated=true")
                   if incomplete_digest and entry.startswith("failed-tests.jsonl\tgenerated=true") else entry
@@ -1040,8 +1062,12 @@ jobs:
               ]
               for source in sorted(copies):
                   entry = f"{source.relative_to(root)}\tcopy_of={snapshot.relative_to(root)}"
-                  if source_changed(source) or source_changed(snapshot):
-                      entry += "\tsource_changed=true\ttruncated=true"
+                  if source in changed_copies:
+                      entry += f"\tsource_changed=true\ttruncated=true\tcompared_bytes={discovered[source][2]}"
+                      try:
+                          entry += f"\tobserved_bytes={source.stat().st_size}"
+                      except OSError:
+                          pass
                   listed.append(entry)
               for source in sorted(sizes):
                   record = records.get(source)
@@ -1135,16 +1161,24 @@ jobs:
           primary_fits = sum(sizes[path] for path in primary) <= remaining
           digest_reserve = 0 if primary_fits else min(16 * 1024 * 1024, remaining // 4)
           copy_sources(primary, remaining - digest_reserve)
-          # A writer can outlive the snapshot. Restore independent accounting if
-          # either path changed while staging, or the snapshot could not be read.
-          for source in sorted(copies):
-              if records[snapshot].error is None and not source_changed(snapshot) and not source_changed(source):
-                  continue
-              copies.remove(source)
-              sizes[source] = discovered[source][2]
-              original_total += sizes[source]
-              primary.append(source)
-              copy_source(source, min(remaining, sizes[source]))
+          # Comparing fallback copies can take the remainder of the step. Do it
+          # only after every report has had a chance to stage its raw evidence.
+          # Reclaim space only once the duplicate has actually been removed.
+          if snapshot in records and records[snapshot].stored and records[snapshot].error is None:
+              for source in primary:
+                  if (scratch not in source.parents or not source.name.endswith("-UT-Report.out")
+                          or records[source].error is not None or not same_aggregate(source)):
+                      continue
+                  try:
+                      (stage / source.relative_to(root)).unlink(missing_ok=True)
+                  except OSError:
+                      continue
+                  copies.add(source)
+                  original_total -= sizes.pop(source)
+                  reclaimed = records.pop(source).stored
+                  stored_total -= reclaimed
+                  remaining += reclaimed
+              primary = [source for source in primary if source not in copies]
           for source in primary:
               try:
                   current = stat_source(source).st_size
