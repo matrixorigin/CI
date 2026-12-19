@@ -41,6 +41,7 @@ on:
       - 'scripts/test_run_coverage_ut.py'
       - 'scripts/run_coverage_packages.py'
       - 'scripts/test_run_coverage_packages.py'
+      - 'scripts/test_robot_labels.js'
       - 'scripts/test_merge_trigger_tke_subject.py'
       - 'scripts/run_coverage_ut_phases.sh'
       - 'scripts/test_run_coverage_ut_phases.py'
@@ -94,6 +95,8 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
+      - name: Test robot assignment label handling
+        run: node --test scripts/test_robot_labels.js
       - name: Test native tool installer contracts
         timeout-minutes: 5
         working-directory: actions/setup-cmake
