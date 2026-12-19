@@ -1404,6 +1404,69 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
             b"EXPECTED_ASSERTION", (stage / "failed-tests.jsonl").read_bytes()
         )
 
+    def test_nonempty_snapshot_does_not_mask_an_independent_aggregate(self):
+        source = "scratch/runner/20261208120000-UT-Report.out"
+        snapshot = "ut-report/ut-report.json"
+        prefix = event("start")
+        failure = event("output", "TestCopy", "MISSING_ASSERTION") + event("fail", "TestCopy")
+        stage, _ = self.collect({snapshot: prefix, source: prefix + failure})
+        self.assertEqual((stage / source).read_bytes(), prefix + failure)
+        self.assertEqual((stage / snapshot).read_bytes(), prefix)
+
+    def test_scratch_alias_does_not_consume_the_budget_twice(self):
+        source = "scratch/runner-UT-Report.out"
+        report = event("output", "TestCopy", "x" * 10000)
+        stage, _ = self.collect({"ut-report/ut-report.json": report}, prelude=textwrap.dedent("""
+            import os
+            from pathlib import Path
+            root = Path(os.environ["GITHUB_WORKSPACE"])
+            (root / "scratch").mkdir()
+            os.link(root / "ut-report/ut-report.json", root / "scratch/runner-UT-Report.out")
+        """))
+        self.assertEqual((stage / "ut-report/ut-report.json").read_bytes(), report)
+        self.assertFalse((stage / source).exists())
+        self.assertIn(source + "\talias_of=ut-report/ut-report.json", (stage / "manifest.txt").read_text())
+
+    def test_repeated_assertions_survive_verbose_cleanup(self):
+        name = "TestCopy"
+        noise = event("output", name, "progress " + "x" * 240) * 300
+        padding = event("output", output="x" * 512, package="other/pkg") * 300
+        assertions = []
+        report = padding
+        for attempt in ("first", "second"):
+            location = event("output", name, "    copy_test.go:116: " + attempt)
+            detail = (event("output", name, "        Error:       Received unexpected error:")
+                      + event("output", name, "                     " + attempt + " SQL failure")
+                      + event("output", name, "                     while copying tenant rows"))
+            assertions.extend([location, detail])
+            report += (event("start") + event("run", name) + noise
+                       + event("output", name, "normal log") * 100 + location + detail
+                       + noise + event("fail", name) + event("fail"))
+        stage, _ = self.collect({"ut-report/ut-report.json": report + padding}, limit=262144)
+        digest = (stage / "failed-tests.jsonl").read_bytes()
+        for line in assertions:
+            self.assertIn(line, digest)
+        self.assertEqual(digest.count(event("fail", name)), 2)
+        self.assertLess(digest.index(assertions[0]), digest.index(event("fail", name)))
+        self.assertLess(digest.index(event("fail", name)), digest.index(assertions[2]))
+
+    def test_build_and_partial_output_survive_an_unrelated_failure(self):
+        padding = event("output", output="x" * 512, package="other/pkg") * 300
+        build = (json.dumps({"Action": "build-output", "ImportPath": "build/pkg",
+                             "Output": "compiler diagnostic"}) + "\n").encode()
+        partial = event("output", "TestPartial", "last SQL query", package="partial/pkg")
+        failed = event("output", "TestCopy", "assertion") + event("fail", "TestCopy")
+        stage, _ = self.collect({
+            "ut-report/ut-report.json": padding + failed + build + padding,
+            "ut-report/failed-prebuilt-run/batch-01.jsonl": padding + partial + padding,
+            "ut-report/failed-prebuilt-run/origin.txt": "state=live-potentially-partial\n",
+        }, limit=262144)
+        digest = (stage / "failed-tests.jsonl").read_bytes()
+        for line in (build, partial, failed):
+            self.assertIn(line, digest)
+        self.assertIn(b"terminal outcome unconfirmed", digest)
+        self.assertEqual(sum(json.loads(line)["Action"] == "fail" for line in digest.splitlines()), 1)
+
     def test_legacy_scratch_aggregate_retains_failure_evidence(self):
         filler = event("output", output="x" * 140, package="other/pkg")
         failure = event("run", "TestFailure") + event("output", "TestFailure", "SCRATCH_ASSERTION")

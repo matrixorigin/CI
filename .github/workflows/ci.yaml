@@ -307,6 +307,7 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import re
           import shutil
           import tempfile
           from collections import deque, namedtuple
@@ -346,17 +347,15 @@ jobs:
                   "-light-race-report.out", "-engine-race-report.out", "-plan-race-report.out",
                   *prebuilt_suffixes,
               )
-              try:
-                  have_snapshot = snapshot.stat().st_size > 0
-              except OSError:
-                  have_snapshot = False
+              # A fallback copy may have stopped at a nonempty prefix. Discover both
+              # paths and let the inode map below collapse actual hard links.
               groups = {}
               for path in scratch.rglob("*"):
                   name = path.name
                   suffix = next((suffix for suffix in race_suffixes if suffix in name), None)
                   selected = (suffix is not None or name.endswith("-UT.log")
                               or "-embedded-prebuild.out" in name
-                              or (not have_snapshot and name.endswith("-UT-Report.out")))
+                              or name.endswith("-UT-Report.out"))
                   if not selected or not path.is_file():
                       continue
                   if suffix in prebuilt_suffixes and path.is_symlink():
@@ -596,47 +595,68 @@ jobs:
               if not failed and not unfinished and not unframed:
                   return None, 0, omitted
 
-              # Explicit failures take precedence. Split package context only when each
-              # selected context can have a useful share of the bounded digest.
-              extra = max(0, (max_bytes - len(marker)) // 512 - len(failed))
-              candidate_groups = (unfinished,) if failed else (unfinished, unframed)
-              for candidates in candidate_groups:
-                  for context in candidates:
-                      if context in failed:
-                          continue
-                      if not extra or len(failed) >= max_keys:
-                          omitted = True
-                          break
-                      failed.add(context)
-                      extra -= 1
-
-              if not failed:
+              # Reserve most of the digest for failures and observed runs. Output
+              # without a start event can still describe a cancelled build or shard.
+              budget = max_bytes - len(marker)
+              selected = set(failed)
+              for key in unfinished:
+                  if key in selected:
+                      continue
+                  if len(selected) >= min(max_keys, budget // 512):
+                      omitted = True
+                      break
+                  selected.add(key)
+              secondary = []
+              spare = min(budget // 8, max(0, budget - len(selected) * 512)) if selected else budget
+              for key in unframed:
+                  if key in selected:
+                      continue
+                  if len(secondary) >= min(max_keys - len(selected), spare // 512):
+                      omitted = True
+                      break
+                  secondary.append(key)
+              if not selected and not secondary:
                   return None, 0, True
-              quota = (max_bytes - len(marker)) // len(failed)
+              # Leave the unused share with the primary windows.
+              secondary_budget = min(spare, len(secondary) * 16384) if selected else spare
+              quotas = {key: (budget - secondary_budget) // len(selected) for key in selected}
+              quotas.update({key: secondary_budget // len(secondary) for key in secondary})
+
+              location = re.compile(r"^\s*\S+\.go:[0-9]+:")
+              diagnostic_prefixes = ("Error Trace:", "Error:", "Messages:", "expected:", "actual:")
 
               class EventWindow:
-                  def __init__(self):
+                  def __init__(self, quota):
+                      self.quota = quota
                       self.head = deque()
                       self.tail = deque()
-                      self.headers = deque()
-                      self.header_bytes = 0
+                      self.pinned = {"failure": deque(), "assertion": deque()}
+                      self.pinned_bytes = {"failure": 0, "assertion": 0}
                       self.head_bytes = 0
                       self.size = 0
                       self.truncated = False
 
-                  def add(self, sequence, line, runtime_header=False):
+                  def add(self, sequence, line, kind=None):
+                      quota = self.quota
                       if len(line) > quota:
                           self.truncated = True
                           return
-                      pin_header = runtime_header and len(line) <= quota // 2
-                      while pin_header and self.header_bytes + len(line) > quota // 2:
-                          _, removed, _ = self.headers.popleft()
-                          self.header_bytes -= len(removed)
-                          self.size -= len(removed)
-                          self.truncated = True
-                      if (not pin_header and self.head_bytes + len(line) <= quota // 4
+                      # Keep terminal events and runtime headers separate from Go
+                      # assertion lines, so verbose assertions cannot evict failures.
+                      if kind:
+                          cap = quota // (2 if kind == "failure" else 4)
+                          if len(line) > cap:
+                              kind = None
+                          else:
+                              while self.pinned_bytes[kind] + len(line) > cap:
+                                  _, removed, _ = self.pinned[kind].popleft()
+                                  self.pinned_bytes[kind] -= len(removed)
+                                  self.size -= len(removed)
+                                  self.truncated = True
+                      entry = (sequence, line, kind)
+                      if (not kind and self.head_bytes + len(line) <= quota // 4
                               and self.size + len(line) <= quota):
-                          self.head.append((sequence, line, False))
+                          self.head.append(entry)
                           self.head_bytes += len(line)
                           self.size += len(line)
                           return
@@ -652,27 +672,28 @@ jobs:
                       if self.size + len(line) > quota:
                           self.truncated = True
                           return
-                      if pin_header:
-                          self.headers.append((sequence, line, True))
-                          self.header_bytes += len(line)
+                      if kind:
+                          self.pinned[kind].append(entry)
+                          self.pinned_bytes[kind] += len(line)
                       else:
-                          self.tail.append((sequence, line, False))
+                          self.tail.append(entry)
                       self.size += len(line)
 
                   def entries(self):
-                      return merge(self.head, self.tail, self.headers)
+                      return merge(self.head, self.tail, *self.pinned.values())
 
                   def transfer_to(self, destination):
                       destination.truncated |= self.truncated
-                      for sequence, line, runtime_header in self.entries():
-                          destination.add(sequence, line, runtime_header)
+                      for entry in self.entries():
+                          destination.add(*entry)
 
               class Pending(Activity):
-                  def __init__(self):
+                  def __init__(self, quota):
                       super().__init__()
-                      self.window = EventWindow()
+                      self.window = EventWindow(quota)
+                      self.followup = 0
 
-              results = {key: EventWindow() for key in failed}
+              results = {key: EventWindow(size) for key, size in quotas.items()}
               sequence = 0
               for source, _ in sources:
                   size, expected, uncertain = snapshots[source]
@@ -682,7 +703,8 @@ jobs:
                       state = pending[key]
                       state.window.transfer_to(results[key])
                       if retain:
-                          state.window = EventWindow()
+                          state.window = EventWindow(quotas[key])
+                          state.followup = 0
                       else:
                           del pending[key]
 
@@ -703,17 +725,27 @@ jobs:
                       sequence += 1
                       state = pending.get(target)
                       if state is None:
-                          state = pending[target] = Pending()
+                          state = pending[target] = Pending(quotas[target])
                       output = event.get("Output")
-                      runtime_header = (
-                          event.get("Action") in ("output", "build-output") and isinstance(output, str)
-                          and output.lstrip().lower().startswith(("panic:", "fatal error:", "warning: data race"))
-                      )
-                      state.window.add(sequence, line, runtime_header)
+                      action = event.get("Action")
+                      kind = None
+                      if action in ("fail", "build-fail"):
+                          kind = "failure"
+                      elif action in ("output", "build-output") and isinstance(output, str):
+                          text = output.lstrip()
+                          if text.lower().startswith(("panic:", "fatal error:", "warning: data race")):
+                              kind = "failure"
+                          elif text.startswith(diagnostic_prefixes) or location.match(text):
+                              kind = "assertion"
+                              # Testify frequently puts the SQL error on the next line.
+                              state.followup = 2
+                          elif state.followup:
+                              kind = "assertion"
+                              state.followup -= 1
+                      state.window.add(sequence, line, kind)
                       if target != key:
                           state.unframed = True
                           continue
-                      action = event.get("Action")
                       state.observe(action, test=bool(key[1]))
                       if action in ("pass", "skip"):
                           if not uncertain and not state.running and not state.unframed:
