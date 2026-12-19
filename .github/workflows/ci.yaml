@@ -840,7 +840,7 @@ jobs:
           truncation_marker = b"\n# UT diagnostic file truncated; see manifest for original size.\n"
 
 
-          def copy_file(source, destination, allowed, truncated, minimum=0, allow_shrink=False):
+          def copy_file(source, destination, allowed, truncated, minimum=0):
               marker = truncation_marker
               if truncated and allowed <= len(marker):
                   return minimum
@@ -881,11 +881,16 @@ jobs:
                                   written += transfer(tail_limit)
                           else:
                               written = transfer(allowed)
-                  if source in copies and (written != allowed or source_changed(source) or source_changed(snapshot)):
+                      # Two successful head/tail reads can still hide a lost tail.
+                      if (minimum and truncated and source not in copies
+                              and os.fstat(input_file.fileno()).st_size < sizes[source]):
+                          raise OSError("source shortened during diagnostic replacement")
+                  if minimum and written != allowed:
+                      raise OSError("short read during diagnostic replacement")
+                  # The verified copy identifies the original snapshot independently
+                  # of whether its canonical path still exists.
+                  if source in copies and source_changed(source):
                       raise OSError("verified aggregate changed during recovery")
-                  if written < (allowed if allow_shrink else minimum):
-                      temporary.unlink(missing_ok=True)
-                      return minimum
                   temporary.replace(destination)
                   return written
               except (OSError, ValueError):
@@ -1012,7 +1017,7 @@ jobs:
           records = {}
 
 
-          def copy_source(source, allowed, allow_shrink=False):
+          def copy_source(source, allowed):
               global stored_total, remaining
               previous = records[source].stored if source in records else 0
               size = sizes[source]
@@ -1020,11 +1025,11 @@ jobs:
               try:
                   destination.parent.mkdir(parents=True, exist_ok=True)
                   try:
-                      stored = copy_file(source, destination, allowed, size > allowed, previous, allow_shrink)
+                      stored = copy_file(source, destination, allowed, size > allowed, previous)
                   except (OSError, ValueError):
                       # Deduplication removed only the staged duplicate. Retry a failed
                       # expansion from a verified original, keeping the old output atomic.
-                      if source != snapshot or not previous or allowed <= previous or source_changed(snapshot):
+                      if source != snapshot or not previous or allowed <= previous:
                           raise
                       for candidate in sorted(copies):
                           if source_changed(candidate):
@@ -1241,7 +1246,7 @@ jobs:
                           available = max(0, stored - len(truncation_marker) - 1)
                           reduction = min(digest_size - remaining, available)
                           if reduction:
-                              copy_source(source, stored - reduction, allow_shrink=True)
+                              copy_source(source, stored - reduction)
                       if digest_size:
                           if digest_size <= remaining:
                               temporary.replace(stage / "failed-tests.jsonl")

@@ -1359,7 +1359,7 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
                 if path.name == "ut-report.json":
                     for frame in inspect.stack():
                         if frame.function != "copy_file": continue
-                        if frame.frame.f_locals.get("allow_shrink"):
+                        if frame.frame.f_locals["allowed"] < frame.frame.f_locals["minimum"]:
                             (Path(os.environ["RUNNER_TEMP"]) / "shrink-started").touch()
                             time.sleep(30)
                         if not added[0]:
@@ -1526,6 +1526,51 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
                 else:
                     self.assertEqual(raw, report)
                     self.assertNotIn("error=", manifest)
+
+    def test_changed_snapshot_preserves_original_evidence_during_expansion(self):
+        source = "scratch/runner/20261208120000-UT-Report.out"
+        snapshot = "ut-report/ut-report.json"
+        middle = event("output", "TestCopy", "MIDDLE_ASSERT")
+        tail = event("output", "TestCopy", "TAIL_ASSERT") + event("fail", "TestCopy")
+        for mode in ("missing", "short", "short_partial", "both_lost"):
+            with self.subTest(mode=mode):
+                # A partial expansion can still read its full head/tail allowance
+                # from a shortened file, even though the original tail is gone.
+                padding = event("output", package="other/pkg", output="p" * 200) * (
+                    40 if mode == "short_partial" else 20)
+                report = padding + middle + padding + tail
+                prelude = textwrap.dedent(f"""
+                    import inspect, os
+                    from pathlib import Path
+                    real_open = Path.open
+                    def change_snapshot(path, *args, **kwargs):
+                        if path.name == "ut-report.json" and args == ("rb",) and any(
+                            f.function == "copy_file" and f.frame.f_locals.get("minimum")
+                            for f in inspect.stack()
+                        ):
+                            if {mode!r} == "missing":
+                                path.unlink(missing_ok=True)
+                            else:
+                                os.truncate(path, {len(report) - len(tail)})
+                            if {mode!r} == "both_lost":
+                                (Path(os.environ["GITHUB_WORKSPACE"]) / {source!r}).unlink(missing_ok=True)
+                        return real_open(path, *args, **kwargs)
+                    Path.open = change_snapshot
+                """)
+                stage, _ = self.collect({snapshot: report, source: report}, prelude=prelude)
+                raw = (stage / snapshot).read_bytes()
+                manifest = (stage / "manifest.txt").read_text()
+                self.assertIn("source_changed=true", manifest)
+                self.assertTrue(raw.endswith(tail))
+                if mode in ("missing", "short"):
+                    self.assertEqual(raw, report)
+                elif mode == "short_partial":
+                    self.assertIn(middle, (stage / "failed-tests.jsonl").read_bytes())
+                    self.assertGreater(len(raw), 10000)
+                else:
+                    self.assertIn(b"UT diagnostic file truncated", raw)
+                    self.assertIn("error=", manifest)
+                    self.assertNotIn(middle, raw)
 
     def test_copied_aggregate_uses_one_allocation_and_one_digest_entry(self):
         source = "scratch/runner/20261208120000-UT-Report.out"
