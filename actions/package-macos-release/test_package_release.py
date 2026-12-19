@@ -176,6 +176,23 @@ class PackagingTests(unittest.TestCase):
         self.assertTrue((package / "lib/libmo.dylib").is_file())
         self.assertFalse((package / "dict").exists())
 
+    def test_xcall_sdk_is_staged_when_built(self):
+        # mo-service dlopens lib/xcall_sdk.dylib (not a link-time dependency,
+        # so otool validation cannot require it) and refuses to start without it.
+        sdk = self.root / "cgo/xcall/xcall_sdk.dylib"
+        sdk.parent.mkdir(parents=True)
+        sdk.write_text("sdk")
+        package = self.root / "stage"
+        release.stage(self.root, package)
+        self.assertEqual((package / "lib/xcall_sdk.dylib").read_text(), "sdk")
+
+    def test_release_without_libmo_or_xcall_sdk_stages(self):
+        (self.root / "cgo/libmo.dylib").unlink()
+        package = self.root / "stage"
+        release.stage(self.root, package)
+        self.assertFalse((package / "lib/libmo.dylib").exists())
+        self.assertFalse((package / "lib/xcall_sdk.dylib").exists())
+
     def test_dependency_validation_rejects_host_or_escaping_paths(self):
         package = self.root / "stage"
         release.stage(self.root, package)

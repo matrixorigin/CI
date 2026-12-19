@@ -1326,16 +1326,30 @@ jobs:
             onnx_required=true
           fi
           echo "onnx-required=$onnx_required" >> "$GITHUB_OUTPUT"
+          # The CGo outputs also follow the checked-out generation: 3.0/4.0
+          # build libmo.a, 4.1+ also libmo.so, main adds the XCall SDK, and
+          # MatrixOne after matrixorigin/matrixone#34495 builds no libmo.
+          cgo_outputs=""
+          if grep -Eq '^libmo\.a[[:space:]]*:' cgo/Makefile; then
+            cgo_outputs="$cgo_outputs cgo/libmo.a"
+          fi
+          if grep -Eq '^TARGET_LIB[[:space:]]*:?=[[:space:]]*libmo\.so' cgo/Makefile; then
+            cgo_outputs="$cgo_outputs cgo/libmo.so"
+          fi
+          if [[ -f cgo/xcall/Makefile ]]; then
+            cgo_outputs="$cgo_outputs cgo/xcall/xcall_sdk.so"
+          fi
+          echo "cgo-outputs=${cgo_outputs# }" >> "$GITHUB_OUTPUT"
       - name: Restore native SCA prerequisites
         id: native-cache
         uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
+          # Same paths and key as matrixone's sca-go-module-cache.yaml, which
+          # writes this cache: actions/cache misses when either differs.
           path: |
             thirdparties/install
-            cgo/*.o
-            cgo/libmo.a
-            cgo/libmo.so
-          key: matrixone-sca-native-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cache-metadata.outputs.compiler }}-${{ steps.native-cache-metadata.outputs.cxx-compiler }}-${{ steps.native-cache-metadata.outputs.cmake }}-${{ hashFiles('Makefile', 'cgo/*.c', 'cgo/*.h', 'cgo/Makefile', 'thirdparties/Makefile', 'thirdparties/*.tar.gz', 'thirdparties/download') }}
+            cgo/xcall/xcall_sdk.so
+          key: matrixone-sca-native-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cache-metadata.outputs.compiler }}-${{ steps.native-cache-metadata.outputs.cxx-compiler }}-${{ steps.native-cache-metadata.outputs.cmake }}-${{ hashFiles('Makefile', 'cgo/*.c', 'cgo/*.h', 'cgo/Makefile', 'cgo/xcall/*', 'thirdparties/Makefile', 'thirdparties/*.tar.gz', 'thirdparties/download') }}
       - name: Validate restored native SCA prerequisites
         id: native-cache-state
         run: |
@@ -1349,13 +1363,14 @@ jobs:
           if [[ "${{ steps.native-cache.outputs.cache-hit }}" == "true" ]] && \
             [[ -f thirdparties/install/include/xxhash.h ]] && \
             [[ -f thirdparties/install/include/usearch.h ]] && \
-            [[ -f thirdparties/install/lib/libroaring.a ]] && \
             [[ -f thirdparties/install/lib/libusearch_c.a ]] && \
-            [[ "$onnx_usable" == "true" ]] && \
-            [[ -f cgo/libmo.a ]] && \
-            [[ -f cgo/libmo.so ]]; then
+            [[ "$onnx_usable" == "true" ]]; then
             usable=true
-          elif [[ "${{ steps.native-cache.outputs.cache-hit }}" == "true" ]]; then
+            for output in ${{ steps.native-requirements.outputs.cgo-outputs }}; do
+              [[ -f "$output" ]] || usable=false
+            done
+          fi
+          if [[ "$usable" != "true" ]] && [[ "${{ steps.native-cache.outputs.cache-hit }}" == "true" ]]; then
             echo "::warning::The exact native SCA cache is incomplete; rebuilding from verified inputs"
           fi
           echo "usable=$usable" >> "$GITHUB_OUTPUT"
@@ -1418,13 +1433,13 @@ jobs:
           fi
           test -f thirdparties/install/include/xxhash.h
           test -f thirdparties/install/include/usearch.h
-          test -f thirdparties/install/lib/libroaring.a
           test -f thirdparties/install/lib/libusearch_c.a
           if [[ "${{ steps.native-requirements.outputs.onnx-required }}" == "true" ]]; then
             find thirdparties/install/lib -maxdepth 1 -type f -name 'onnxruntime*.so' -print -quit | grep -q .
           fi
-          test -f cgo/libmo.a
-          test -f cgo/libmo.so
+          for output in ${{ steps.native-requirements.outputs.cgo-outputs }}; do
+            test -f "$output"
+          done
           rm -rf "$GITHUB_WORKSPACE/lib"
           cp -r thirdparties/install/lib "$GITHUB_WORKSPACE/lib"
           rm -rf .sca-onnx-runtime

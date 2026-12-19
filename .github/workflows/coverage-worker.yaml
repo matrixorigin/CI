@@ -127,7 +127,7 @@ jobs:
       with:
         token: ${{ secrets.TOKEN_ACTION || github.token }}
         repository: matrixorigin/CI
-        ref: 7a8cf1854da5ca4cc5ffb5a1f2cbc454162ad589
+        ref: e926784698ae04035a645f3538f166dbee272414
         persist-credentials: false
         sparse-checkout: |
           scripts
@@ -461,7 +461,9 @@ jobs:
           native_id=$(jq -er '.native_output_sha256 | select(test("^[0-9a-f]{64}$"))' "$RUNNER_TEMP/cs-node-cache/native-result.json")
           cgo_cflags="$cgo_cflags -DMO_NATIVE_CACHE_${native_id}=1"
         fi
-        cgo_ldflags="-L${GITHUB_WORKSPACE}/cgo -lmo -Wl,-rpath,${GITHUB_WORKSPACE}/cgo -L${thirdparties_install_dir}/lib -lusearch_c -Wl,-rpath,${thirdparties_install_dir}/lib -lm"
+        # libmo only in MatrixOne generations that still build it.
+        libmo_ldflags=$( [ -f "${GITHUB_WORKSPACE}/cgo/libmo.so" ] && echo "-L${GITHUB_WORKSPACE}/cgo -lmo -Wl,-rpath,${GITHUB_WORKSPACE}/cgo" || true )
+        cgo_ldflags="${libmo_ldflags} -L${thirdparties_install_dir}/lib -lusearch_c -Wl,-rpath,${thirdparties_install_dir}/lib -lm"
 
         phase_name=launch_coverage_suite
         # Keep the same all-package scope. Fileservice still runs its local tests.

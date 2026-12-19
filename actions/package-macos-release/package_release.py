@@ -49,6 +49,10 @@ def stage(workspace, package):
     # below, rather than a branch/version guess, decides whether it is required.
     if (workspace / "cgo/libmo.dylib").is_file():
         shutil.copy2(workspace / "cgo/libmo.dylib", package / "lib/libmo.dylib")
+    # mo-service dlopens the XCall SDK from lib/; since matrixone#34495 it
+    # refuses to start without it. Older releases may not build one.
+    if (workspace / "cgo/xcall/xcall_sdk.dylib").is_file():
+        shutil.copy2(workspace / "cgo/xcall/xcall_sdk.dylib", package / "lib/xcall_sdk.dylib")
     for dictionary in (workspace / "dict", workspace / "pkg/monlp/tokenizer/dict"):
         if dictionary.is_dir():
             shutil.copytree(dictionary, package / "dict")

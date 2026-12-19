@@ -5,7 +5,8 @@ uses the pinned MatrixOrigin gon fork and the checked-out release's
 `optools/sign/gon.json` identity/account settings. `AC_PASSWORD` and `AC_PROVIDER`
 remain environment secrets; no unsigned fallback is provided.
 
-The payload includes the executable, third-party dylibs, `cgo/libmo.dylib`, launch
+The payload includes the executable, third-party dylibs, `cgo/libmo.dylib` and
+`cgo/xcall/xcall_sdk.dylib` when built, launch
 configs, and dictionary/Python service when present. It validates native arm64
 dependencies, signs every Mach-O, and notarizes the complete final zip. A fresh
 extraction must load without developer-library environment overrides. Only then
