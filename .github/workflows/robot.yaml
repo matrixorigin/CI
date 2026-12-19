@@ -330,15 +330,16 @@ jobs:
           github-token: ${{ secrets.TOKEN_ACTION }}
           script: |
             if (context.payload.assignee.login === 'matrix-meow') return
+            const issue = { ...context.repo, issue_number: context.payload.issue.number }
+            const name = 'needs-triage'
             try {
-              await github.rest.issues.removeLabel({
-                ...context.repo,
-                issue_number: context.payload.issue.number,
-                name: 'needs-triage',
-              })
+              await github.rest.issues.removeLabel({ ...issue, name })
             } catch (error) {
-              // Repeated assignments can arrive after the label was removed.
               if (error.status !== 404) throw error
+              // A 404 can also hide an inaccessible issue. Confirm the current
+              // label state before treating a repeated assignment as successful.
+              const { data } = await github.rest.issues.get(issue)
+              if (data.labels.some(label => label.name === name)) throw error
             }
 
   reopen-without-PR:

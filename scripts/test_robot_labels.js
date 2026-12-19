@@ -10,8 +10,8 @@ const script = job.split('          script: |\n')[1]
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor
 const run = new AsyncFunction('github', 'context', script)
 
-function assign(login, removeLabel) {
-  return run({ rest: { issues: { removeLabel } } }, {
+function assign(login, removeLabel, get) {
+  return run({ rest: { issues: { removeLabel, get } } }, {
     repo: { owner: 'example', repo: 'project' },
     payload: { issue: { number: 42 }, assignee: { login } },
   })
@@ -31,8 +31,24 @@ test('remove only needs-triage from the assigned issue', async () => {
   await assign('matrix-meow', async () => assert.fail('bot assignment must be ignored'))
 })
 
-test('tolerate a missing label and propagate other failures', async () => {
-  await assign('developer', async () => { throw { status: 404 } })
+test('accept a 404 only after confirming the label is absent', async () => {
+  const missing = Object.assign(new Error('not found'), { status: 404 })
+  const remove = async () => { throw missing }
+  let reads = 0
+  await assign('developer', remove, async args => {
+    reads++
+    assert.deepEqual(args, { owner: 'example', repo: 'project', issue_number: 42 })
+    return { data: { labels: [{ name: 'bug' }] } }
+  })
+  assert.equal(reads, 1)
+  await assert.rejects(assign('developer', remove, async () => ({
+    data: { labels: [{ name: 'needs-triage' }] },
+  })), missing)
+  const inaccessible = Object.assign(new Error('issue inaccessible'), { status: 404 })
+  await assert.rejects(assign('developer', remove, async () => { throw inaccessible }), inaccessible)
+})
+
+test('propagate other failures without a follow-up read', async () => {
   for (const status of [403, 500]) {
     const error = Object.assign(new Error('request failed'), { status })
     await assert.rejects(assign('developer', async () => { throw error }), error)
