@@ -1572,6 +1572,64 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
                     self.assertIn("error=", manifest)
                     self.assertNotIn(middle, raw)
 
+    def test_snapshot_replacement_checks_open_file_and_allows_append(self):
+        source = "scratch/runner/20261208120000-UT-Report.out"
+        snapshot = "ut-report/ut-report.json"
+        padding = event("output", package="other/pkg", output="p" * 200) * 20
+        tail = event("output", "TestCopy", "TAIL_ASSERT") + event("fail", "TestCopy")
+        report = padding + event("output", "TestCopy", "MIDDLE_ASSERT") + padding + tail
+        for mode in ("swap", "overwrite", "during_read", "swap_no_backup", "append"):
+            with self.subTest(mode=mode):
+                prelude = textwrap.dedent(f"""
+                    import inspect, os
+                    from pathlib import Path
+                    real_open = Path.open
+                    def change_snapshot(path, *args, **kwargs):
+                        if path.name == "ut-report.json" and args == ("rb",) and any(
+                            f.function == "copy_file" and f.frame.f_locals.get("minimum")
+                            for f in inspect.stack()
+                        ):
+                            mode = {mode!r}
+                            if mode in ("swap_no_backup", "append"):
+                                (Path(os.environ["GITHUB_WORKSPACE"]) / {source!r}).unlink()
+                            if mode == "during_read":
+                                stream = real_open(path, *args, **kwargs)
+                                read = stream.read
+                                def overwrite_and_read(size):
+                                    old = path.stat()
+                                    path.write_bytes(b"X" * old.st_size)
+                                    stamp = old.st_mtime_ns + 1000000000
+                                    os.utime(path, ns=(stamp, stamp))
+                                    return read(size)
+                                stream.read = overwrite_and_read
+                                return stream
+                            if mode == "append":
+                                with real_open(path, "ab") as stream:
+                                    stream.write(b"later output\\n")
+                            else:
+                                old = path.stat()
+                                target = path if mode == "overwrite" else path.with_suffix(".new")
+                                target.write_bytes(b"X" * old.st_size)
+                                # Keep mtime identical for swaps and change only mtime for in-place writes.
+                                stamp = old.st_mtime_ns + (1000000000 if mode == "overwrite" else 0)
+                                os.utime(target, ns=(stamp, stamp))
+                                if target != path:
+                                    target.replace(path)
+                        return real_open(path, *args, **kwargs)
+                    Path.open = change_snapshot
+                """)
+                stage, _ = self.collect({snapshot: report, source: report}, prelude=prelude)
+                raw = (stage / snapshot).read_bytes()
+                manifest = (stage / "manifest.txt").read_text()
+                self.assertIn("source_changed=true", manifest)
+                self.assertTrue(raw.endswith(tail))
+                if mode == "swap_no_backup":
+                    self.assertIn(b"UT diagnostic file truncated", raw)
+                    self.assertIn("error=", manifest)
+                else:
+                    self.assertEqual(raw, report)
+                    self.assertNotIn("error=", manifest)
+
     def test_copied_aggregate_uses_one_allocation_and_one_digest_entry(self):
         source = "scratch/runner/20261208120000-UT-Report.out"
         snapshot = "ut-report/ut-report.json"

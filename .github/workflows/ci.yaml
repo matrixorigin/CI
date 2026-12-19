@@ -840,6 +840,19 @@ jobs:
           truncation_marker = b"\n# UT diagnostic file truncated; see manifest for original size.\n"
 
 
+          def check_replacement_source(source, stream):
+              # A path can be replaced between discovery and open. Check the
+              # actual descriptor, allowing live logs to grow on the same inode.
+              expected = discovered[source]
+              current = fingerprint(os.fstat(stream.fileno()))
+              if source in copies:
+                  if current != expected:
+                      raise OSError("verified aggregate changed during recovery")
+              elif (current[:2] != expected[:2] or current[2] < sizes[source]
+                    or (current[2] == expected[2] and current[3] != expected[3])):
+                  raise OSError("source changed during diagnostic replacement")
+
+
           def copy_file(source, destination, allowed, truncated, minimum=0):
               marker = truncation_marker
               if truncated and allowed <= len(marker):
@@ -848,6 +861,7 @@ jobs:
               try:
                   with open_source(source) as input_file:
                       if minimum:
+                          check_replacement_source(source, input_file)
                           output_file = tempfile.NamedTemporaryFile(
                               dir=stage.parent, prefix="ut-diagnostic-", delete=False
                           )
@@ -881,10 +895,8 @@ jobs:
                                   written += transfer(tail_limit)
                           else:
                               written = transfer(allowed)
-                      # Two successful head/tail reads can still hide a lost tail.
-                      if (minimum and truncated and source not in copies
-                              and os.fstat(input_file.fileno()).st_size < sizes[source]):
-                          raise OSError("source shortened during diagnostic replacement")
+                      if minimum:
+                          check_replacement_source(source, input_file)
                   if minimum and written != allowed:
                       raise OSError("short read during diagnostic replacement")
                   # The verified copy identifies the original snapshot independently
