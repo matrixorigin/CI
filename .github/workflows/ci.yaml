@@ -843,7 +843,7 @@ jobs:
           def check_replacement_source(source, stream):
               # A path can be replaced between discovery and open. Check the
               # actual descriptor, allowing live logs to grow on the same inode.
-              expected = discovered[source]
+              expected = discovered[source] if source in copies else staged_fingerprints[source]
               current = fingerprint(os.fstat(stream.fileno()))
               if source in copies:
                   if current != expected:
@@ -867,6 +867,9 @@ jobs:
                           )
                           temporary = Path(output_file.name)
                       else:
+                          # Publication can race discovery. Pin the descriptor we
+                          # actually stage, leaving discovery intact for provenance.
+                          opened = fingerprint(os.fstat(input_file.fileno()))
                           temporary = stage / "incomplete" / source.relative_to(root)
                           temporary.parent.mkdir(parents=True, exist_ok=True)
                           output_file = temporary.open("wb")
@@ -904,6 +907,8 @@ jobs:
                   if source in copies and source_changed(source):
                       raise OSError("verified aggregate changed during recovery")
                   temporary.replace(destination)
+                  if not minimum:
+                      staged_fingerprints[source] = opened
                   return written
               except (OSError, ValueError):
                   # An incomplete first copy remains uploadable and counts against the
@@ -1027,6 +1032,7 @@ jobs:
           remaining = payload_limit
           CopyRecord = namedtuple("CopyRecord", "stored truncated error")
           records = {}
+          staged_fingerprints = {}
 
 
           def copy_source(source, allowed):

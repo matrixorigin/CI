@@ -1019,6 +1019,51 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
                 self.assertIn(b"terminal outcome unconfirmed", digest)
                 self.assertEqual(sum(json.loads(line).get("Action") == "fail" for line in digest.splitlines()), 1)
 
+    def test_replacement_uses_the_first_staged_descriptor_as_baseline(self):
+        snapshot = "ut-report/ut-report.json"
+        padding = event("output", package="other/pkg", output="p" * 200) * 12
+        original = padding + event("output", "TestOld", "ORIGINAL_TAIL")
+        failure = (event("run", "TestCopy") + event("output", "TestCopy", "NEW_ASSERT")
+                   + event("fail", "TestCopy") + event("fail"))
+        published = padding * 2 + failure + padding * 2
+        for mode in ("expand", "digest", "already_open"):
+            with self.subTest(mode=mode):
+                # Publish before the first open, or return an already-open old
+                # descriptor to ensure that the path alone cannot select the baseline.
+                prelude = textwrap.dedent(f"""
+                    import inspect
+                    from pathlib import Path
+                    real_open = Path.open
+                    def publish(path, *args, **kwargs):
+                        if path.name == "ut-report.json" and args == ("rb",) and any(
+                            f.function == "copy_file" and not f.frame.f_locals["minimum"]
+                            for f in inspect.stack()
+                        ):
+                            old = real_open(path, "rb") if {mode!r} == "already_open" else None
+                            new = path.with_suffix(".new")
+                            new.write_bytes({published!r})
+                            new.replace(path)
+                            if old is not None:
+                                return old
+                        return real_open(path, *args, **kwargs)
+                    Path.open = publish
+                """)
+                budget = len(original) if mode == "digest" else len(published)
+                stage, _ = self.collect({snapshot: original}, limit=65536 + budget, prelude=prelude)
+                manifest = (stage / "manifest.txt").read_text()
+                self.assertIn("source_changed=true", manifest)
+                raw = (stage / snapshot).read_bytes()
+                if mode == "already_open":
+                    self.assertEqual(raw, original)
+                    self.assertIn("error=source changed", manifest)
+                else:
+                    self.assertNotIn("error=", manifest)
+                    if mode == "digest":
+                        self.assertIn(failure, (stage / "failed-tests.jsonl").read_bytes())
+                        self.assertIn(b"UT diagnostic file truncated", raw)
+                    else:
+                        self.assertEqual(raw, published)
+
     def test_same_size_replacement_before_first_scan_is_marked_incomplete(self):
         filler = event("output", "Other", "x" * 140, package="other/pkg")
         report = filler * 100 + event("output", "TestFailure", "OLD_FAILURE")
