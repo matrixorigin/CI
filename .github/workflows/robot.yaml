@@ -323,18 +323,23 @@ jobs:
     runs-on: arm64-mo-shanghai-4c8g
     if: ${{ github.event_name == 'issues' && github.event.action == 'assigned' }}
     steps:
-      - name: Remove Labels
-        uses: matrixorigin/CI/actions/rm-labels@main
-        id: step1
-        env:
-          BASE_URL: ${{ github.api_url }}
+      # The Kubernetes runner cannot build Dockerfile-based actions.
+      - name: Remove needs-triage on assignment
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
-          repository: ${{ github.repository }} # 获取执行该作业的仓库名 形如: matrixorigin/CI
-          issue_number: ${{ github.event.issue.number }} # 获取当前操作的issue number
-          github_token: ${{ secrets.TOKEN_ACTION }} # 获取github action token操作权限
-          labels: "needs-triage" #要删除的label标签 形如 label1,label2,...
-          current_assignee: ${{ github.event.assignee.login }}
-          blacklist: "matrix-meow" #黑名单形如: user1,user2,...
+          github-token: ${{ secrets.TOKEN_ACTION }}
+          script: |
+            if (context.payload.assignee.login === 'matrix-meow') return
+            try {
+              await github.rest.issues.removeLabel({
+                ...context.repo,
+                issue_number: context.payload.issue.number,
+                name: 'needs-triage',
+              })
+            } catch (error) {
+              // Repeated assignments can arrive after the label was removed.
+              if (error.status !== 404) throw error
+            }
 
   reopen-without-PR:
     environment: ci
