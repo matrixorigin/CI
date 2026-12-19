@@ -1427,6 +1427,78 @@ class UTDiagnosticBudgetTest(unittest.TestCase):
         self.assertFalse((stage / source).exists())
         self.assertIn(source + "\talias_of=ut-report/ut-report.json", (stage / "manifest.txt").read_text())
 
+    def test_copied_aggregate_uses_one_allocation_and_one_digest_entry(self):
+        source = "scratch/runner/20261208120000-UT-Report.out"
+        snapshot = "ut-report/ut-report.json"
+        padding = event("output", output="p" * 200, package="other/pkg")
+        failure = event("output", "TestCopy", "SQL_FAILURE") + event("fail", "TestCopy")
+        for count in (20, 100):
+            with self.subTest(count=count):
+                report = padding * count + failure + padding * count
+                stage, root = self.collect({snapshot: report, source: report})
+                self.assertFalse(os.path.samefile(root / source, root / snapshot))
+                self.assertFalse((stage / source).exists())
+                self.assertIn(f"{source}\tcopy_of={snapshot}", (stage / "manifest.txt").read_text())
+                if count == 20:
+                    self.assertEqual((stage / snapshot).read_bytes(), report)
+                    self.assertFalse((stage / "failed-tests.jsonl").exists())
+                else:
+                    digest = (stage / "failed-tests.jsonl").read_bytes()
+                    self.assertEqual(digest.count(failure), 1)
+
+    def test_equal_size_is_not_proof_of_an_aggregate_copy(self):
+        source = "scratch/run-UT-Report.out"
+        snapshot = "ut-report/ut-report.json"
+        prefix = event("run", "TestCopy")
+        suffix = event("fail", "TestCopy")
+        files = {path: prefix + event("output", "TestCopy", marker) + suffix
+                 for path, marker in [(source, "original"), (snapshot, "snapshot")]}
+        stage, _ = self.collect(files)
+        for path, report in files.items():
+            self.assertEqual((stage / path).read_bytes(), report)
+
+    def test_copied_aggregate_growing_during_staging_is_retained(self):
+        source = "scratch/run-UT-Report.out"
+        snapshot = "ut-report/ut-report.json"
+        prefix = event("run", "TestCopy")
+        failure = event("output", "TestCopy", "NEW_FAILURE") + event("fail", "TestCopy")
+        prelude = textwrap.dedent(f"""
+            import os, inspect
+            from pathlib import Path
+            root = Path(os.environ["GITHUB_WORKSPACE"])
+            original_open = Path.open
+            def grow(path, *args, **kwargs):
+                if path == root / {snapshot!r} and any(f.function == "copy_file" for f in inspect.stack()):
+                    Path.open = original_open
+                    (root / {source!r}).write_bytes({prefix + failure!r})
+                return original_open(path, *args, **kwargs)
+            Path.open = grow
+        """)
+        stage, _ = self.collect({snapshot: prefix, source: prefix}, prelude=prelude)
+        self.assertEqual((stage / source).read_bytes(), prefix + failure)
+        self.assertNotIn("copy_of=", (stage / "manifest.txt").read_text())
+
+    def test_source_prefixed_cleanup_logs_cannot_evict_sql_error(self):
+        name = "TestCopy"
+        padding = event("output", output="x" * 512, package="other/pkg") * 300
+        error = (event("output", name, "    copy_test.go:116: SQL failed")
+                 + event("output", name, "        Error: unexpected SQL error")
+                 + event("output", name, "               lock wait timeout"))
+        log = event("output", name, "    cleanup_test.go:42: closing " + "x" * 240)
+        for count in (30, 300):
+            with self.subTest(count=count):
+                last = event("output", name, "    copy_test.go:121: rollback failed")
+                case = event("run", name) + error + log * count + last + event("fail", name)
+                stage, _ = self.collect({"ut-report/ut-report.json":
+                                         padding + event("start") + case + event("fail") + padding},
+                                        limit=262144)
+                digest = (stage / "failed-tests.jsonl").read_bytes()
+                self.assertIn(error, digest)
+                self.assertIn(last, digest)
+                self.assertIn(event("fail", name), digest)
+                if count == 30:
+                    self.assertIn(case, digest)
+
     def test_repeated_assertions_survive_verbose_cleanup(self):
         name = "TestCopy"
         noise = event("output", name, "progress " + "x" * 240) * 300

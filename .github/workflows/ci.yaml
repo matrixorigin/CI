@@ -628,59 +628,59 @@ jobs:
               class EventWindow:
                   def __init__(self, quota):
                       self.quota = quota
+                      self.size = self.head_bytes = 0
+                      self.truncated = False
                       self.head = deque()
                       self.tail = deque()
-                      self.pinned = {"failure": deque(), "assertion": deque()}
-                      self.pinned_bytes = {"failure": 0, "assertion": 0}
-                      self.head_bytes = 0
-                      self.size = 0
-                      self.truncated = False
+                      self.locations = deque()
+                      self.assertions = deque()
+                      self.failures = deque()
 
                   def add(self, sequence, line, kind=None):
-                      quota = self.quota
-                      if len(line) > quota:
+                      # A source location can be ordinary t.Logf output. Keep it below
+                      # explicit diagnostics. Borrow all unused space until the window
+                      # actually fills, then evict only from equal or lower priorities.
+                      if len(line) > self.quota:
                           self.truncated = True
                           return
-                      # Keep terminal events and runtime headers separate from Go
-                      # assertion lines, so verbose assertions cannot evict failures.
-                      if kind:
-                          cap = quota // (2 if kind == "failure" else 4)
-                          if len(line) > cap:
-                              kind = None
-                          else:
-                              while self.pinned_bytes[kind] + len(line) > cap:
-                                  _, removed, _ = self.pinned[kind].popleft()
-                                  self.pinned_bytes[kind] -= len(removed)
-                                  self.size -= len(removed)
-                                  self.truncated = True
-                      entry = (sequence, line, kind)
-                      if (not kind and self.head_bytes + len(line) <= quota // 4
-                              and self.size + len(line) <= quota):
-                          self.head.append(entry)
-                          self.head_bytes += len(line)
-                          self.size += len(line)
-                          return
-                      while self.size + len(line) > quota and self.tail:
-                          _, removed, _ = self.tail.popleft()
-                          self.size -= len(removed)
-                          self.truncated = True
-                      while self.size + len(line) > quota and self.head:
-                          _, removed, _ = self.head.pop()
-                          self.size -= len(removed)
-                          self.head_bytes -= len(removed)
-                          self.truncated = True
-                      if self.size + len(line) > quota:
-                          self.truncated = True
-                          return
-                      if kind:
-                          self.pinned[kind].append(entry)
-                          self.pinned_bytes[kind] += len(line)
+                      if kind == "failure":
+                          queue = self.failures
+                      elif kind == "assertion":
+                          queue = self.assertions
+                      elif kind == "location":
+                          queue = self.locations
+                      elif self.head_bytes + len(line) <= self.quota // 4:
+                          queue = self.head
                       else:
-                          self.tail.append(entry)
+                          queue = self.tail
+
+                      entry = (sequence, line, kind)
+                      queue.append(entry)
                       self.size += len(line)
+                      if queue is self.head:
+                          self.head_bytes += len(line)
+                      if self.size <= self.quota:
+                          return
+                      self.truncated = True
+                      # Keep the initial location and the most recent ones:
+                      # a cleanup failure can follow a long stream of t.Logf.
+                      for bucket in (self.tail, self.head, self.locations, self.assertions, self.failures):
+                          while bucket and self.size > self.quota:
+                              if bucket is self.locations and len(bucket) > 1:
+                                  _, removed, _ = bucket[1]
+                                  del bucket[1]
+                              elif bucket is self.head:
+                                  _, removed, _ = bucket.pop()
+                              else:
+                                  _, removed, _ = bucket.popleft()
+                              self.size -= len(removed)
+                              if bucket is self.head:
+                                  self.head_bytes -= len(removed)
+                          if self.size <= self.quota:
+                              break
 
                   def entries(self):
-                      return merge(self.head, self.tail, *self.pinned.values())
+                      return merge(self.head, self.tail, self.locations, self.assertions, self.failures)
 
                   def transfer_to(self, destination):
                       destination.truncated |= self.truncated
@@ -735,13 +735,15 @@ jobs:
                           text = output.lstrip()
                           if text.lower().startswith(("panic:", "fatal error:", "warning: data race")):
                               kind = "failure"
-                          elif text.startswith(diagnostic_prefixes) or location.match(text):
+                          elif text.startswith(diagnostic_prefixes):
                               kind = "assertion"
                               # Testify frequently puts the SQL error on the next line.
                               state.followup = 2
                           elif state.followup:
                               kind = "assertion"
                               state.followup -= 1
+                          elif location.match(text):
+                              kind = "location"
                       state.window.add(sequence, line, kind)
                       if target != key:
                           state.unframed = True
@@ -956,6 +958,29 @@ jobs:
                   if changed:
                       uncertain_sources.update(canonical.get(report, report) for report in reports)
 
+          def same_aggregate(source):
+              # The runner falls back to cp when ln fails. Only compare its scratch
+              # aggregate with the staged snapshot, never unrelated test batches.
+              size = sizes[source]
+              if not size or sizes.get(snapshot) != size:
+                  return False
+              try:
+                  with source.open("rb") as original, snapshot.open("rb") as staged:
+                      for offset in range(0, size, 1024 * 1024):
+                          count = min(size - offset, 1024 * 1024)
+                          chunk = original.read(count)
+                          if len(chunk) != count or chunk != staged.read(count):
+                              return False
+                  return not source_changed(source) and not source_changed(snapshot)
+              except OSError:
+                  return False
+
+
+          copies = {path for path in sizes if scratch in path.parents
+                    and path.name.endswith("-UT-Report.out") and same_aggregate(path)}
+          for source in copies:
+              del sizes[source]
+
           original_total = sum(sizes.values())
           stored_total = 0
           remaining = payload_limit
@@ -1013,6 +1038,11 @@ jobs:
                   if incomplete_digest and entry.startswith("failed-tests.jsonl\tgenerated=true") else entry
                   for entry in entries
               ]
+              for source in sorted(copies):
+                  entry = f"{source.relative_to(root)}\tcopy_of={snapshot.relative_to(root)}"
+                  if source_changed(source) or source_changed(snapshot):
+                      entry += "\tsource_changed=true\ttruncated=true"
+                  listed.append(entry)
               for source in sorted(sizes):
                   record = records.get(source)
                   if record is None:
@@ -1105,6 +1135,16 @@ jobs:
           primary_fits = sum(sizes[path] for path in primary) <= remaining
           digest_reserve = 0 if primary_fits else min(16 * 1024 * 1024, remaining // 4)
           copy_sources(primary, remaining - digest_reserve)
+          # A writer can outlive the snapshot. Restore independent accounting if
+          # either path changed while staging, or the snapshot could not be read.
+          for source in sorted(copies):
+              if records[snapshot].error is None and not source_changed(snapshot) and not source_changed(source):
+                  continue
+              copies.remove(source)
+              sizes[source] = discovered[source][2]
+              original_total += sizes[source]
+              primary.append(source)
+              copy_source(source, min(remaining, sizes[source]))
           for source in primary:
               try:
                   current = stat_source(source).st_size
