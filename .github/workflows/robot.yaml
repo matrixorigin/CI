@@ -172,7 +172,8 @@ jobs:
           test_scope=$(go list ./... | grep -v 'driver\|engine/aoe\|engine/memEngine\|pkg/catalog')
           make clean && make config && make cgo
           CGO_CFLAGS="-I${GITHUB_WORKSPACE}/matrixone/cgo"
-          CGO_LDFLAGS="-L${GITHUB_WORKSPACE}/matrixone/cgo -lmo -Wl,-rpath,${GITHUB_WORKSPACE}/matrixone/cgo"
+          # libmo only in MatrixOne generations that still build it.
+          CGO_LDFLAGS=$( [ -f "${GITHUB_WORKSPACE}/matrixone/cgo/libmo.so" ] && echo "-L${GITHUB_WORKSPACE}/matrixone/cgo -lmo -Wl,-rpath,${GITHUB_WORKSPACE}/matrixone/cgo" || true )
           THIRDPARTIES_DIR=$GITHUB_WORKSPACE/matrixone/thirdparties
           THIRDPARTIES_INSTALL_DIR=$THIRDPARTIES_DIR/install
           if [ -d $THIRDPARTIES_DIR ] ; then
@@ -322,18 +323,24 @@ jobs:
     runs-on: arm64-mo-shanghai-4c8g
     if: ${{ github.event_name == 'issues' && github.event.action == 'assigned' }}
     steps:
-      - name: Remove Labels
-        uses: matrixorigin/CI/actions/rm-labels@main
-        id: step1
-        env:
-          BASE_URL: ${{ github.api_url }}
+      # The Kubernetes runner cannot build Dockerfile-based actions.
+      - name: Remove needs-triage on assignment
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
-          repository: ${{ github.repository }} # 获取执行该作业的仓库名 形如: matrixorigin/CI
-          issue_number: ${{ github.event.issue.number }} # 获取当前操作的issue number
-          github_token: ${{ secrets.TOKEN_ACTION }} # 获取github action token操作权限
-          labels: "needs-triage" #要删除的label标签 形如 label1,label2,...
-          current_assignee: ${{ github.event.assignee.login }}
-          blacklist: "matrix-meow" #黑名单形如: user1,user2,...
+          github-token: ${{ secrets.TOKEN_ACTION }}
+          script: |
+            if (context.payload.assignee.login === 'matrix-meow') return
+            const issue = { ...context.repo, issue_number: context.payload.issue.number }
+            const name = 'needs-triage'
+            try {
+              await github.rest.issues.removeLabel({ ...issue, name })
+            } catch (error) {
+              if (error.status !== 404) throw error
+              // A 404 can also hide an inaccessible issue. Confirm the current
+              // label state before treating a repeated assignment as successful.
+              const { data } = await github.rest.issues.get(issue)
+              if (data.labels.some(label => label.name === name)) throw error
+            }
 
   reopen-without-PR:
     environment: ci

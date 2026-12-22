@@ -216,7 +216,8 @@ jobs:
           cover_pkgs=$(echo "$test_scope" | paste -sd, -)
           make clean && make config && make cgo
           CGO_CFLAGS="-I${GITHUB_WORKSPACE}/matrixone/cgo"
-          CGO_LDFLAGS="-L${GITHUB_WORKSPACE}/matrixone/cgo -lmo"
+          # libmo only in MatrixOne generations that still build it.
+          CGO_LDFLAGS=$( [ -f "${GITHUB_WORKSPACE}/matrixone/cgo/libmo.so" ] && echo "-L${GITHUB_WORKSPACE}/matrixone/cgo -lmo" || true )
           THIRDPARTIES_DIR=$GITHUB_WORKSPACE/matrixone/thirdparties
           THIRDPARTIES_INSTALL_DIR=$THIRDPARTIES_DIR/install
           if [ -d $THIRDPARTIES_DIR ] ; then

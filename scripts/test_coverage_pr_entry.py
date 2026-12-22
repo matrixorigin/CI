@@ -19,7 +19,7 @@ from scripts.coverage_pr_entry import (
 from scripts.test_cs_s3_coverage import step_script
 
 ROOT = Path(__file__).resolve().parents[1]
-LEGACY_HELPER_SHA = "96874e708fa46db2af5a6f833b64bbd448b2d4d8"
+LEGACY_HELPER_SHA = "7e9cbf80745e2686bd1322a0c1263ea4b36f66f0"
 CALLER = (PROJECT, "pull_request_target", ENTRY)
 RELEASE_CALLER = (PROJECT, "pull_request_target", RELEASE_ENTRY)
 
@@ -37,6 +37,18 @@ def github_response(payload):
     response.getheader.return_value = str(len(raw))
     return response
 
+
+
+# MatrixOne after matrixone#34495 builds no libmo; both coverage sites link it
+# only when the checked-out generation has it. The snapshots below normalize
+# that intentional change back to the unconditional -lmo they were taken with.
+LIBMO_REQUIRED = '{indent}cgo_ldflags="-L${{GITHUB_WORKSPACE}}/cgo -lmo -Wl,-rpath,${{GITHUB_WORKSPACE}}/cgo '
+LIBMO_OPTIONAL = (
+    '{indent}# libmo only in MatrixOne generations that still build it.\n'
+    '{indent}libmo_ldflags=$( [ -f "${{GITHUB_WORKSPACE}}/cgo/libmo.so" ] && '
+    'echo "-L${{GITHUB_WORKSPACE}}/cgo -lmo -Wl,-rpath,${{GITHUB_WORKSPACE}}/cgo" || true )\n'
+    '{indent}cgo_ldflags="${{libmo_ldflags}} '
+)
 
 class EntryTest(unittest.TestCase):
     def setUp(self):
@@ -626,6 +638,7 @@ class EntryTest(unittest.TestCase):
             ('python "$RUNNER_TEMP/coverage-workflow/run_measured_coverage_packages.py"',
              'python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_measured_coverage_packages.py"'),
             ('          --package-idle-timeout-seconds 1200 \\\n', ''),
+            (LIBMO_OPTIONAL.format(indent="        "), LIBMO_REQUIRED.format(indent="        ")),
         )
         for new, old in substitutions:
             self.assertEqual(measured.count(new), 1)
@@ -680,6 +693,7 @@ class EntryTest(unittest.TestCase):
              'python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_coverage_ut.py"'),
             ('            --package-idle-timeout-seconds 1200 \\\n', ''),
             ('-timeout="${COVERAGE_UT_TEST_TIMEOUT_SECONDS}s"', '-timeout=20m'),
+            (LIBMO_OPTIONAL.format(indent="          "), LIBMO_REQUIRED.format(indent="          ")),
         )
         for new, old in substitutions:
             self.assertEqual(s.count(new), 1)

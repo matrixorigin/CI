@@ -199,7 +199,7 @@ jobs:
         with:
           token: ${{ secrets.TOKEN_ACTION }}
           repository: matrixorigin/CI
-          ref: 96874e708fa46db2af5a6f833b64bbd448b2d4d8
+          ref: 7e9cbf80745e2686bd1322a0c1263ea4b36f66f0
           sparse-checkout: |
             scripts/prepare_coverage_cgo.sh
             scripts/run_coverage_ut.py
@@ -442,7 +442,9 @@ jobs:
 
           thirdparties_install_dir="$GITHUB_WORKSPACE/thirdparties/install"
           cgo_cflags="-I${GITHUB_WORKSPACE}/cgo -I${thirdparties_install_dir}/include"
-          cgo_ldflags="-L${GITHUB_WORKSPACE}/cgo -lmo -Wl,-rpath,${GITHUB_WORKSPACE}/cgo -L${thirdparties_install_dir}/lib -lusearch_c -Wl,-rpath,${thirdparties_install_dir}/lib -lm"
+          # libmo only in MatrixOne generations that still build it.
+          libmo_ldflags=$( [ -f "${GITHUB_WORKSPACE}/cgo/libmo.so" ] && echo "-L${GITHUB_WORKSPACE}/cgo -lmo -Wl,-rpath,${GITHUB_WORKSPACE}/cgo" || true )
+          cgo_ldflags="${libmo_ldflags} -L${thirdparties_install_dir}/lib -lusearch_c -Wl,-rpath,${thirdparties_install_dir}/lib -lm"
 
           # Keep the same all-package coverage scope and external storage
           # coverage as main. Save the verbose JSON report as an artifact

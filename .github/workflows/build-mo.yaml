@@ -316,8 +316,11 @@ jobs:
           # Consolidate every runtime DSO under lib/, the binary'"'"'s
           # $ORIGIN/lib rpath: make build already put the thirdparties
           # libraries there; add MatrixOne'"'"'s own cgo library so consumers
-          # need no extra layout knowledge.
-          cp cgo/*.so lib/
+          # need no extra layout knowledge. MatrixOne without libmo
+          # (matrixone#34495) has none here: make build stages its XCall SDK.
+          for library in cgo/*.so; do
+            if [ -e "$library" ]; then cp "$library" lib/; fi
+          done
           # Final artifact smoke test: the staged tree must run with no help
           # from the environment before it is published.
           env -u LD_LIBRARY_PATH GOCOVERDIR="$(mktemp -d)" ./mo-service -h >/dev/null
