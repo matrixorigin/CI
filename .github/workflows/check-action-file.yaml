@@ -48,7 +48,7 @@ on:
       - 'scripts/test_run_coverage_ut_phases.py'
       - 'scripts/compact_coverage_profile.go'
       - 'scripts/compact_coverage_profile_test.go'
-      - 'scripts/*race_seed*.py'
+      - 'scripts/*race*.py'
 
 permissions:
   contents: read
@@ -200,6 +200,8 @@ jobs:
         run: python3 -m unittest discover -s actions/seed-go-caches -p 'test_*.py' -v
       - name: Test race canary evidence contracts
         run: python3 -m unittest discover -s scripts -p 'test_race_seed*.py' -v
+      - name: Test shared PR placement, worker gates and Race entry
+        run: PYTHONPATH=scripts python3 -m unittest test_race_pr_controller test_race_pr_gate test_race_admission test_race_site_s3 test_cs_race_entry -v
       - name: Guard deliberate workflow disablements
         env:
           ACTIONLINT: ${{ steps.install-actionlint.outputs.executable }}
