@@ -91,6 +91,105 @@ class RunCoverageUTTest(unittest.TestCase):
             self.assertIsNone(progress.stalled_package(30, 10))
             self.assertEqual(progress.stalled_package(31, 10)["last_test"], "TestNext")
 
+    def test_admission_wait_does_not_consume_the_replay_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "report"
+            progress = run_coverage_ut.Progress()
+
+            def event(now, package, action, state=None):
+                data = {"Package": package, "Action": action, "Test": "TestCluster"}
+                if state:
+                    data["Output"] = f"MO_CLUSTER_ADMISSION {state}\n"
+                with report.open("a") as stream:
+                    print(json.dumps(data), file=stream)
+                progress.consume(report, now)
+
+            event(0, "owner", "run")
+            event(0, "owner", "output", "held")
+            event(0, "replay", "run")
+            event(2, "replay", "output", "waiting")
+            event(600, "owner", "pass")
+            event(1189, "owner", "output", "idle")
+            event(1189, "replay", "output", "held")
+            event(1190, "owner", "pass")
+            self.assertIsNone(progress.stalled_package(1200, 1200))
+            # The two seconds before contention still count. Duplicate
+            # markers and ordinary output cannot keep a stalled owner alive.
+            event(1900, "replay", "output", "held")
+            event(2200, "replay", "output", "waiting")
+            event(2250, "owner", "pass")
+            self.assertIsNone(progress.stalled_package(2386, 1200))
+            self.assertEqual(progress.stalled_package(2387, 1200)["package"], "replay")
+
+    def test_admission_needs_a_live_holder_and_stops_on_cancel(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "report"
+            for terminal in ("pass", "fail", "skip", "cancel"):
+                with self.subTest(terminal=terminal):
+                    report.write_text("")
+                    progress = run_coverage_ut.Progress()
+
+                    def emit(now, package, action, state=""):
+                        with report.open("a") as stream:
+                            print(json.dumps({"Package": package, "Action": action,
+                                              "Output": f"MO_CLUSTER_ADMISSION {state}\n"}), file=stream)
+                        progress.consume(report, now)
+
+                    emit(0, "waiter", "start")
+                    emit(0, "waiter", "output", "waiting")
+                    self.assertEqual(progress.stalled_package(10, 10)["package"], "waiter")
+                    emit(11, "holder", "start")
+                    emit(11, "holder", "output", "held")
+                    self.assertEqual(progress.stalled_package(21, 10)["package"], "waiter")
+                    if terminal == "cancel":
+                        emit(21, "waiter", "output", "idle")
+                    else:
+                        emit(21, "holder", terminal)
+                    self.assertEqual(progress.stalled_package(23, 10)["idle_seconds"], 13)
+                    emit(24, "holder", "pass")
+                    emit(24, "waiter", "fail")
+                    self.assertFalse(progress.active_packages or progress.holders or progress.waiting)
+
+    def test_damaged_transition_cannot_hide_a_hung_second_slot(self):
+        for state in ("held", "idle"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
+                report = Path(directory) / "report"
+                progress = run_coverage_ut.Progress()
+
+                def emit(now, package, action, output="", test=""):
+                    with report.open("a") as stream:
+                        print(json.dumps({"Package": package, "Action": action,
+                                          "Output": output, "Test": test}), file=stream)
+                    progress.consume(report, now)
+
+                for package in ("a", "b", "c"):
+                    emit(0, package, "start")
+                for package in ("a", "b"):
+                    emit(0, package, "output", "MO_CLUSTER_ADMISSION held\n")
+                emit(1, "c", "output", "MO_CLUSTER_ADMISSION waiting\n")
+                emit(2, "a", "pass")
+                emit(2, "c", "output", f"progress...MO_CLUSTER_ADMISSION {state}\n")
+                emit(1100, "b", "run", test="TestNext")
+                self.assertEqual(progress.holders, {"b"})
+                self.assertIsNone(progress.stalled_package(1200, 1200))
+                self.assertEqual(progress.stalled_package(1201, 1200)["package"], "c")
+
+    def test_hung_holder_still_times_out_with_a_waiter(self):
+        result, _, _, status, _, _, _ = self.run_wrapper(
+            """
+            import json, os, signal, sys, time
+            assert os.environ["MO_COVERAGE_ADMISSION_EVENTS"] == "1"
+            signal.signal(signal.SIGQUIT, lambda *_: sys.exit(0))
+            for pkg, state in [("owner", "held"), ("queued", "waiting")]:
+                print(json.dumps({"Action": "start", "Package": pkg}))
+                print(json.dumps({"Action": "output", "Package": pkg,
+                                  "Output": "MO_CLUSTER_ADMISSION " + state + "\\n"}))
+            time.sleep(10)
+            """, timeout=5, package_idle=1,
+        )
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertEqual(json.loads(status.read_text())["stalled_package"]["package"], "owner")
+
     def test_sequential_test_progress_can_exceed_the_idle_limit(self):
         result, _report, _progress, status, _diagnostics, _timing, _pid_file = self.run_wrapper(
             """

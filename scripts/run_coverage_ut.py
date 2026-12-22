@@ -36,9 +36,23 @@ class Progress:
     # single hung test. Output alone does not establish test progress.
     active_packages: dict[str, tuple[float, str, str]] = field(default_factory=dict)
 
+    # Only discount admission time that overlaps a live lease in another
+    # package. Holders, unaccounted waits and the suite keep their deadlines.
+    holders: set[str] = field(default_factory=set)
+    waiting: set[str] = field(default_factory=set)
+    sampled_at: float | None = None
+
+    def account_admission(self, now: float) -> None:
+        if self.holders and self.sampled_at is not None and now > self.sampled_at:
+            for package in self.waiting:
+                last, action, test = self.active_packages[package]
+                self.active_packages[package] = (last + (now - self.sampled_at), action, test)
+        self.sampled_at = now
+
     def consume(self, report: Path, now: float | None = None) -> None:
         if now is None:
             now = time.monotonic()
+        self.account_admission(now)
         if not report.exists():
             return
         with report.open("r", errors="replace") as stream:
@@ -67,6 +81,27 @@ class Progress:
             if isinstance(package, str) and package:
                 if action in {"pass", "fail", "skip"} and not test:
                     self.active_packages.pop(package, None)
+                    self.holders.discard(package)
+                    self.waiting.discard(package)
+                elif action == "output" and package in self.active_packages:
+                    # Exact lifecycle records only. Neither ordinary output nor
+                    # acquiring/releasing a lease resets a test's idle budget.
+                    output = event.get("Output")
+                    if output == "MO_CLUSTER_ADMISSION waiting\n" and package not in self.holders:
+                        self.waiting.add(package)
+                    elif output == "MO_CLUSTER_ADMISSION held\n":
+                        self.waiting.discard(package)
+                        self.holders.add(package)
+                    elif (
+                        (package in self.waiting or package in self.holders)
+                        and isinstance(output, str)
+                        and output.endswith(("MO_CLUSTER_ADMISSION held\n", "MO_CLUSTER_ADMISSION idle\n"))
+                    ):
+                        # A partial stdout line can prefix an older runner's
+                        # transition. Drop stale state but never grant a lease
+                        # or wait credit on a non-exact record.
+                        self.holders.discard(package)
+                        self.waiting.discard(package)
                 elif action == "start" or (
                     test
                     and action in {"run", "pass", "fail", "skip", "pause", "cont"}
@@ -83,6 +118,7 @@ class Progress:
             self.last_elapsed = event.get("Elapsed")
 
     def stalled_package(self, now: float, limit: float) -> dict[str, object] | None:
+        self.account_admission(now)
         if not self.active_packages:
             return None
         package, (last, action, test) = min(
@@ -252,7 +288,7 @@ def run(args: argparse.Namespace) -> int:
         process = subprocess.Popen(
             command,
             cwd=args.cwd,
-            env=os.environ.copy(),
+            env={**os.environ, "MO_COVERAGE_ADMISSION_EVENTS": "1"},
             stdout=output,
             stderr=subprocess.STDOUT,
             start_new_session=True,
