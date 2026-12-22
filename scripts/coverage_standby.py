@@ -1716,7 +1716,7 @@ def admit():
     check(re.fullmatch("[a-f0-9]{40}", t["revision"]), "invalid dispatch revision")
     with admission_window(ticket=t):
         wait_for_grant(t, r, pool)
-        _finish_admission(t, source, head)
+        return _finish_admission(t, source, head)
 
 
 def _finish_admission(t, source, head):
@@ -1744,6 +1744,8 @@ def _finish_admission(t, source, head):
     required_admission_read(verify_pr)
     parent_meta(t, require_selector=True, verify_pr=verify_pr)
     admission_remaining()
+    slots = proof.get("release_admission_slots")
+    return 2 if base == "4.2-dev" and type(slots) is int and slots == 2 else 1
 
 
 def revoke():
@@ -1919,7 +1921,7 @@ def wait():
         time.sleep(30)
 
 
-if __name__ == "__main__":
+def main():
     check(os.environ["GITHUB_REPOSITORY"] == REPO, "unexpected caller repository")
     if sys.argv[1] == "failure_probe":
         try:
@@ -1930,5 +1932,11 @@ if __name__ == "__main__":
                 raise SystemExit(FAILURE_PROBE_DENIED) from None
             raise
         print(json.dumps(value))
+    elif sys.argv[1] == "admit":
+        output(release_admission_slots=admit())
     else:
-        {"choose": choose, "admit": admit, "wait": wait, "revoke": revoke}[sys.argv[1]]()
+        {"choose": choose, "wait": wait, "revoke": revoke}[sys.argv[1]]()
+
+
+if __name__ == "__main__":
+    main()
