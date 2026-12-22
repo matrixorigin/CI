@@ -92,7 +92,14 @@ class Progress:
                     elif output == "MO_CLUSTER_ADMISSION held\n":
                         self.waiting.discard(package)
                         self.holders.add(package)
-                    elif output == "MO_CLUSTER_ADMISSION idle\n":
+                    elif (
+                        (package in self.waiting or package in self.holders)
+                        and isinstance(output, str)
+                        and output.endswith(("MO_CLUSTER_ADMISSION held\n", "MO_CLUSTER_ADMISSION idle\n"))
+                    ):
+                        # A partial stdout line can prefix an older runner's
+                        # transition. Drop stale state but never grant a lease
+                        # or wait credit on a non-exact record.
                         self.holders.discard(package)
                         self.waiting.discard(package)
                 elif action == "start" or (

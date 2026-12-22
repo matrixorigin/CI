@@ -150,6 +150,30 @@ class RunCoverageUTTest(unittest.TestCase):
                     emit(24, "waiter", "fail")
                     self.assertFalse(progress.active_packages or progress.holders or progress.waiting)
 
+    def test_damaged_transition_cannot_hide_a_hung_second_slot(self):
+        for state in ("held", "idle"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
+                report = Path(directory) / "report"
+                progress = run_coverage_ut.Progress()
+
+                def emit(now, package, action, output="", test=""):
+                    with report.open("a") as stream:
+                        print(json.dumps({"Package": package, "Action": action,
+                                          "Output": output, "Test": test}), file=stream)
+                    progress.consume(report, now)
+
+                for package in ("a", "b", "c"):
+                    emit(0, package, "start")
+                for package in ("a", "b"):
+                    emit(0, package, "output", "MO_CLUSTER_ADMISSION held\n")
+                emit(1, "c", "output", "MO_CLUSTER_ADMISSION waiting\n")
+                emit(2, "a", "pass")
+                emit(2, "c", "output", f"progress...MO_CLUSTER_ADMISSION {state}\n")
+                emit(1100, "b", "run", test="TestNext")
+                self.assertEqual(progress.holders, {"b"})
+                self.assertIsNone(progress.stalled_package(1200, 1200))
+                self.assertEqual(progress.stalled_package(1201, 1200)["package"], "c")
+
     def test_hung_holder_still_times_out_with_a_waiter(self):
         result, _, _, status, _, _, _ = self.run_wrapper(
             """
