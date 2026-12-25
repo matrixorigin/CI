@@ -1655,8 +1655,8 @@ jobs:
             license_header_full="true"
           fi
           # Validate the policy and tool recipe as a pair. Each reviewed policy
-          # uses scope.js's six source extensions and the root go.mod, with
-          # license-eye v0.4.0. A new combination needs a fresh review.
+          # uses scope.js's six source extensions and license-eye v0.4.0,
+          # which resolves Go dependencies in the active workspace.
           config_hash="$(sha256sum .licenserc.yml | awk '{print $1}')"
           tool_recipe_hash="$(sed -n '/^install-static-check-tools:/,/^$/p' Makefile | sha256sum | awk '{print $1}')"
           case "$config_hash:$tool_recipe_hash" in

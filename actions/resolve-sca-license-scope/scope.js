@@ -22,7 +22,8 @@ const sourcePattern = /\.(?:go|c|s|h|cpp|proto)$/;
 const globPattern = /[*?[\]{}\\]/;
 const maxPullFiles = 3000;
 const headerRuleInputs = new Set(['.gitignore', '.licenserc.yml', 'Makefile']);
-const dependencyInputs = new Set(['.licenserc.yml', 'Makefile', 'go.mod', 'go.sum']);
+const dependencyInputs = new Set(['.licenserc.yml', 'Makefile']);
+const goDependencyInputs = new Set(['go.mod', 'go.sum', 'go.work', 'go.work.sum']);
 
 function select(files, changedFiles) {
   const paths = files
@@ -41,7 +42,10 @@ function select(files, changedFiles) {
   // glob metacharacters must never be interpreted as a different file set.
   const hasGlobPath = paths.some((file) => globPattern.test(file));
   const headerRulesChanged = [...headerRuleInputs].some((file) => names.has(file));
-  const dependenciesChanged = [...dependencyInputs].some((file) => names.has(file));
+  // license-eye runs go mod download in the active workspace. A member's
+  // dependencies can change without touching either root go.mod or go.work.
+  const dependenciesChanged = [...names].some((file) =>
+    dependencyInputs.has(file) || goDependencyInputs.has(path.posix.basename(file)));
   const forceFull = incomplete || hasGlobPath;
 
   return {
