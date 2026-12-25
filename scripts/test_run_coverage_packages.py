@@ -139,9 +139,8 @@ COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS=60
             runner = temp / "runner"
             runner.mkdir()
             self.make_go_fixture(root)
-            for target in (root / ".coverage-supervisor", root / ".ci-workflow"):
-                target.mkdir()
-                (target / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+            (root / ".ci-workflow").mkdir()
+            (root / ".ci-workflow/scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
             scope = runner / "scope"
             scope.write_text("example.local/fixture\n")
             (runner / "embedded").write_text("")
@@ -181,7 +180,9 @@ COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS=60
             events = [json.loads(line) for line in (runner / "report.json").read_text().splitlines()]
             self.assertEqual({e.get("Test") for e in events if e.get("Action") == "pass"},
                              {None, "TestA", "TestB", "TestC", "TestD", "TestE"})
-            self.assertIn("fixture.go:", (runner / "coverage.out").read_text())
+            parts = (runner / "coverage.out.parts").read_text().splitlines()
+            self.assertEqual(parts, [str(runner / "coverage.out.ordinary")])
+            self.assertIn("fixture.go:", Path(parts[0]).read_text())
 
 
 if __name__ == "__main__":

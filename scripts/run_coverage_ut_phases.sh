@@ -18,7 +18,8 @@
 #
 # --scope lists every package to test, one per line. --embedded lists the
 # embedded-cluster packages; an empty file runs a single pass. GO_TEST_FLAGS
-# must not include -p, -coverprofile or package arguments.
+# must not include -p, -coverprofile or package arguments. On success,
+# FILE.parts lists the raw profiles for the workflow's compaction step.
 set -uo pipefail
 
 profile=''
@@ -105,40 +106,18 @@ MO_TEST_CLUSTER_ADMISSION_POOL_SIZE="${embedded_parallelism}" \
   run_pass embedded "${embedded_parallelism}" "${embedded_profile}" ${embedded[@]+"${embedded[@]}"}
 embedded_status=$?
 
-# Stage beside the destination so rename is atomic. Only consume profiles
-# from passes we ran, and keep them for diagnosis if any merge step fails.
-merge_profiles() (
-  local staged part header
-  (( $# > 0 )) || { echo "no coverage passes to merge" >&2; return 1; }
-  [[ ! -d "${profile}" ]] || { echo "profile destination is a directory: ${profile}" >&2; return 1; }
-  staged=$(mktemp "${profile}.tmp.XXXXXXXX") || return 1
-  trap 'rm -f -- "${staged}"' EXIT
-  printf 'mode: set\n' > "${staged}" || return 1
-  for part in "$@"; do
-    if ! IFS= read -r header < "${part}" || [[ "${header}" != 'mode: set' ]]; then
-      echo "missing or invalid mode:set profile: ${part}" >&2
-      return 1
-    fi
-    tail -n +2 "${part}" >> "${staged}" || return 1
-  done
-  mv -f -- "${staged}" "${profile}" || return 1
-  trap - EXIT
-  rm -f -- "$@"
-)
-
-parts=()
-[[ -z "${ordinary[0]:-}" ]] || parts+=("${ordinary_profile}")
-[[ -z "${embedded[0]:-}" ]] || parts+=("${embedded_profile}")
-merge_profiles "${parts[@]}"
-merge_status=$?
-if (( merge_status != 0 )); then
-  echo "coverage profile merge failed: ${profile}" >&2
-fi
-
 if (( ordinary_status != 0 )); then
   exit "${ordinary_status}"
 fi
 if (( embedded_status != 0 )); then
   exit "${embedded_status}"
 fi
-exit "${merge_status}"
+
+# Hand off only the passes we ran. The compactor validates and combines their
+# raw profiles in one read, outside the test deadline. A glob could pick up
+# a stale profile or silently omit a missing pass.
+parts=()
+[[ -z "${ordinary[0]:-}" ]] || parts+=("${ordinary_profile}")
+[[ -z "${embedded[0]:-}" ]] || parts+=("${embedded_profile}")
+(( ${#parts[@]} )) || { echo "no coverage passes to compact" >&2; exit 1; }
+printf '%s\n' "${parts[@]}" > "${profile}.parts"

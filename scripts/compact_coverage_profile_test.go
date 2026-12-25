@@ -87,7 +87,7 @@ func TestCoveragePackagesPreservesCrossPackageHitsAndUntestedBlocks(t *testing.T
 			t.Fatal(err)
 		}
 		var result bytes.Buffer
-		if _, err := compact(bytes.NewReader(raw), &result); err != nil {
+		if _, err := compact(&result, bytes.NewReader(raw)); err != nil {
 			t.Fatal(err)
 		}
 		profiles = append(profiles, result.String())
@@ -107,9 +107,10 @@ func TestCoveragePackagesPreservesCrossPackageHitsAndUntestedBlocks(t *testing.T
 }
 
 func TestCompactUnionsExactBlocksAndExclusions(t *testing.T) {
-	input := coverageHeader +
+	ordinary := coverageHeader +
 		"example.com/a.go:1.1,1.2 1 0\n" +
-		"example.com/b.go:2.1,2.2 2 1\n" +
+		"example.com/b.go:2.1,2.2 2 1\n"
+	embedded := coverageHeader +
 		"example.com/a.go:1.1,1.2 1 1\n" +
 		"example.com/a.go:1.1,1.2 2 0\n" +
 		"example.com/b.go:2.1,2.2 2 0\n" +
@@ -117,7 +118,7 @@ func TestCompactUnionsExactBlocksAndExclusions(t *testing.T) {
 		"example.com/pkg/sql/parsers/goyacc/g.go:1.1,1.2 1 1\n" +
 		"example.com/yaccparser/y.go:1.1,1.2 1 1\n"
 	var output bytes.Buffer
-	blocks, err := compact(strings.NewReader(input), &output)
+	blocks, err := compact(&output, strings.NewReader(ordinary), strings.NewReader(embedded))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +142,7 @@ func TestCompactCrossesReaderBufferWithoutLosingRecords(t *testing.T) {
 	}
 	input.WriteString("example.com/a.go:1.1,1.2 1 1\n")
 	var output bytes.Buffer
-	blocks, err := compact(strings.NewReader(input.String()), &output)
+	blocks, err := compact(&output, strings.NewReader(input.String()))
 	if err != nil || blocks != 1 {
 		t.Fatalf("blocks=%d error=%v", blocks, err)
 	}
@@ -163,7 +164,7 @@ func TestCompactRejectsMalformedInputs(t *testing.T) {
 	}
 	for _, input := range cases {
 		var output bytes.Buffer
-		if _, err := compact(strings.NewReader(input), &output); err == nil {
+		if _, err := compact(&output, strings.NewReader(input)); err == nil {
 			t.Fatalf("accepted malformed input of length %d", len(input))
 		}
 	}
@@ -179,11 +180,11 @@ func (failureWriter) Write([]byte) (int, error) { return 0, errors.New("injected
 
 func TestCompactPropagatesReadAndWriteFailures(t *testing.T) {
 	input := io.MultiReader(strings.NewReader(coverageHeader), failureReader{})
-	if _, err := compact(input, io.Discard); err == nil {
+	if _, err := compact(io.Discard, input); err == nil {
 		t.Fatal("read failure was lost")
 	}
 	input = strings.NewReader(coverageHeader + "example.com/a.go:1.1,1.2 1 1\n")
-	if _, err := compact(input, failureWriter{}); err == nil {
+	if _, err := compact(failureWriter{}, input); err == nil {
 		t.Fatal("write failure was lost")
 	}
 }

@@ -61,17 +61,16 @@ func coveragePackages(in io.Reader, out io.Writer) error {
 	return err
 }
 
-// compact retains one key per distinct (source range, statement count), not
+// collectHits retains one key per distinct (source range, statement count), not
 // one key per input row. The common duplicate lookup does not retain a copy of
 // the reader's buffer.
-func compact(in io.Reader, out io.Writer) (int, error) {
+func collectHits(in io.Reader, hits map[string]bool) error {
 	reader := bufio.NewReaderSize(in, maxCoverageLine)
 	header, err := reader.ReadSlice('\n')
 	if err != nil || !bytes.Equal(header, []byte("mode: set\n")) {
-		return 0, fmt.Errorf("invalid mode:set coverage header: %w", errOrInvalid(err))
+		return fmt.Errorf("invalid mode:set coverage header: %w", errOrInvalid(err))
 	}
 
-	hits := make(map[string]bool, 65536)
 	lineNumber := 1
 	for {
 		line, readErr := reader.ReadSlice('\n')
@@ -79,25 +78,25 @@ func compact(in io.Reader, out io.Writer) (int, error) {
 			break
 		}
 		if readErr != nil {
-			return 0, fmt.Errorf("coverage line %d is incomplete or exceeds %d bytes: %w", lineNumber+1, maxCoverageLine, readErr)
+			return fmt.Errorf("coverage line %d is incomplete or exceeds %d bytes: %w", lineNumber+1, maxCoverageLine, readErr)
 		}
 		lineNumber++
 		line = line[:len(line)-1]
 		firstSpace := bytes.IndexByte(line, ' ')
 		if firstSpace <= 0 {
-			return 0, fmt.Errorf("malformed coverage line %d", lineNumber)
+			return fmt.Errorf("malformed coverage line %d", lineNumber)
 		}
 		secondRel := bytes.IndexByte(line[firstSpace+1:], ' ')
 		if secondRel <= 0 {
-			return 0, fmt.Errorf("malformed coverage line %d", lineNumber)
+			return fmt.Errorf("malformed coverage line %d", lineNumber)
 		}
 		secondSpace := firstSpace + 1 + secondRel
 		if !decimal(line[firstSpace+1 : secondSpace]) {
-			return 0, fmt.Errorf("invalid statement count on coverage line %d", lineNumber)
+			return fmt.Errorf("invalid statement count on coverage line %d", lineNumber)
 		}
 		count, valid := positiveDecimal(line[secondSpace+1:])
 		if !valid {
-			return 0, fmt.Errorf("invalid hit count on coverage line %d", lineNumber)
+			return fmt.Errorf("invalid hit count on coverage line %d", lineNumber)
 		}
 
 		if excludedCoveragePath(line[:firstSpace]) {
@@ -111,6 +110,16 @@ func compact(in io.Reader, out io.Writer) (int, error) {
 			continue
 		}
 		hits[string(keyBytes)] = count
+	}
+	return nil
+}
+
+func compact(out io.Writer, inputs ...io.Reader) (int, error) {
+	hits := make(map[string]bool, 65536)
+	for i, input := range inputs {
+		if err := collectHits(input, hits); err != nil {
+			return 0, fmt.Errorf("coverage input %d: %w", i+1, err)
+		}
 	}
 	if len(hits) == 0 {
 		return 0, errors.New("empty compacted coverage profile")
@@ -176,25 +185,34 @@ func errOrInvalid(err error) error {
 	return errors.New("unexpected header")
 }
 
-func compactFile(path string) error {
-	started := time.Now()
-	input, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if input != nil {
-			_ = input.Close()
+// Close every input before publishing, including in-place compaction.
+func compactSources(out io.Writer, sources []string) (size int64, blocks int, err error) {
+	var inputs []io.Reader
+	for _, source := range sources {
+		input, openErr := os.Open(source)
+		if openErr != nil {
+			return 0, 0, openErr
 		}
-	}()
-	inputInfo, err := input.Stat()
-	if err != nil {
-		return err
+		defer func() { err = errors.Join(err, input.Close()) }()
+		info, statErr := input.Stat()
+		if statErr != nil {
+			return 0, 0, statErr
+		}
+		if !info.Mode().IsRegular() {
+			return 0, 0, fmt.Errorf("coverage input is not a regular file: %s", source)
+		}
+		size += info.Size()
+		inputs = append(inputs, input)
 	}
-	if !inputInfo.Mode().IsRegular() {
-		return fmt.Errorf("coverage input is not a regular file: %s", path)
-	}
+	blocks, err = compact(out, inputs...)
+	return size, blocks, err
+}
 
+func compactFile(path string, sources ...string) error {
+	started := time.Now()
+	if len(sources) == 0 {
+		sources = []string{path}
+	}
 	temporary, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".compacted.*")
 	if err != nil {
 		return err
@@ -206,14 +224,10 @@ func compactFile(path string) error {
 			_ = temporary.Close()
 		}
 	}()
-	blocks, err := compact(input, temporary)
+	size, blocks, err := compactSources(temporary, sources)
 	if err != nil {
 		return err
 	}
-	if err := input.Close(); err != nil {
-		return err
-	}
-	input = nil
 	if err := temporary.Close(); err != nil {
 		return err
 	}
@@ -226,20 +240,22 @@ func compactFile(path string) error {
 		return err
 	}
 	fmt.Printf("UT coverage profile compacted from %d to %d bytes; blocks=%d elapsed_seconds=%.1f\n",
-		inputInfo.Size(), outputInfo.Size(), blocks, time.Since(started).Seconds())
+		size, outputInfo.Size(), blocks, time.Since(started).Seconds())
 	return nil
 }
 
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: compact_coverage_profile COVERAGE_PROFILE | -packages < PACKAGE_LIST")
-		os.Exit(2)
-	}
 	var err error
-	if os.Args[1] == "-packages" {
+	switch {
+	case len(os.Args) == 2 && os.Args[1] == "-packages":
 		err = coveragePackages(os.Stdin, os.Stdout)
-	} else {
+	case len(os.Args) == 2 && os.Args[1] != "-merge":
 		err = compactFile(os.Args[1])
+	case len(os.Args) >= 4 && os.Args[1] == "-merge":
+		err = compactFile(os.Args[2], os.Args[3:]...)
+	default:
+		fmt.Fprintln(os.Stderr, "usage: compact_coverage_profile PROFILE | -merge OUTPUT INPUT... | -packages < PACKAGE_LIST")
+		os.Exit(2)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "coverage profile processing failed: %v\n", err)
