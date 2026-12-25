@@ -94,10 +94,29 @@ test('a glob-like legal filename forces both complete checks', () => {
   ], 1), { paths: ['pkg/a[1].go'], headerFull: true, dependencyCheck: true });
 });
 
-test('dependency inputs do not force an unrelated full header scan', () => {
-  assert.deepEqual(select([
+test('Go module and workspace changes only require the dependency check', () => {
+  for (const file of [
     { status: 'modified', filename: 'go.mod' },
-  ], 1), { paths: [], headerFull: false, dependencyCheck: true });
+    { status: 'modified', filename: 'go.sum' },
+    { status: 'added', filename: 'go.work' },
+    { status: 'removed', filename: 'go.work.sum' },
+    { status: 'modified', filename: 'pkg/lib/go.mod' },
+    { status: 'modified', filename: 'pkg/lib/go.sum' },
+    { status: 'renamed', filename: 'old.work', previous_filename: 'go.work' },
+    { status: 'renamed', filename: 'lib/old.mod', previous_filename: 'lib/go.mod' },
+  ]) {
+    assert.deepEqual(select([file], 1), {
+      paths: [], headerFull: false, dependencyCheck: true,
+    }, file.previous_filename || file.filename);
+  }
+});
+
+test('similar filenames and nested Makefiles keep checks incremental', () => {
+  const files = ['docs/go.mod.md', 'go.work.example', 'lib/Makefile', 'lib/cargo.sum']
+    .map(filename => ({ status: 'added', filename }));
+  assert.deepEqual(select(files, files.length), {
+    paths: [], headerFull: false, dependencyCheck: false,
+  });
 });
 
 test('run publishes a NUL-delimited path file and conservative flags', async (t) => {
@@ -114,7 +133,7 @@ test('run publishes a NUL-delimited path file and conservative flags', async (t)
         assert.equal(request.pull_number, 42);
         return [
           { status: 'modified', filename: 'pkg/a.go' },
-          { status: 'modified', filename: 'go.mod' },
+          { status: 'modified', filename: 'pkg/lib/go.mod' },
         ];
       },
       rest: { pulls: { listFiles, get: async () => ({ data: revision(2) }) } },
