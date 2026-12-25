@@ -192,6 +192,8 @@ jobs:
           script: |
             const tests = require(`${process.env.GITHUB_WORKSPACE}/actions/resolve-sca-license-scope/scope.test.js`);
             await tests.testPagination(github.constructor);
+      - name: Test SCA license workflow fallback
+        run: bash actions/resolve-sca-license-scope/workflow.test.sh
       - name: Test SCA analysis cache contracts
         run: |
           bash actions/restore-sca-analysis-cache/cache-state.test.sh
