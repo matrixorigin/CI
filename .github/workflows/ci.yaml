@@ -1654,16 +1654,24 @@ jobs:
             echo "PR license scope is unavailable; using complete header check"
             license_header_full="true"
           fi
-          expected_config_hash="0d7fbab69ced8ee9a79ab07a0bcd18b9000b76b6068c417e0ba2ace654409588"
-          expected_tool_recipe_hash="4e79f64050864c9c411fc7a6cc6c206788d5480c8f3164e71ee6993231b2a5cb"
+          # Validate the policy and tool recipe as a pair. Each reviewed policy
+          # uses scope.js's six source extensions and the root go.mod, with
+          # license-eye v0.4.0. A new combination needs a fresh review.
           config_hash="$(sha256sum .licenserc.yml | awk '{print $1}')"
           tool_recipe_hash="$(sed -n '/^install-static-check-tools:/,/^$/p' Makefile | sha256sum | awk '{print $1}')"
-          if [[ "$config_hash" != "$expected_config_hash" ]] || \
-            [[ "$tool_recipe_hash" != "$expected_tool_recipe_hash" ]]; then
-            echo "License contract differs from the validated revision (config=${config_hash}, recipe=${tool_recipe_hash}); using complete license checks"
-            license_header_full="true"
-            license_dependency_check="true"
-          fi
+          case "$config_hash:$tool_recipe_hash" in
+            # matrixone main at 917c26912a
+            87e60eaaf0bbc55ee49b609a3f6c2eca25f7f66fdf3d2d90cfefe35b8c892f3b:597f5f28b8b32cdf68d6a5e431e64bce11b7ec8207e288d53e0b0bb8adf50e77) ;;
+            # matrixone 4.2-dev at 2a9e2da2e4
+            2b030e9c0bc1b65b062e9039a4ff5efc185b9f7189ec658b147aaeed9652559c:16f233e8b83183889fa284d3b354fbf08c2d2b3630e87f93c7c0e9a67d1548f1) ;;
+            # Previously validated pair
+            0d7fbab69ced8ee9a79ab07a0bcd18b9000b76b6068c417e0ba2ace654409588:4e79f64050864c9c411fc7a6cc6c206788d5480c8f3164e71ee6993231b2a5cb) ;;
+            *)
+              echo "License contract differs from the validated revisions (config=${config_hash}, recipe=${tool_recipe_hash}); using complete license checks"
+              license_header_full="true"
+              license_dependency_check="true"
+              ;;
+          esac
 
           if [[ "$license_header_full" == "true" ]]; then
             license-eye -c .licenserc.yml header check
