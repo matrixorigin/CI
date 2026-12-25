@@ -111,6 +111,11 @@ func collectHits(in io.Reader, hits map[string]bool) error {
 		}
 		hits[string(keyBytes)] = count
 	}
+	// A successful go test can leave just the header (e.g. TestMain
+	// exits before m.Run). Other passes must not mask the missing rows.
+	if lineNumber == 1 {
+		return errors.New("coverage profile has no records")
+	}
 	return nil
 }
 

@@ -312,7 +312,7 @@ class EntryTest(unittest.TestCase):
                                COVERAGE_UT_PACKAGE_PARALLELISM="2",
                                COVERAGE_UT_EMBEDDED_PACKAGE_PARALLELISM="2", cgo_cflags="", cgo_ldflags="",
                                test_scope="./fixture", cover_pkgs="./fixture")
-                    for variable in ("phase_timing", "coverage_profile", "scope_file", "embedded_file"):
+                    for variable in ("phase_timing", "coverage_profile", "ordinary_file", "embedded_file"):
                         env[variable] = str(root / variable)
                     child = command.replace("env ", "env -u MO_TEST_CLUSTER_ADMISSION_SLOTS ", 1) if remove_slot else command
                     result = subprocess.run(["bash", "-c", child], env=env, capture_output=True, text=True, timeout=40)
@@ -662,4 +662,4 @@ class EntryTest(unittest.TestCase):
         # Guard the complete reviewed legacy workflow, including storage,
         # eligibility, runner selection, deadlines and artifact publication.
         self.assertEqual(hashlib.sha256(workflow.encode()).hexdigest(),
-                         "fa5bd6122c7b1ab76ba99d07b4282fd3b4e399a57a6a3f82b95420f1599c2ecd")
+                         "01b4cdfc88eaa2e10faec68f8690f4ecb86d3e862aeb6d4e1257d86f026a5dba")

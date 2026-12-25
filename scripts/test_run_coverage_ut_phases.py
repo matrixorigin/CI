@@ -11,6 +11,8 @@ from pathlib import Path
 SCRIPT = Path(__file__).with_name("run_coverage_ut_phases.sh")
 
 WORKFLOW = (SCRIPT.parents[1] / ".github/workflows/coverage-ut-pre-cutover.yaml").read_text()
+PLAN = textwrap.dedent(WORKFLOW.split('          phase_end "${classify_status}"\n', 1)[1]
+                      .split("          embedded_count=", 1)[0])
 COMPACT = textwrap.dedent(WORKFLOW.split("          phase_start compact_profile\n", 1)[1]
                          .split("      - name:", 1)[0])
 CLASSIFY = textwrap.dedent(WORKFLOW.split('          phase_start classify_embedded\n', 1)[1]
@@ -73,7 +75,6 @@ class RunCoverageUTPhasesTest(unittest.TestCase):
         fake = bin_dir / "go"
         fake.write_text(FAKE_GO)
         fake.chmod(0o755)
-        self.bin = bin_dir
         self.path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
         self.log = self.tmp / "go.log"
         self.profile = self.tmp / "coverage.out"
@@ -82,54 +83,66 @@ class RunCoverageUTPhasesTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def run_phases(self, scope, embedded, fail_status=""):
-        scope_file = self.tmp / "scope.txt"
-        scope_file.write_text("".join(f"{p}\n" for p in scope) + "\n")
-        embedded_file = self.tmp / "embedded.txt"
-        embedded_file.write_text("".join(f"{p}\n" for p in embedded))
-        env = os.environ.copy()
-        env.update({"PATH": self.path, "GO_LOG": str(self.log), "FAIL_STATUS": fail_status})
+    def run_phases(self, scope, embedded, fail_status="", before_compact=""):
+        candidates = self.tmp / "cluster.txt"
+        if embedded is not None:
+            candidates.write_text("".join(f"{pkg}.test\n" for pkg in embedded))
+        env = dict(os.environ, PATH=self.path if embedded is not None else os.environ["PATH"],
+                   GO_LOG=str(self.log), FAIL_STATUS=fail_status, COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS="30",
+                   package_error=str(self.tmp / "list.err"), cover_pkgs=",".join(scope), GOPROXY="off",
+                   RUNNER_TEMP=str(self.tmp), test_scope="\n".join(scope), candidates=str(candidates),
+                   coverage_profile=str(self.profile), coverage_helper=self.helper, phase_timing=str(self.timing))
         env.pop("MO_TEST_CLUSTER_ADMISSION_POOL_SIZE", None)
-        return subprocess.run(
-            [
-                "bash", str(SCRIPT),
-                "--profile", str(self.profile),
-                "--phase-timing", str(self.timing),
-                "--parallelism", "8",
-                "--embedded-parallelism", "2",
-                "--scope", str(scope_file),
-                "--embedded", str(embedded_file),
-                "--", "-json", "-covermode=set", "-coverpkg=a,b",
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        # Keep the workflow's planned inputs in the same parent shell across
+        # execution and publication. Only the driver writes to the JSON stream.
+        run = """
+"$1" --profile "$coverage_profile" --phase-timing "$phase_timing" \
+    --parallelism 8 --embedded-parallelism 2 \
+    --ordinary "$ordinary_file" --embedded "$embedded_file" \
+    -- -json -tags=matrixone_test -covermode=set -coverpkg="$cover_pkgs"
+phase_end() { :; }
+exec > "$RUNNER_TEMP/compact.log"
+"""
+        script = (CLASSIFY if embedded is None else "") + PLAN + run + before_compact + "\n" + COMPACT
+        return subprocess.run(["bash", "-euc", script, "test", str(SCRIPT)], cwd=self.tmp, env=env,
+                              capture_output=True, text=True, timeout=90)
 
-    def compact(self):
-        return subprocess.run(["bash", "-euc", "phase_end() { :; }\n" + COMPACT],
-                              env=dict(os.environ, coverage_profile=str(self.profile), coverage_helper=self.helper),
-                              capture_output=True, text=True)
+    def test_non_race_cluster_pass_must_contribute_coverage(self):
+        module = "github.com/matrixorigin/matrixone"
+        (self.tmp / "go.mod").write_text(f"module {module}\n\ngo 1.20\n")
+        for package in ("plain", "client", "pkg/testutil/clusteradmission"):
+            root = self.tmp / package
+            root.mkdir(parents=True)
+            (root / "value.go").write_text(f"package {root.name}\nfunc Value() int {{ return 1 }}\n")
+        (self.tmp / "plain/value_test.go").write_text(
+            'package plain\nimport "testing"\nfunc TestValue(t *testing.T) { Value() }\n')
+        fixture = self.tmp / "client/value_test.go"
+        fixture.write_text(
+            '//go:build matrixone_test && !race\n\npackage client_test\n'
+            f'import ("os"; "testing"; "{module}/pkg/testutil/clusteradmission")\n'
+            'func TestMain(m *testing.M) { os.Exit(0) }\n'
+            'func TestValue(t *testing.T) { clusteradmission.Value() }\n')
+        scope = [f"{module}/plain", f"{module}/client"]
+        # Go exits successfully without writing counters when TestMain skips m.Run.
+        result = self.run_phases(scope, None)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("coverage profile has no records", result.stderr)
+        self.assertFalse(self.profile.exists())
+        fixture.write_text(fixture.read_text().replace("os.Exit(0)", "os.Exit(m.Run())"))
+        result = self.run_phases(scope, None)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("client/value.go:2.", self.profile.read_text())
+        self.assertIn("phase=coverage_ut_embedded status=0", self.timing.read_text())
 
-    def test_classification_preserves_full_scope_across_matrixone_versions(self):
-        helpers = self.tmp / "optools"
-        helpers.mkdir()
-        embedded = self.tmp / "embedded.txt"
-        for implementation, expected in (
-            ('discover_ut_packages() { [[ $# == 3 && -z $1 && $2 == a && $3 == b ]] || return 1; '
-             'cluster_test_scope=b; affected_scope=a; }', ["b"]),
-            ('list_embedded_cluster_test_packages() { echo a; }', ["a"]),
-            ('discover_ut_packages() { echo a; return 1; }', []),
-        ):
-            with self.subTest(implementation=implementation):
-                (helpers / "ut_tools.bash").write_text(implementation)
-                embedded.write_text("")
-                subprocess.run(["bash", "-ec", CLASSIFY], check=True, capture_output=True,
-                               env=dict(os.environ, GITHUB_WORKSPACE=str(self.tmp), test_scope="a\nb",
-                                        COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS="10", embedded_file=str(embedded),
-                                        package_error=str(self.tmp / "stderr")))
-                self.assertEqual(embedded.read_text().splitlines(), expected)
+    def test_failed_discovery_discards_partial_results(self):
+        candidates = self.tmp / "candidates"
+        (self.tmp / "bin/go").write_text("#!/bin/sh\necho a.test\nexit 1\n")
+        env = dict(os.environ, PATH=self.path, RUNNER_TEMP=str(self.tmp), test_scope="a\nb",
+                   COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS="10", candidates=str(candidates),
+                   package_error=str(self.tmp / "stderr"), coverage_profile=str(self.profile))
+        subprocess.run(["bash", "-euc", CLASSIFY + PLAN], check=True, capture_output=True, env=env)
+        self.assertEqual((self.tmp / "ut-coverage-ordinary-packages.txt").read_text().splitlines(), ["a", "b"])
+        self.assertEqual((self.tmp / "ut-coverage-embedded-packages.txt").read_text(), "")
 
     def calls(self):
         if not self.log.exists():
@@ -137,7 +150,7 @@ class RunCoverageUTPhasesTest(unittest.TestCase):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
     def test_embedded_packages_run_in_their_own_pass(self) -> None:
-        result = self.run_phases(["a", "emb1", "b", "emb2"], ["emb1", "emb2", "not-in-scope"])
+        result = self.run_phases(["a", "emb1", "b", "emb2"], ["emb1", "emb2", "not-in-scope", "emb1"])
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls()
         self.assertEqual([c["packages"] for c in calls], [["a", "b"], ["emb1", "emb2"]])
@@ -145,15 +158,12 @@ class RunCoverageUTPhasesTest(unittest.TestCase):
         # Only the embedded pass gets the cluster admission pool.
         self.assertEqual([c["pool"] for c in calls], ["", "2"])
         for call in calls:
-            self.assertIn("-covermode=set -coverpkg=a,b", call["argv"])
+            self.assertIn("-covermode=set -coverpkg=a,emb1,b,emb2", call["argv"])
         # stdout is the JSON report: nothing but go test events.
         events = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual([e["Package"] for e in events], ["a", "b", "emb1", "emb2"])
         # The unimported -coverpkg warning is dropped; other stderr is kept.
         self.assertEqual(result.stderr, "go: other stderr\ngo: other stderr\n")
-        self.assertFalse(self.profile.exists())
-        compact = self.compact()
-        self.assertEqual(compact.returncode, 0, compact.stderr)
         profile = self.profile.read_text().splitlines()
         self.assertEqual(profile[0], "mode: set")
         self.assertEqual(profile.count("mode: set"), 1)
@@ -171,35 +181,31 @@ class RunCoverageUTPhasesTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([c["packages"] for c in self.calls()], [["a", "b"]])
         self.assertIn("phase=coverage_ut_embedded status=skipped", self.timing.read_text())
-        self.assertEqual(self.compact().returncode, 0)
         self.assertEqual(len(self.profile.read_text().splitlines()), 3)
 
     def test_embedded_only_ignores_stale_ordinary_profile(self) -> None:
         Path(f"{self.profile}.ordinary").write_text("mode: set\nstale/a.go:1.1,2.2 1 1\n")
         result = self.run_phases(["emb"], ["emb"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.compact().returncode, 0)
         self.assertEqual(self.profile.read_text().splitlines(), ["mode: set", "emb/a.go:1.1,2.2 1 1"])
 
     def test_compaction_requires_every_selected_pass_before_publish(self):
         self.profile.write_text("previous complete profile\n")
-        for bad in (None, "", "mode: count\n", "mode: set\ntruncated"):
+        for bad in ("missing", "", "mode: count\n", "mode: set\n", "mode: set\ntruncated"):
             with self.subTest(bad=bad):
-                self.assertEqual(self.run_phases(["a", "emb"], ["emb"]).returncode, 0)
-                part = Path(f"{self.profile}.embedded")
-                if bad is None:
-                    part.unlink()
-                else:
-                    part.write_text(bad)
-                self.assertNotEqual(self.compact().returncode, 0)
+                damage = ('rm "${coverage_profile}.embedded"' if bad == "missing" else
+                          f"printf '%s' '{bad}' > \"${{coverage_profile}}.embedded\"")
+                result = self.run_phases(["a", "emb"], ["emb"], before_compact=damage)
+                self.assertNotEqual(result.returncode, 0)
+                if bad == "mode: set\n":
+                    self.assertIn("coverage profile has no records", result.stderr)
                 self.assertEqual(self.profile.read_text(), "previous complete profile\n")
                 self.assertTrue(Path(f"{self.profile}.ordinary").is_file())
                 self.assertFalse(list(self.tmp.glob("coverage.out.compacted.*")))
 
     def test_failed_publish_preserves_raw_inputs(self):
         self.profile.mkdir()
-        self.assertEqual(self.run_phases(["a", "emb"], ["emb"]).returncode, 0)
-        self.assertNotEqual(self.compact().returncode, 0)
+        self.assertNotEqual(self.run_phases(["a", "emb"], ["emb"]).returncode, 0)
         for name in ("ordinary", "embedded"):
             self.assertTrue(Path(f"{self.profile}.{name}").is_file(), name)
         self.assertFalse(list(self.tmp.glob("coverage.out.compacted.*")))
@@ -208,7 +214,7 @@ class RunCoverageUTPhasesTest(unittest.TestCase):
         result = self.run_phases(["a", "emb"], ["emb"], fail_status="a=1")
         self.assertEqual(result.returncode, 1)
         self.assertEqual([c["packages"] for c in self.calls()], [["a"], ["emb"]])
-        self.assertFalse(Path(f"{self.profile}.parts").exists())
+        self.assertFalse(self.profile.exists())
 
     def test_embedded_failure_is_reported(self) -> None:
         result = self.run_phases(["a", "emb"], ["emb"], fail_status="emb=1")

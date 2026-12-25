@@ -5,8 +5,8 @@
 # let embedded clusters overlap with heavy packages and with the linking of
 # other coverage binaries, so a cluster's CN could see the runner's free
 # memory fall below its admission reserve and reject trivial statements
-# (matrixorigin/matrixone#33077). optools/run_ut.sh already isolates these
-# packages for the race UT; this gives coverage UT the same shape.
+# (matrixorigin/matrixone#33077). The caller plans the passes from the
+# dependencies of the same non-race test binaries that we run here.
 #
 # stdout carries only `go test -json` events: the caller stores it as the JSON
 # report. Diagnostics go to the phase-timing file.
@@ -14,19 +14,18 @@
 # Usage:
 #   run_coverage_ut_phases.sh --profile FILE --phase-timing FILE \
 #     --parallelism N --embedded-parallelism M \
-#     --scope FILE --embedded FILE -- GO_TEST_FLAGS...
+#     --ordinary FILE --embedded FILE -- GO_TEST_FLAGS...
 #
-# --scope lists every package to test, one per line. --embedded lists the
-# embedded-cluster packages; an empty file runs a single pass. GO_TEST_FLAGS
-# must not include -p, -coverprofile or package arguments. On success,
-# FILE.parts lists the raw profiles for the workflow's compaction step.
+# --ordinary and --embedded list disjoint test packages, one per line.
+# An empty file skips that pass. GO_TEST_FLAGS must not include -p,
+# -coverprofile or package arguments.
 set -uo pipefail
 
 profile=''
 phase_timing=''
 parallelism=''
 embedded_parallelism=''
-scope_file=''
+ordinary_file=''
 embedded_file=''
 while (( $# > 0 )); do
   case "$1" in
@@ -34,13 +33,13 @@ while (( $# > 0 )); do
     --phase-timing) phase_timing=$2; shift 2 ;;
     --parallelism) parallelism=$2; shift 2 ;;
     --embedded-parallelism) embedded_parallelism=$2; shift 2 ;;
-    --scope) scope_file=$2; shift 2 ;;
+    --ordinary) ordinary_file=$2; shift 2 ;;
     --embedded) embedded_file=$2; shift 2 ;;
     --) shift; break ;;
     *) echo "run_coverage_ut_phases.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-if [[ -z "${profile}" || -z "${phase_timing}" || -z "${scope_file}" || -z "${embedded_file}" ]] ||
+if [[ -z "${profile}" || -z "${phase_timing}" || -z "${ordinary_file}" || -z "${embedded_file}" ]] ||
   ! [[ "${parallelism}" =~ ^[1-9][0-9]*$ && "${embedded_parallelism}" =~ ^[1-9][0-9]*$ ]] ||
   (( $# == 0 )); then
   echo "run_coverage_ut_phases.sh: invalid arguments" >&2
@@ -48,21 +47,9 @@ if [[ -z "${profile}" || -z "${phase_timing}" || -z "${scope_file}" || -z "${emb
 fi
 go_test_flags=("$@")
 
-mapfile -t scope < <(sed '/^[[:space:]]*$/d' "${scope_file}")
-mapfile -t embedded_listed < <(sed '/^[[:space:]]*$/d' "${embedded_file}")
-declare -A is_embedded=()
-for package in ${embedded_listed[@]+"${embedded_listed[@]}"}; do
-  is_embedded["${package}"]=1
-done
-ordinary=()
-embedded=()
-for package in ${scope[@]+"${scope[@]}"}; do
-  if [[ -n "${is_embedded[${package}]:-}" ]]; then
-    embedded+=("${package}")
-  else
-    ordinary+=("${package}")
-  fi
-done
+mapfile -t ordinary < "${ordinary_file}" || exit 1
+mapfile -t embedded < "${embedded_file}" || exit 1
+(( ${#ordinary[@]} + ${#embedded[@]} > 0 )) || exit 1
 
 log_phase() {
   echo "$*" >> "${phase_timing}"
@@ -105,19 +92,7 @@ fi
 MO_TEST_CLUSTER_ADMISSION_POOL_SIZE="${embedded_parallelism}" \
   run_pass embedded "${embedded_parallelism}" "${embedded_profile}" ${embedded[@]+"${embedded[@]}"}
 embedded_status=$?
-
 if (( ordinary_status != 0 )); then
   exit "${ordinary_status}"
 fi
-if (( embedded_status != 0 )); then
-  exit "${embedded_status}"
-fi
-
-# Hand off only the passes we ran. The compactor validates and combines their
-# raw profiles in one read, outside the test deadline. A glob could pick up
-# a stale profile or silently omit a missing pass.
-parts=()
-[[ -z "${ordinary[0]:-}" ]] || parts+=("${ordinary_profile}")
-[[ -z "${embedded[0]:-}" ]] || parts+=("${embedded_profile}")
-(( ${#parts[@]} )) || { echo "no coverage passes to compact" >&2; exit 1; }
-printf '%s\n' "${parts[@]}" > "${profile}.parts"
+exit "${embedded_status}"
