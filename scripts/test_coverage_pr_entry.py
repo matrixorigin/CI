@@ -662,4 +662,4 @@ class EntryTest(unittest.TestCase):
         # Guard the complete reviewed legacy workflow, including storage,
         # eligibility, runner selection, deadlines and artifact publication.
         self.assertEqual(hashlib.sha256(workflow.encode()).hexdigest(),
-                         "01b4cdfc88eaa2e10faec68f8690f4ecb86d3e862aeb6d4e1257d86f026a5dba")
+                         "d51ca8b10505323662bf6be6c7b78ca0ccf86a5bd5fbb77f988d8ea926bc938a")

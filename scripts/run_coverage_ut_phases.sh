@@ -1,12 +1,7 @@
 #!/usr/bin/env bash
-# Run coverage UT as two sequential go test passes: every package that does
-# not start an embedded MO cluster, then the embedded-cluster packages on
-# their own with bounded parallelism. Running everything in one `go test -p N`
-# let embedded clusters overlap with heavy packages and with the linking of
-# other coverage binaries, so a cluster's CN could see the runner's free
-# memory fall below its admission reserve and reject trivial statements
-# (matrixorigin/matrixone#33077). The caller plans the passes from the
-# dependencies of the same non-race test binaries that we run here.
+# Run the workflow's coverage plan. Main uses one pass with cluster admission.
+# Release branches can isolate embedded clusters in a second, smaller pass
+# to limit memory pressure from concurrent tests and linking (#33077).
 #
 # stdout carries only `go test -json` events: the caller stores it as the JSON
 # report. Diagnostics go to the phase-timing file.

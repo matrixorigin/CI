@@ -255,8 +255,7 @@ jobs:
           # Legacy sources may predate 4.2's exclusive replay admission.
           MO_TEST_CLUSTER_ADMISSION_SLOTS: "1"
           COVERAGE_UT_PACKAGE_PARALLELISM: "8"
-          # Bound the embedded pass when package classification succeeds;
-          # otherwise the helper runs all packages together at parallelism 8.
+          # Only used for the separate embedded pass on release branches.
           COVERAGE_UT_EMBEDDED_PACKAGE_PARALLELISM: "2"
           IDC_ENDPOINT: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.S3ENDPOINT || '' }}
           IDC_REGION: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.S3REGION || '' }}
@@ -398,30 +397,25 @@ jobs:
           set -e
           phase_end "${phase_status}" "${COVERAGE_UT_CGO_TIMEOUT_SECONDS}"
           (( phase_status == 0 )) || exit "${phase_status}"
-          # Use Coverage's build tags and non-race test graph. Test binaries
-          # include external tests, indirect fixtures and direct admission users.
+          # Keep main in one Go scheduler. Cluster admission already bounds
+          # cluster holders while other packages use the remaining workers.
+          # Branches with a separate embedded pass own their classification.
           candidates="${RUNNER_TEMP}/ut-coverage-cluster-candidates.txt"
-          phase_start classify_embedded
-          classify_status=0
-          cluster_template='
-            {{- if eq .ImportPath "github.com/matrixorigin/matrixone/pkg/embed.test" -}}
-              {{.ImportPath}}
-            {{- else if and (eq .Name "main") (not .ForTest) -}}
-              {{- range .Deps -}}
-                {{- if eq . "github.com/matrixorigin/matrixone/pkg/embed" "github.com/matrixorigin/matrixone/pkg/testutil/clusteradmission" -}}
-                  {{$.ImportPath}}{{break}}
-                {{- end -}}
-              {{- end -}}
-            {{- end -}}'
-          mapfile -t packages <<< "${test_scope}"
-          timeout --kill-after=30s "${COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS}s" \
-            go list -mod=readonly -buildvcs=false -tags matrixone_test -test -f "${cluster_template}" "${packages[@]}" \
-            > "${candidates}" 2>> "${package_error}" || classify_status=$?
-          if (( classify_status != 0 )); then
-            echo "::warning::Cluster discovery failed (exit ${classify_status}). Running all coverage packages in one pass."
-            : > "${candidates}"
+          : > "${candidates}"
+          tools="$GITHUB_WORKSPACE/optools/ut_tools.bash"
+          if [[ "${GITHUB_BASE_REF:-}" != main && -f "${tools}" ]]; then
+            phase_start classify_embedded
+            classify_status=0
+            mapfile -t packages <<< "${test_scope}"
+            timeout --kill-after=30s "${COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS}s" \
+              bash -c 'source "$1" && shift && TAGS=matrixone_test GO_MODULE_MODE=-mod=readonly list_embedded_cluster_test_packages "$@"' \
+              classify "${tools}" "${packages[@]}" > "${candidates}" 2>> "${package_error}" || classify_status=$?
+            if (( classify_status != 0 )); then
+              echo "::warning::Cluster discovery failed (exit ${classify_status}). Running all coverage packages in one pass."
+              : > "${candidates}"
+            fi
+            phase_end "${classify_status}"
           fi
-          phase_end "${classify_status}"
           # Plan both passes from the full scope before starting the supervisor.
           # Only the parent owns the expected profile list.
           ordinary_file="${RUNNER_TEMP}/ut-coverage-ordinary-packages.txt"
@@ -429,7 +423,7 @@ jobs:
           : > "${ordinary_file}"
           : > "${embedded_file}"
           awk -v ordinary="${ordinary_file}" -v embedded="${embedded_file}" '
-            FILENAME == ARGV[1] { if (sub(/\.test$/, "")) cluster[$0] = 1; next }
+            FILENAME == ARGV[1] { cluster[$0] = 1; next }
             NF { print > (($0 in cluster) ? embedded : ordinary) }
           ' "${candidates}" - <<< "${test_scope}"
           parts=()
