@@ -139,9 +139,8 @@ COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS=60
             runner = temp / "runner"
             runner.mkdir()
             self.make_go_fixture(root)
-            for target in (root / ".coverage-supervisor", root / ".ci-workflow"):
-                target.mkdir()
-                (target / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+            (root / ".ci-workflow").mkdir()
+            (root / ".ci-workflow/scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
             scope = runner / "scope"
             scope.write_text("example.local/fixture\n")
             (runner / "embedded").write_text("")
@@ -162,7 +161,7 @@ timeout_diagnostics="$RUNNER_TEMP/diagnostics"
 phase_timing="$RUNNER_TEMP/timing"
 runner_pid_file="$RUNNER_TEMP/pid"
 coverage_profile="$RUNNER_TEMP/coverage.out"
-scope_file="$RUNNER_TEMP/scope"
+ordinary_file="$RUNNER_TEMP/scope"
 embedded_file="$RUNNER_TEMP/embedded"
 cover_pkgs=example.local/fixture
 cgo_cflags= cgo_ldflags=
@@ -181,7 +180,8 @@ COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS=60
             events = [json.loads(line) for line in (runner / "report.json").read_text().splitlines()]
             self.assertEqual({e.get("Test") for e in events if e.get("Action") == "pass"},
                              {None, "TestA", "TestB", "TestC", "TestD", "TestE"})
-            self.assertIn("fixture.go:", (runner / "coverage.out").read_text())
+            self.assertIn("fixture.go:", (runner / "coverage.out.ordinary").read_text())
+            self.assertFalse((runner / "coverage.out.embedded").exists())
 
 
 if __name__ == "__main__":

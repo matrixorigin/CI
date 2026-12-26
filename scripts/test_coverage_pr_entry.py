@@ -19,7 +19,6 @@ from scripts.coverage_pr_entry import (
 from scripts.test_cs_s3_coverage import step_script
 
 ROOT = Path(__file__).resolve().parents[1]
-LEGACY_HELPER_SHA = "7e9cbf80745e2686bd1322a0c1263ea4b36f66f0"
 CALLER = (PROJECT, "pull_request_target", ENTRY)
 RELEASE_CALLER = (PROJECT, "pull_request_target", RELEASE_ENTRY)
 
@@ -313,7 +312,7 @@ class EntryTest(unittest.TestCase):
                                COVERAGE_UT_PACKAGE_PARALLELISM="2",
                                COVERAGE_UT_EMBEDDED_PACKAGE_PARALLELISM="2", cgo_cflags="", cgo_ldflags="",
                                test_scope="./fixture", cover_pkgs="./fixture")
-                    for variable in ("phase_timing", "coverage_profile", "scope_file", "embedded_file"):
+                    for variable in ("phase_timing", "coverage_profile", "ordinary_file", "embedded_file"):
                         env[variable] = str(root / variable)
                     child = command.replace("env ", "env -u MO_TEST_CLUSTER_ADMISSION_SLOTS ", 1) if remove_slot else command
                     result = subprocess.run(["bash", "-c", child], env=env, capture_output=True, text=True, timeout=40)
@@ -653,62 +652,14 @@ class EntryTest(unittest.TestCase):
         self.assertIn("coverage_two_groups_merge.py", final)
         self.assertIn("ut_group_runs:", final.split("jobs:\n", 1)[0])
 
-    def test_fallback_keeps_the_legacy_body_with_updated_runner_and_storage_policy(self):
-        s = (ROOT/".github/workflows/coverage-ut-pre-cutover.yaml").read_text()
-        # Snapshot the legacy body with local-only storage fixtures on main
-        # and 4.2-dev; additive output wiring is excluded from the snapshot.
-        for declaration in (
-            '      coverage_artifact_id:\n'
-            '        description: "Artifact published by the single UT coverage producer"\n'
-            "        value: ${{ jobs['ut-coverage-linux-x86'].outputs.coverage_artifact_id }}\n",
-            "      coverage_artifact_id: ${{ steps.upload_coverage_profile.outputs['artifact-id'] }}\n",
-        ):
-            self.assertEqual(s.count(declaration), 1)
-            s = s.replace(declaration, "")
-        supervisor_checkout = (
-            '      - name: Checkout trusted Coverage supervisor\n'
-            '        timeout-minutes: 10\n'
-            '        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3\n'
-            '        with:\n'
-            '          token: ${{ secrets.TOKEN_ACTION }}\n'
-            '          repository: matrixorigin/CI\n'
-            '          ref: ${{ job.workflow_sha }}\n'
-            '          sparse-checkout: scripts/run_coverage_ut.py\n'
-            '          sparse-checkout-cone-mode: false\n'
-            '          persist-credentials: false\n'
-            '          path: .coverage-supervisor\n'
-            '      - name: Preserve trusted Coverage supervisor\n'
-            '        run: |\n'
-            '          set -euo pipefail\n'
-            '          install -m 0444 .coverage-supervisor/scripts/run_coverage_ut.py "$RUNNER_TEMP/coverage-supervisor.py"\n'
-        )
-        substitutions = (
-            (supervisor_checkout, ''),
-            ('    # The cache-enabled failure path has 315m of step limits: 30m for the\n'
-             '    # three checkouts, 20m cache seeding, 190m coverage, 15m Go/Python setup,',
-             '    # The cache-enabled failure path has 305m of step limits: 20m for the\n'
-             '    # two checkouts, 20m cache seeding, 190m coverage, 15m Go/Python setup,'),
-            ('    timeout-minutes: 320\n', '    timeout-minutes: 310\n'),
-            ('python "$RUNNER_TEMP/coverage-supervisor.py"',
-             'python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_coverage_ut.py"'),
-            ('            --package-idle-timeout-seconds 1200 \\\n', ''),
-            ('-timeout="${COVERAGE_UT_TEST_TIMEOUT_SECONDS}s"', '-timeout=20m'),
-            (LIBMO_OPTIONAL.format(indent="          "), LIBMO_REQUIRED.format(indent="          ")),
-        )
-        for new, old in substitutions:
-            self.assertEqual(s.count(new), 1)
-            s = s.replace(new, old)
-        checkout = "repository: matrixorigin/CI\n          ref: "+LEGACY_HELPER_SHA
-        self.assertEqual(s.count(checkout), 1)
-        runner = ("    # Keep both routes for main and 4.2-dev on the shared CS and Shanghai pools.\n"
-                  "    runs-on: ${{ (github.base_ref == 'main' || github.base_ref == '4.2-dev') && "
-                  "'amd64-mo-shanghai-ut-safe' || 'amd64-mo-guangzhou-2xlarge16' }}")
-        original_runner = ("    # Preserve the Guangzhou network path and capacity used by main's\n"
-                           "    # external Aliyun/QCloud coverage UT. This is intentionally larger than\n"
-                           "    # the UT-only minimum while we validate the external-storage timeout fix.\n"
-                           "    runs-on: amd64-mo-guangzhou-2xlarge16")
-        self.assertEqual(s.count(runner), 1)
-        b = s.replace(checkout, "repository: ${{ job.workflow_repository }}\n          ref: ${{ job.workflow_sha }}").replace(
-            runner, original_runner).encode()
-        self.assertEqual(hashlib.sha1(b"blob "+str(len(b)).encode()+b"\0"+b).hexdigest(),
-                         "017184f772bada696b7a1a97fe475a2262bd1d60")
+    def test_legacy_coverage_uses_one_reviewed_helper_revision(self):
+        workflow = (ROOT / ".github/workflows/coverage-ut-pre-cutover.yaml").read_text()
+        checkout = workflow.split("      - name: Checkout CI coverage helper", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("repository: matrixorigin/CI\n          ref: ${{ job.workflow_sha }}", checkout)
+        self.assertIn("persist-credentials: false", checkout)
+        for helper in ("run_coverage_ut.py", "run_coverage_ut_phases.sh", "compact_coverage_profile.go"):
+            self.assertIn("scripts/" + helper, checkout)
+        # Guard the complete reviewed legacy workflow, including storage,
+        # eligibility, runner selection, deadlines and artifact publication.
+        self.assertEqual(hashlib.sha256(workflow.encode()).hexdigest(),
+                         "d51ca8b10505323662bf6be6c7b78ca0ccf86a5bd5fbb77f988d8ea926bc938a")

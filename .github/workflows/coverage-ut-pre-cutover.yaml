@@ -154,10 +154,10 @@ jobs:
     environment: ci
     # Keep both routes for main and 4.2-dev on the shared CS and Shanghai pools.
     runs-on: ${{ (github.base_ref == 'main' || github.base_ref == '4.2-dev') && 'amd64-mo-shanghai-ut-safe' || 'amd64-mo-guangzhou-2xlarge16' }}
-    # The cache-enabled failure path has 315m of step limits: 30m for the
-    # three checkouts, 20m cache seeding, 190m coverage, 15m Go/Python setup,
+    # The cache-enabled failure path has 305m of step limits: 20m for the
+    # two checkouts, 20m cache seeding, 190m coverage, 15m Go/Python setup,
     # 5m cache status, and 55m for failure reports, artifacts, final status,
-    # and failure propagation. Reserve 5m for job overhead and post-action
+    # and failure propagation. Reserve 15m for job overhead and post-action
     # cleanup. Success paths skip the failure-only steps.
     # The wrapper below enforces the test deadline before this job-level last
     # resort; the job timeout is never the diagnostic mechanism for a stuck
@@ -199,7 +199,8 @@ jobs:
         with:
           token: ${{ secrets.TOKEN_ACTION }}
           repository: matrixorigin/CI
-          ref: 7e9cbf80745e2686bd1322a0c1263ea4b36f66f0
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
           sparse-checkout: |
             scripts/prepare_coverage_cgo.sh
             scripts/run_coverage_ut.py
@@ -209,21 +210,10 @@ jobs:
             scripts/summarize_ut_report.py
           sparse-checkout-cone-mode: false
           path: .ci-workflow
-      - name: Checkout trusted Coverage supervisor
-        timeout-minutes: 10
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-        with:
-          token: ${{ secrets.TOKEN_ACTION }}
-          repository: matrixorigin/CI
-          ref: ${{ job.workflow_sha }}
-          sparse-checkout: scripts/run_coverage_ut.py
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-          path: .coverage-supervisor
       - name: Preserve trusted Coverage supervisor
         run: |
           set -euo pipefail
-          install -m 0444 .coverage-supervisor/scripts/run_coverage_ut.py "$RUNNER_TEMP/coverage-supervisor.py"
+          install -m 0444 .ci-workflow/scripts/run_coverage_ut.py "$RUNNER_TEMP/coverage-supervisor.py"
       # Import completed seed entries, not a directory-emptiness heuristic.
       # The trusted action records cost/provenance; Go still validates cache keys.
       - id: seed_caches
@@ -254,8 +244,6 @@ jobs:
         env:
           GOPROXY: http://goproxy.goproxy.svc.cluster.local,https://goproxy.cn,https://proxy.golang.org
           COVERAGE_UT_TEST_TIMEOUT_SECONDS: "3600"
-          # The go test package deadline below is 20m; it must leave time for
-          # the runner's 60m whole-suite deadline and diagnostics.
           COVERAGE_UT_HEARTBEAT_SECONDS: "15"
           COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS: "60"
           # Parent-shell fallback if the Python runner itself stops making
@@ -267,8 +255,7 @@ jobs:
           # Legacy sources may predate 4.2's exclusive replay admission.
           MO_TEST_CLUSTER_ADMISSION_SLOTS: "1"
           COVERAGE_UT_PACKAGE_PARALLELISM: "8"
-          # Bound the embedded pass when package classification succeeds;
-          # otherwise the helper runs all packages together at parallelism 8.
+          # Only used for the separate embedded pass on release branches.
           COVERAGE_UT_EMBEDDED_PACKAGE_PARALLELISM: "2"
           IDC_ENDPOINT: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.S3ENDPOINT || '' }}
           IDC_REGION: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.S3REGION || '' }}
@@ -410,34 +397,40 @@ jobs:
           set -e
           phase_end "${phase_status}" "${COVERAGE_UT_CGO_TIMEOUT_SECONDS}"
           (( phase_status == 0 )) || exit "${phase_status}"
-          # Find the packages whose tests start an embedded MO cluster, with the
-          # same dependency-graph rule optools/run_ut.sh uses for the race UT.
-          # If the checkout predates that helper or the lookup fails, run the
-          # single all-package pass as before.
-          scope_file="${RUNNER_TEMP}/ut-coverage-scope.txt"
-          embedded_file="${RUNNER_TEMP}/ut-coverage-embedded-packages.txt"
-          printf '%s\n' "${test_scope}" > "${scope_file}"
-          : > "${embedded_file}"
-          phase_start classify_embedded
-          classify_status=0
-          if [ -f "$GITHUB_WORKSPACE/optools/ut_tools.bash" ]; then
-            set +e
-            # The package list is passed as arguments, unquoted on purpose.
-            # shellcheck disable=SC2086
+          # Keep main in one Go scheduler. Cluster admission already bounds
+          # cluster holders while other packages use the remaining workers.
+          # Branches with a separate embedded pass own their classification.
+          candidates="${RUNNER_TEMP}/ut-coverage-cluster-candidates.txt"
+          : > "${candidates}"
+          tools="$GITHUB_WORKSPACE/optools/ut_tools.bash"
+          if [[ "${GITHUB_BASE_REF:-}" != main && -f "${tools}" ]]; then
+            phase_start classify_embedded
+            classify_status=0
+            mapfile -t packages <<< "${test_scope}"
             timeout --kill-after=30s "${COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS}s" \
-              bash -c 'source "$1"; shift; TAGS=matrixone_test GO_MODULE_MODE=-mod=readonly list_embedded_cluster_test_packages "$@"' \
-              classify "$GITHUB_WORKSPACE/optools/ut_tools.bash" ${test_scope} \
-              > "${embedded_file}.tmp" 2>> "${package_error}"
-            classify_status=$?
-            set -e
-            if (( classify_status == 0 )); then
-              mv "${embedded_file}.tmp" "${embedded_file}"
-            else
-              rm -f "${embedded_file}.tmp"
+              bash -c 'source "$1" && shift && TAGS=matrixone_test GO_MODULE_MODE=-mod=readonly list_embedded_cluster_test_packages "$@"' \
+              classify "${tools}" "${packages[@]}" > "${candidates}" 2>> "${package_error}" || classify_status=$?
+            if (( classify_status != 0 )); then
+              echo "::warning::Cluster discovery failed (exit ${classify_status}). Running all coverage packages in one pass."
+              : > "${candidates}"
             fi
+            phase_end "${classify_status}"
           fi
-          phase_end "${classify_status}"
-          embedded_count=$(awk 'NF { count++ } END { print count + 0 }' "${embedded_file}")
+          # Plan both passes from the full scope before starting the supervisor.
+          # Only the parent owns the expected profile list.
+          ordinary_file="${RUNNER_TEMP}/ut-coverage-ordinary-packages.txt"
+          embedded_file="${RUNNER_TEMP}/ut-coverage-embedded-packages.txt"
+          : > "${ordinary_file}"
+          : > "${embedded_file}"
+          awk -v ordinary="${ordinary_file}" -v embedded="${embedded_file}" '
+            FILENAME == ARGV[1] { cluster[$0] = 1; next }
+            NF { print > (($0 in cluster) ? embedded : ordinary) }
+          ' "${candidates}" - <<< "${test_scope}"
+          parts=()
+          if [[ -s "${ordinary_file}" ]]; then parts+=("${coverage_profile}.ordinary"); fi
+          if [[ -s "${embedded_file}" ]]; then parts+=("${coverage_profile}.embedded"); fi
+          (( ${#parts[@]} > 0 )) || exit 1
+          embedded_count=$(wc -l < "${embedded_file}")
           echo "coverage_ut embedded_package_count=${embedded_count} embedded_package_parallelism=${COVERAGE_UT_EMBEDDED_PACKAGE_PARALLELISM}" | tee -a "${phase_timing}"
 
           thirdparties_install_dir="$GITHUB_WORKSPACE/thirdparties/install"
@@ -514,7 +507,7 @@ jobs:
             --profile "${coverage_profile}" --phase-timing "${phase_timing}" \
             --parallelism "${COVERAGE_UT_PACKAGE_PARALLELISM}" \
             --embedded-parallelism "${COVERAGE_UT_EMBEDDED_PACKAGE_PARALLELISM}" \
-            --scope "${scope_file}" --embedded "${embedded_file}" \
+            --ordinary "${ordinary_file}" --embedded "${embedded_file}" \
             -- -mod=readonly -count=1 -json -short -v -tags matrixone_test \
             -timeout="${COVERAGE_UT_TEST_TIMEOUT_SECONDS}s" \
             -covermode=set -coverpkg="${cover_pkgs}" &
@@ -611,17 +604,13 @@ jobs:
             exit "${test_status}"
           fi
           test -s "${coverage_report}"
-          test -s "${coverage_profile}"
           phase_start compact_profile
-          # -coverpkg repeats instrumented blocks for every test package. The
-          # Go helper ORs exact block hits with memory proportional to unique
-          # blocks, then atomically replaces the raw profile after success.
-          set +e
-          "${coverage_helper}" "${coverage_profile}"
-          phase_status=$?
-          set -e
+          # OR hits across passes directly. Publish only the compact profile.
+          phase_status=0
+          "${coverage_helper}" -merge "${coverage_profile}" "${parts[@]}" || phase_status=$?
           phase_end "${phase_status}"
           (( phase_status == 0 )) || exit "${phase_status}"
+          rm -f -- "${parts[@]}"
       - name: Print failed coverage UT packages and tests
         if: ${{ always() && !cancelled() && steps.coverage_ut.outcome == 'failure' }}
         timeout-minutes: 5
