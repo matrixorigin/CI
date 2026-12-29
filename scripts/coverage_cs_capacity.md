@@ -1,5 +1,23 @@
 # Coverage runner placement
 
+## Selector runners
+
+Each group holds a runner until its worker finishes. Selectors use
+`ubuntu-latest` by default. Setting the MatrixOne repository variable
+`COVERAGE_SELECTOR_RUNNER_LABEL=cs-coverage-selector` sends first attempts
+to the matching runner group and label. Reruns always use `ubuntu-latest`.
+If the pool stalls, clear the variable for new runs and rerun affected jobs
+after cancelling them.
+
+Selectors have Actions write access. Restrict the group to
+`matrixorigin/matrixone` and the reviewed SHA of
+`matrixorigin/CI/.github/workflows/coverage-queue-handoff.yaml`. Keep that
+allowlist in sync with the CI pin. Enable the pool only after verifying
+isolation and capacity reads on ephemeral runners with Git, Python 3 and
+`kubectl` preinstalled.
+
+## Worker placement
+
 For an eligible PR to `main` or `4.2-dev`, the entry workflow checks that the
 four S3 test files used with site credentials match the PR's common ancestor
 with the protected target branch. A PR that inherits those files stays eligible
@@ -9,13 +27,18 @@ The preflight logs the reason. Workers require the S3 tests to pass before
 publishing coverage.
 
 The protected PR workflow authorizes the exact head before choosing a
-runner. Its control runner reads ARC state for both
-groups under one 15-second budget. When it sees two spare online runners,
-both groups request the shared CS label. At the first dispatch, the selector
-refreshes any preflight decision older than three minutes. This includes time
-spent reading the worker revision and checking the parent.
+runner. For hosted selectors the control runner reads ARC state for both
+groups under one 15-second budget. At the first dispatch, each selector
+refreshes a decision older than three minutes, including time spent reading
+the worker revision and checking the parent.
+
+Dedicated selectors share nodes with workers. The control runner skips the
+optional placement scan and each selector reads capacity after its own Pod
+has been scheduled. This accounts for its resource requests. Other Pods can
+still take slots between the scan and dispatch. When a scan sees two spare
+online runners, both groups request the shared CS label.
 Each group has its own reservation, so it can move independently if another
-run takes the observed capacity. This costs one hosted selector and one initial
+run takes the observed capacity. This costs one selector and one initial
 child dispatch per group. A failed-job rerun rechecks the live PR and confirms the group's
 previously granted workers have finished. It takes a fresh capacity snapshot
 before dispatching its first reservation.
@@ -74,7 +97,7 @@ pool can serve any remaining group. Each group can try up to four placements,
 including its first. After the fourth, it waits for assignment without further
 capacity reads. A live reservation with no verified alternative keeps its
 queue position for the remainder of the 84-minute selection budget. Selection
-and waiting for the UT result share the hosted job's six-hour limit.
+and waiting for the UT result share the selector's six-hour limit.
 
 The selector checks assignment immediately before withdrawal. If GitHub rejects
 cancellation with a rate limit or a metadata read outlasts the 15-second offer,
