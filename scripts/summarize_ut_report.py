@@ -12,7 +12,8 @@ def is_panic_like(output):
         "panic:" in lowered
         or "fatal error:" in lowered
         or "index out of range" in lowered
-        or "data race" in lowered
+        or "warning: data race" in lowered
+        or "race detected during execution of test" in lowered
     )
 
 
