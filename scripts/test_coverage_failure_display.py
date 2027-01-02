@@ -78,6 +78,11 @@ class CoverageFailureDisplayTest(unittest.TestCase):
             {"Action": "output", "Package": package, "Test": "TestAssert",
              "Output": "a_test.go:56: Expected: committed\n"},
             {"Action": "fail", "Package": package, "Test": "TestAssert"},
+            {"Package": package, "Action": "output", "Test": "TestDrop", "Output": "drop partition metadata race32900a\n"},
+            {"Package": package, "Action": "pass", "Test": "TestDrop"},
+            {"Package": package, "Action": "output", "Test": "TestRace", "Output": "WARNING: DATA RACE\n"},
+            {"Package": package, "Action": "output", "Test": "TestRaceSummary",
+             "Output": "testing.go:1490: race detected during execution of test\n"},
             {"Action": "output", "Package": package, "Output": "panic: teardown failed\n"},
             {"Action": "fail", "Package": package},
         ]
@@ -89,6 +94,10 @@ class CoverageFailureDisplayTest(unittest.TestCase):
                             "--compact-output", str(temp / "ut-failure-compact.txt")],
                            check=True, capture_output=True, text=True)
             result = self.run_failure_step(temp)
+            summary = (temp / "ut-failure-compact.txt").read_text().splitlines()
+        self.assertIn(f"FAILED {package} / TestRace", summary)
+        self.assertIn(f"FAILED {package} / TestRaceSummary", summary)
+        self.assertNotIn(f"FAILED {package} / TestDrop", summary)
         self.assertEqual(result.returncode, 1)
         self.assertIn(f"FAILED {package} / TestAssert", result.stdout)
         self.assertIn("Expected: committed", result.stdout)
